@@ -1,0 +1,205 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use symphony_core::{
+    ActiveWorkerSummary, JournalEventRecord, JournalState, JournalTaskRecord, ProviderStatus,
+    ReconciliationReport, SchedulerStatus, ServiceMetaRecord, Task,
+};
+
+use crate::evidence::ReviewRecord;
+use crate::logging::redact_secrets;
+
+pub const SNAPSHOT_MODE_LIVE: &str = "live";
+pub const SNAPSHOT_MODE_OFFLINE: &str = "offline_last_committed_snapshot";
+
+/// Unified task view combining tracker fields and durable runtime journal metadata.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskView {
+    pub service_running: bool,
+    pub snapshot_mode: String,
+    pub task: Task,
+    pub journal_state: JournalState,
+    pub journal: Option<JournalTaskRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<ReviewRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskAddView {
+    pub service_running: bool,
+    pub replayed: bool,
+    pub task: Task,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskListView {
+    pub service_running: bool,
+    pub snapshot_mode: String,
+    pub tasks: Vec<TaskView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskSummaryCounts {
+    pub total: usize,
+    pub queued: usize,
+    pub active: usize,
+    pub retry_wait: usize,
+    pub human_review: usize,
+    pub blocked: usize,
+    pub budget_exhausted: usize,
+    pub done: usize,
+    pub canceled: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusView {
+    pub service_running: bool,
+    pub snapshot_mode: String,
+    pub project_id: String,
+    pub state_dir: String,
+    pub workflow_digest: Option<String>,
+    pub poll_count: Option<u64>,
+    pub last_poll_at: Option<DateTime<Utc>>,
+    pub last_candidate_error: Option<String>,
+    pub last_refresh_error: Option<String>,
+    pub provider_status: Option<ProviderStatus>,
+    pub active_workers: Vec<ActiveWorkerSummary>,
+    pub max_concurrent_agents: Option<u32>,
+    pub reconciliation: Option<ReconciliationReport>,
+    pub counts: TaskSummaryCounts,
+    pub recent_stop_reasons: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogsView {
+    pub service_running: bool,
+    pub snapshot_mode: String,
+    pub task_id: String,
+    pub identifier: String,
+    pub events: Vec<JournalEventRecord>,
+}
+
+impl TaskView {
+    pub fn from_parts(
+        service_running: bool,
+        task: Task,
+        mut journal: Option<JournalTaskRecord>,
+    ) -> Self {
+        if let Some(j) = journal.as_mut() {
+            if let Some(reason) = j.block_reason.as_mut() {
+                *reason = redact_secrets(reason);
+            }
+            if let Some(reason) = j.retry_reason.as_mut() {
+                *reason = redact_secrets(reason);
+            }
+            if let Some(fb) = j.controller_feedback.as_mut() {
+                *fb = redact_secrets(fb);
+            }
+        }
+        let review = journal
+            .as_ref()
+            .and_then(|j| j.evidence_path.as_deref())
+            .and_then(|p| ReviewRecord::load(p).ok());
+        let journal_state = match &journal {
+            Some(j) => j.state,
+            None => match task.state {
+                symphony_core::TrackerState::Open => JournalState::Queued,
+                symphony_core::TrackerState::Done => JournalState::Done,
+                symphony_core::TrackerState::Canceled => JournalState::Canceled,
+            },
+        };
+        Self {
+            service_running,
+            snapshot_mode: if service_running {
+                SNAPSHOT_MODE_LIVE.to_owned()
+            } else {
+                SNAPSHOT_MODE_OFFLINE.to_owned()
+            },
+            task,
+            journal_state,
+            journal,
+            review,
+        }
+    }
+}
+
+pub fn summarize_counts(views: &[TaskView]) -> TaskSummaryCounts {
+    let mut counts = TaskSummaryCounts {
+        total: views.len(),
+        queued: 0,
+        active: 0,
+        retry_wait: 0,
+        human_review: 0,
+        blocked: 0,
+        budget_exhausted: 0,
+        done: 0,
+        canceled: 0,
+    };
+    for v in views {
+        match v.journal_state {
+            JournalState::Queued => counts.queued += 1,
+            JournalState::Preparing
+            | JournalState::Running
+            | JournalState::Verifying
+            | JournalState::Canceling
+            | JournalState::Recovering => counts.active += 1,
+            JournalState::RetryWait => counts.retry_wait += 1,
+            JournalState::HumanReview => counts.human_review += 1,
+            JournalState::Blocked => counts.blocked += 1,
+            JournalState::BudgetExhausted => counts.budget_exhausted += 1,
+            JournalState::Done => counts.done += 1,
+            JournalState::Canceled => counts.canceled += 1,
+        }
+    }
+    counts
+}
+
+pub fn build_live_status_view(
+    project_id: String,
+    state_dir: String,
+    scheduler: SchedulerStatus,
+    views: &[TaskView],
+) -> StatusView {
+    StatusView {
+        service_running: scheduler.running,
+        snapshot_mode: SNAPSHOT_MODE_LIVE.to_owned(),
+        project_id,
+        state_dir,
+        workflow_digest: Some(scheduler.workflow_digest),
+        poll_count: Some(scheduler.poll_count),
+        last_poll_at: scheduler.last_poll_at,
+        last_candidate_error: scheduler.last_candidate_error,
+        last_refresh_error: scheduler.last_refresh_error,
+        provider_status: scheduler.provider_status,
+        active_workers: scheduler.active_workers,
+        max_concurrent_agents: Some(scheduler.max_concurrent_agents),
+        reconciliation: Some(scheduler.reconciliation),
+        counts: summarize_counts(views),
+        recent_stop_reasons: scheduler.recent_stop_reasons,
+    }
+}
+
+pub fn build_offline_status_view(
+    project_id: String,
+    state_dir: String,
+    meta: ServiceMetaRecord,
+    provider_status: Option<ProviderStatus>,
+    views: &[TaskView],
+) -> StatusView {
+    StatusView {
+        service_running: false,
+        snapshot_mode: SNAPSHOT_MODE_OFFLINE.to_owned(),
+        project_id,
+        state_dir,
+        workflow_digest: meta.workflow_digest,
+        poll_count: None,
+        last_poll_at: meta.last_poll_at,
+        last_candidate_error: meta.last_candidate_error,
+        last_refresh_error: meta.last_refresh_error,
+        provider_status,
+        active_workers: Vec::new(),
+        max_concurrent_agents: None,
+        reconciliation: None,
+        counts: summarize_counts(views),
+        recent_stop_reasons: std::collections::BTreeMap::new(),
+    }
+}

@@ -1,0 +1,1657 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+use symphony_agents::{
+    AuthorizationError, authorize_discovery,
+    codex::{CodexAgent, record_usage},
+};
+use symphony_core::{
+    Agent, AgentError, BoxFuture, DEFAULT_TEARDOWN_GRACE_MS, FinalResultStatus, Issue,
+    IssueBlocker, Journal, JournalError, ProgressEvent, RunContext, Session, SessionEvent,
+    SupervisorEvent, SupervisorLaunchSpec, SupervisorProcess, Task, TeardownReceipt,
+    TeardownReceiptDocument, Tracker, TurnInput, TurnOutcome, VerificationCommand, WorkerCommand,
+    WorkerEvent, WorkerEventEnvelope, WorkerLaunch, WorkerSpawner, Workflow, WorktreeExecutionLock,
+    WorktreeManager, WorktreeRecord, lock_path_for_task, receipt_path_for_generation,
+    trusted_minimal_env, write_teardown_receipt_durable,
+};
+use symphony_trackers::LocalTracker;
+use tokio::sync::mpsc;
+
+use crate::evidence::{MAX_COMMAND_OUTPUT_BYTES, ReviewRecord, VerificationCommandResult};
+use crate::logging::{MAX_FEEDBACK_BYTES, RotatingLogWriter, redact_and_bound};
+
+const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(3);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_VERIFIER_OUTPUT_LINES: usize = 512;
+
+/// Real Phase 1 autonomous worker composing:
+/// - Milestone B (tracker eligibility, SQLite journal, scheduler events)
+/// - Milestone C (detached Git worktrees, execution lock, `symphony __worker-supervisor`, durable teardown receipts)
+/// - Milestone D (`CodexAgent::discover`, `authorize_discovery`, `CodexAgent::open`, `Session`, `record_usage`)
+/// - Milestone E (verification suite, review evidence records, redacted rotating logs, turn/time/token budgets)
+#[derive(Clone)]
+pub struct AutonomousWorker {
+    workflow: Arc<Workflow>,
+    repo_dir: PathBuf,
+    supervisor_bin: PathBuf,
+    locks_dir: PathBuf,
+    receipts_dir: PathBuf,
+    evidence_dir: PathBuf,
+    tracker: Arc<LocalTracker>,
+    journal: Journal,
+    logger: Arc<RotatingLogWriter>,
+    auth_file: Option<PathBuf>,
+    advisory_token_budget: Option<u64>,
+}
+
+impl AutonomousWorker {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        workflow: Arc<Workflow>,
+        repo_dir: PathBuf,
+        supervisor_bin: PathBuf,
+        locks_dir: PathBuf,
+        receipts_dir: PathBuf,
+        evidence_dir: PathBuf,
+        tracker: Arc<LocalTracker>,
+        journal: Journal,
+        logger: Arc<RotatingLogWriter>,
+    ) -> Self {
+        let auth_file = env::var_os("SYMPHONY_CODEX_AUTH_FILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let advisory_token_budget = env::var("SYMPHONY_ADVISORY_TOKEN_BUDGET")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0);
+        Self {
+            workflow,
+            repo_dir,
+            supervisor_bin,
+            locks_dir,
+            receipts_dir,
+            evidence_dir,
+            tracker,
+            journal,
+            logger,
+            auth_file,
+            advisory_token_budget,
+        }
+    }
+}
+
+impl WorkerSpawner for AutonomousWorker {
+    fn spawn<'a>(
+        &'a self,
+        launch: WorkerLaunch,
+        cmd_rx: mpsc::Receiver<WorkerCommand>,
+        event_tx: mpsc::Sender<WorkerEventEnvelope>,
+        progress_tx: mpsc::Sender<ProgressEvent>,
+    ) -> BoxFuture<'a, Result<(), AgentError>> {
+        let worker = self.clone();
+        Box::pin(async move {
+            tokio::spawn(async move {
+                worker
+                    .run_attempt(launch, cmd_rx, event_tx, progress_tx)
+                    .await;
+            });
+            Ok(())
+        })
+    }
+}
+
+impl AutonomousWorker {
+    async fn run_attempt(
+        self,
+        launch: WorkerLaunch,
+        mut cmd_rx: mpsc::Receiver<WorkerCommand>,
+        event_tx: mpsc::Sender<WorkerEventEnvelope>,
+        progress_tx: mpsc::Sender<ProgressEvent>,
+    ) {
+        let started_at = Instant::now();
+        let tracker_id = launch.tracker_id.clone();
+        let task_id = launch.task_id.clone();
+        let generation = launch.generation;
+
+        self.logger.write_event(
+            Some(task_id.as_str()),
+            Some(generation),
+            None,
+            None,
+            "info",
+            "attempt_started",
+            &format!(
+                "starting autonomous attempt {} for {}",
+                launch.attempt, launch.task.identifier
+            ),
+        );
+
+        // 1. Prepare or revalidate detached Git worktree and persist registration BEFORE launch.
+        let existing_record = launch
+            .worktree_identity
+            .as_deref()
+            .and_then(|raw| WorktreeRecord::from_identity_string(raw).ok());
+
+        let manager =
+            match WorktreeManager::new(&self.repo_dir, &self.workflow.config.workspace.root) {
+                Ok(m) => m,
+                Err(err) => {
+                    let reason = format!("worktree manager init failed: {err}");
+                    self.emit_blocked(&event_tx, &launch, reason, false).await;
+                    return;
+                }
+            };
+
+        let record = match manager.prepare_worktree(
+            &task_id,
+            &self.workflow.config.workspace.base_ref,
+            existing_record.as_ref(),
+        ) {
+            Ok(r) => r,
+            Err(err) => {
+                let reason = format!("worktree preparation failed: {err}");
+                self.emit_blocked(&event_tx, &launch, reason, false).await;
+                return;
+            }
+        };
+
+        let worktree_identity = match record.to_identity_string() {
+            Ok(s) => s,
+            Err(err) => {
+                let reason = format!("worktree identity serialization failed: {err}");
+                self.emit_blocked(&event_tx, &launch, reason, false).await;
+                return;
+            }
+        };
+
+        if let Err(err) = self
+            .journal
+            .record_worktree_registration(
+                &tracker_id,
+                &task_id,
+                generation,
+                record.base_commit.clone(),
+                record.worktree_path.clone(),
+                worktree_identity.clone(),
+                Utc::now(),
+            )
+            .await
+        {
+            let reason = format!("failed to persist worktree registration: {err}");
+            self.emit_blocked(&event_tx, &launch, reason, false).await;
+            return;
+        }
+
+        // Check for immediate cancellation before acquiring execution lock / discovery.
+        if let Ok(cmd) = cmd_rx.try_recv() {
+            let (was_canceled, was_shutdown) = classify_stop_cmd(Some(cmd));
+            self.emit_teardown(&event_tx, &launch, None, was_canceled, was_shutdown)
+                .await;
+            return;
+        }
+
+        // 2. Acquire outside-the-worktree exclusive execution lock for the agent phase.
+        let lock_path = match lock_path_for_task(&self.locks_dir, &task_id) {
+            Ok(p) => p,
+            Err(err) => {
+                self.emit_blocked(&event_tx, &launch, err.to_string(), false)
+                    .await;
+                return;
+            }
+        };
+        let receipt_path =
+            match receipt_path_for_generation(&self.receipts_dir, &task_id, generation) {
+                Ok(p) => p,
+                Err(err) => {
+                    self.emit_blocked(&event_tx, &launch, err.to_string(), false)
+                        .await;
+                    return;
+                }
+            };
+
+        let agent_lock = match WorktreeExecutionLock::try_acquire(&lock_path) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => {
+                self.emit_blocked(
+                    &event_tx,
+                    &launch,
+                    format!("execution lock contended at `{}`", lock_path.display()),
+                    true,
+                )
+                .await;
+                return;
+            }
+            Err(err) => {
+                self.emit_blocked(&event_tx, &launch, err.to_string(), true)
+                    .await;
+                return;
+            }
+        };
+
+        // 3. Build CodexAgent and run discovery + authorization.
+        let agent = match CodexAgent::new(self.workflow.config.clone(), self.auth_file.clone()) {
+            Ok(a) => a.with_worktree(manager.clone(), record.clone()),
+            Err(err) => {
+                let receipt = publish_agent_receipt(
+                    &receipt_path,
+                    &task_id,
+                    generation,
+                    &record.worktree_path,
+                    "codex agent init failed",
+                );
+                drop(agent_lock);
+                self.emit_failed(&event_tx, &launch, err, receipt).await;
+                return;
+            }
+        };
+
+        let discovery_res = tokio::select! {
+            biased;
+            cmd = cmd_rx.recv() => {
+                let (was_canceled, was_shutdown) = classify_stop_cmd(cmd);
+                let receipt = publish_agent_receipt(
+                    &receipt_path,
+                    &task_id,
+                    generation,
+                    &record.worktree_path,
+                    "stopped during discovery",
+                );
+                drop(agent_lock);
+                self.emit_teardown(&event_tx, &launch, receipt, was_canceled, was_shutdown).await;
+                return;
+            }
+            res = agent.discover() => res,
+        };
+
+        let availability = match discovery_res {
+            Ok(av) => av,
+            Err(err) => {
+                let receipt = publish_agent_receipt(
+                    &receipt_path,
+                    &task_id,
+                    generation,
+                    &record.worktree_path,
+                    "discovery failed",
+                );
+                drop(agent_lock);
+                self.emit_failed(&event_tx, &launch, err, receipt).await;
+                return;
+            }
+        };
+
+        let authorized = match authorize_discovery(&self.workflow.config, &availability) {
+            Ok(auth) => auth,
+            Err(auth_err) => {
+                let receipt = publish_agent_receipt(
+                    &receipt_path,
+                    &task_id,
+                    generation,
+                    &record.worktree_path,
+                    "authorization failed",
+                );
+                drop(agent_lock);
+                self.emit_failed(
+                    &event_tx,
+                    &launch,
+                    map_authorization_error(auth_err),
+                    receipt,
+                )
+                .await;
+                return;
+            }
+        };
+
+        // Transition journal Preparing -> Running.
+        let _ = event_tx
+            .send(WorkerEventEnvelope {
+                tracker_id: tracker_id.clone(),
+                task_id: task_id.clone(),
+                generation,
+                event: WorkerEvent::Prepared {
+                    base_commit: Some(record.base_commit.clone()),
+                    worktree_path: Some(record.worktree_path.clone()),
+                    worktree_identity: Some(worktree_identity),
+                },
+            })
+            .await;
+
+        // 4. Open native Codex App Server session.
+        let run_ctx = RunContext {
+            tracker_id: tracker_id.clone(),
+            task_id: task_id.clone(),
+            identifier: launch.task.identifier.clone(),
+            generation,
+            attempt: launch.attempt,
+            worktree_path: record.worktree_path.clone(),
+            base_commit: Some(record.base_commit.clone()),
+            workflow_digest: launch.workflow_digest.clone(),
+            execution: authorized,
+        };
+
+        let open_res = tokio::select! {
+            biased;
+            cmd = cmd_rx.recv() => {
+                let (was_canceled, was_shutdown) = classify_stop_cmd(cmd);
+                let receipt = publish_agent_receipt(
+                    &receipt_path,
+                    &task_id,
+                    generation,
+                    &record.worktree_path,
+                    "stopped during session open",
+                );
+                drop(agent_lock);
+                self.emit_teardown(&event_tx, &launch, receipt, was_canceled, was_shutdown).await;
+                return;
+            }
+            res = agent.open(run_ctx.clone()) => res,
+        };
+
+        let mut session = match open_res {
+            Ok(s) => s,
+            Err(err) => {
+                let receipt = publish_agent_receipt(
+                    &receipt_path,
+                    &task_id,
+                    generation,
+                    &record.worktree_path,
+                    "session open failed",
+                );
+                drop(agent_lock);
+                self.emit_failed(&event_tx, &launch, err, receipt).await;
+                return;
+            }
+        };
+
+        let session_id = session.session_id().to_owned();
+        let mut thread_id = session_id.clone();
+
+        // Consume initial ThreadStarted event if queued.
+        if let Some(SessionEvent::ThreadStarted { thread_id: tid }) = session.next_event().await {
+            thread_id = tid;
+        }
+
+        let _ = event_tx
+            .send(WorkerEventEnvelope {
+                tracker_id: tracker_id.clone(),
+                task_id: task_id.clone(),
+                generation,
+                event: WorkerEvent::SessionOpened {
+                    session_id: session_id.clone(),
+                    thread_id: Some(thread_id.clone()),
+                },
+            })
+            .await;
+
+        self.logger.write_event(
+            Some(task_id.as_str()),
+            Some(generation),
+            Some(&session_id),
+            None,
+            "info",
+            "session_opened",
+            &format!("opened Codex session on thread `{thread_id}`"),
+        );
+
+        // Render initial prompt strictly via Liquid (never log the rendered prompt!).
+        let issue = issue_from_task(&launch.task);
+        let initial_prompt = match self.workflow.render_prompt(&issue, launch.attempt) {
+            Ok(p) => p,
+            Err(err) => {
+                close_session_bounded(session).await;
+                let receipt = publish_agent_receipt(
+                    &receipt_path,
+                    &task_id,
+                    generation,
+                    &record.worktree_path,
+                    "prompt render failed",
+                );
+                drop(agent_lock);
+                self.emit_failed(
+                    &event_tx,
+                    &launch,
+                    AgentError::Permanent {
+                        message: format!("prompt render failed: {err}"),
+                    },
+                    receipt,
+                )
+                .await;
+                return;
+            }
+        };
+
+        let sanitized_feedback = launch
+            .controller_feedback
+            .as_deref()
+            .map(|fb| redact_and_bound(fb, MAX_FEEDBACK_BYTES));
+
+        let mut next_turn_input = TurnInput::Initial {
+            prompt: initial_prompt,
+            controller_feedback: sanitized_feedback,
+        };
+
+        let mut session_turns_used: u32 = 0;
+        let mut remaining_task_turns = launch.remaining_task_turns;
+        let effective_token_budget = self
+            .effective_advisory_token_budget(&tracker_id, &task_id)
+            .await;
+
+        let ready_summary: String;
+
+        // 5. Turn execution loop (supports same-session continuation, 1s recheck, stalls, cancel, budgets).
+        'turn_loop: loop {
+            // Check task-wide turn and wall-time allowances BEFORE reserving a turn.
+            if remaining_task_turns == 0 {
+                close_session_bounded(session).await;
+                let receipt = publish_agent_receipt(
+                    &receipt_path,
+                    &task_id,
+                    generation,
+                    &record.worktree_path,
+                    "task turn allowance exhausted",
+                );
+                drop(agent_lock);
+                self.emit_budget_exhausted(
+                    &event_tx,
+                    &launch,
+                    "task turn allowance exhausted".to_owned(),
+                    receipt,
+                )
+                .await;
+                return;
+            }
+
+            if started_at.elapsed() >= launch.remaining_task_timeout {
+                close_session_bounded(session).await;
+                let receipt = publish_agent_receipt(
+                    &receipt_path,
+                    &task_id,
+                    generation,
+                    &record.worktree_path,
+                    "task execution time allowance exhausted",
+                );
+                drop(agent_lock);
+                self.emit_budget_exhausted(
+                    &event_tx,
+                    &launch,
+                    "task execution time allowance exhausted".to_owned(),
+                    receipt,
+                )
+                .await;
+                return;
+            }
+
+            // SPEC §Contracts: Reserve one task turn BEFORE sending `turn/start`.
+            let pending_turn_id = format!("pending-g{generation}-t{}", session_turns_used + 1);
+            match self
+                .journal
+                .reserve_turn(
+                    &tracker_id,
+                    &task_id,
+                    generation,
+                    pending_turn_id,
+                    Some(thread_id.clone()),
+                    self.workflow.config.agent.max_task_turns,
+                    Utc::now(),
+                )
+                .await
+            {
+                Ok(_) => {}
+                Err(JournalError::BudgetExhausted { reason, .. }) => {
+                    close_session_bounded(session).await;
+                    let receipt = publish_agent_receipt(
+                        &receipt_path,
+                        &task_id,
+                        generation,
+                        &record.worktree_path,
+                        &reason,
+                    );
+                    drop(agent_lock);
+                    self.emit_budget_exhausted(&event_tx, &launch, reason, receipt)
+                        .await;
+                    return;
+                }
+                Err(err) => {
+                    close_session_bounded(session).await;
+                    let receipt = publish_agent_receipt(
+                        &receipt_path,
+                        &task_id,
+                        generation,
+                        &record.worktree_path,
+                        "reserve_turn failed",
+                    );
+                    drop(agent_lock);
+                    self.emit_failed(
+                        &event_tx,
+                        &launch,
+                        AgentError::Transient {
+                            message: format!("failed to reserve turn: {err}"),
+                        },
+                        receipt,
+                    )
+                    .await;
+                    return;
+                }
+            }
+
+            session_turns_used = session_turns_used.saturating_add(1);
+            remaining_task_turns = remaining_task_turns.saturating_sub(1);
+
+            let turn_start_res = tokio::select! {
+                biased;
+                cmd = cmd_rx.recv() => {
+                    let (was_canceled, was_shutdown) = classify_stop_cmd(cmd);
+                    close_session_bounded(session).await;
+                    let receipt = publish_agent_receipt(
+                        &receipt_path,
+                        &task_id,
+                        generation,
+                        &record.worktree_path,
+                        "stopped before turn start",
+                    );
+                    drop(agent_lock);
+                    self.emit_teardown(&event_tx, &launch, receipt, was_canceled, was_shutdown).await;
+                    return;
+                }
+                res = session.start_turn(next_turn_input.clone()) => res,
+            };
+
+            let turn_id = match turn_start_res {
+                Ok(id) => id,
+                Err(err) => {
+                    close_session_bounded(session).await;
+                    let receipt = publish_agent_receipt(
+                        &receipt_path,
+                        &task_id,
+                        generation,
+                        &record.worktree_path,
+                        "turn/start failed",
+                    );
+                    drop(agent_lock);
+                    self.emit_failed(&event_tx, &launch, err, receipt).await;
+                    return;
+                }
+            };
+
+            let _ = self
+                .journal
+                .record_turn_id(
+                    &tracker_id,
+                    &task_id,
+                    generation,
+                    turn_id.clone(),
+                    Some(thread_id.clone()),
+                    Utc::now(),
+                )
+                .await;
+
+            self.logger.write_event(
+                Some(task_id.as_str()),
+                Some(generation),
+                Some(&session_id),
+                Some(&turn_id),
+                "info",
+                "turn_started",
+                &format!(
+                    "started turn `{turn_id}` (session turn {}/{}, remaining task turns after this: {})",
+                    session_turns_used, launch.session_max_turns, remaining_task_turns
+                ),
+            );
+
+            let mut last_activity = tokio::time::Instant::now();
+            let task_deadline = tokio::time::Instant::now()
+                + launch
+                    .remaining_task_timeout
+                    .saturating_sub(started_at.elapsed());
+            let mut last_progress_log = Instant::now() - Duration::from_secs(10);
+            let mut suppressed_progress_events: u64 = 0;
+
+            loop {
+                let stall_deadline = last_activity + launch.inactivity_timeout;
+                let stall_sleep = tokio::time::sleep_until(stall_deadline);
+                let task_sleep = tokio::time::sleep_until(task_deadline);
+                tokio::pin!(stall_sleep);
+                tokio::pin!(task_sleep);
+
+                // `biased;` ensures control commands (Cancel / Shutdown) ALWAYS take priority
+                // over flooded provider progress output!
+                tokio::select! {
+                    biased;
+
+                    cmd = cmd_rx.recv() => {
+                        let (was_canceled, was_shutdown) = classify_stop_cmd(cmd);
+                        let _ = tokio::time::timeout(INTERRUPT_TIMEOUT, session.interrupt()).await;
+                        close_session_bounded(session).await;
+                        let receipt = publish_agent_receipt(
+                            &receipt_path,
+                            &task_id,
+                            generation,
+                            &record.worktree_path,
+                            if was_canceled { "operator canceled" } else { "service shutdown" },
+                        );
+                        drop(agent_lock);
+                        self.logger.write_event(
+                            Some(task_id.as_str()),
+                            Some(generation),
+                            Some(&session_id),
+                            Some(&turn_id),
+                            "info",
+                            "teardown_complete",
+                            &format!(
+                                "stopped turn `{turn_id}` (canceled={was_canceled}, shutdown={was_shutdown}, coalesced_progress={suppressed_progress_events})"
+                            ),
+                        );
+                        self.emit_teardown(&event_tx, &launch, receipt, was_canceled, was_shutdown).await;
+                        return;
+                    }
+
+                    () = &mut task_sleep => {
+                        let _ = tokio::time::timeout(INTERRUPT_TIMEOUT, session.interrupt()).await;
+                        close_session_bounded(session).await;
+                        let receipt = publish_agent_receipt(
+                            &receipt_path,
+                            &task_id,
+                            generation,
+                            &record.worktree_path,
+                            "task execution time allowance exhausted",
+                        );
+                        drop(agent_lock);
+                        self.emit_budget_exhausted(
+                            &event_tx,
+                            &launch,
+                            "task execution time allowance exhausted".to_owned(),
+                            receipt,
+                        ).await;
+                        return;
+                    }
+
+                    () = &mut stall_sleep => {
+                        let _ = tokio::time::timeout(INTERRUPT_TIMEOUT, session.interrupt()).await;
+                        close_session_bounded(session).await;
+                        let receipt = publish_agent_receipt(
+                            &receipt_path,
+                            &task_id,
+                            generation,
+                            &record.worktree_path,
+                            "inactivity timeout exceeded (stall)",
+                        );
+                        drop(agent_lock);
+                        self.logger.write_event(
+                            Some(task_id.as_str()),
+                            Some(generation),
+                            Some(&session_id),
+                            Some(&turn_id),
+                            "warn",
+                            "stall_timeout",
+                            "inactivity timeout exceeded; tore down stalled session",
+                        );
+                        self.emit_failed(
+                            &event_tx,
+                            &launch,
+                            AgentError::Transient {
+                                message: "inactivity timeout exceeded (stall)".to_owned(),
+                            },
+                            receipt,
+                        ).await;
+                        return;
+                    }
+
+                    maybe_ev = session.next_event() => {
+                        let Some(ev) = maybe_ev else {
+                            close_session_bounded(session).await;
+                            let receipt = publish_agent_receipt(
+                                &receipt_path,
+                                &task_id,
+                                generation,
+                                &record.worktree_path,
+                                "session closed unexpectedly",
+                            );
+                            drop(agent_lock);
+                            self.emit_failed(
+                                &event_tx,
+                                &launch,
+                                AgentError::Transient {
+                                    message: "Codex session ended before turn completion".to_owned(),
+                                },
+                                receipt,
+                            ).await;
+                            return;
+                        };
+
+                        last_activity = tokio::time::Instant::now();
+
+                        match ev {
+                            SessionEvent::ThreadStarted { .. } | SessionEvent::TurnStarted { .. } => {}
+                            SessionEvent::OutputDelta { text } => {
+                                // Coalesce progress on a non-blocking bounded channel so flooding
+                                // can NEVER delay cancellation or fill logs.
+                                let _ = progress_tx.try_send(ProgressEvent {
+                                    tracker_id: tracker_id.clone(),
+                                    task_id: task_id.clone(),
+                                    generation,
+                                    timestamp: Utc::now(),
+                                    message: redact_and_bound(&text, 256),
+                                });
+                                if last_progress_log.elapsed() >= Duration::from_secs(2) {
+                                    last_progress_log = Instant::now();
+                                    self.logger.write_event(
+                                        Some(task_id.as_str()),
+                                        Some(generation),
+                                        Some(&session_id),
+                                        Some(&turn_id),
+                                        "debug",
+                                        "progress",
+                                        &format!("agent output active (coalesced={suppressed_progress_events})"),
+                                    );
+                                    suppressed_progress_events = 0;
+                                } else {
+                                    suppressed_progress_events = suppressed_progress_events.saturating_add(1);
+                                }
+                            }
+                            SessionEvent::ToolActivity { tool, detail } => {
+                                let _ = progress_tx.try_send(ProgressEvent {
+                                    tracker_id: tracker_id.clone(),
+                                    task_id: task_id.clone(),
+                                    generation,
+                                    timestamp: Utc::now(),
+                                    message: redact_and_bound(&format!("{tool}: {detail}"), 256),
+                                });
+                            }
+                            SessionEvent::UsageUpdated { .. } => {
+                                if let Ok(Some(coverage)) =
+                                    record_usage(&self.journal, &run_ctx, &ev, Utc::now()).await
+                                    && let Some(limit) = effective_token_budget
+                                    && coverage.known_total_tokens > limit
+                                {
+                                    let _ = tokio::time::timeout(INTERRUPT_TIMEOUT, session.interrupt()).await;
+                                    close_session_bounded(session).await;
+                                    let reason = format!(
+                                        "advisory token budget exhausted ({}/{limit} tokens)",
+                                        coverage.known_total_tokens
+                                    );
+                                    let receipt = publish_agent_receipt(
+                                        &receipt_path,
+                                        &task_id,
+                                        generation,
+                                        &record.worktree_path,
+                                        &reason,
+                                    );
+                                    drop(agent_lock);
+                                    self.emit_budget_exhausted(&event_tx, &launch, reason, receipt).await;
+                                    return;
+                                }
+                            }
+                            SessionEvent::RateLimitUpdated { reset_at, detail } => {
+                                let _ = event_tx
+                                    .send(WorkerEventEnvelope {
+                                        tracker_id: tracker_id.clone(),
+                                        task_id: task_id.clone(),
+                                        generation,
+                                        event: WorkerEvent::RateLimitUpdated {
+                                            reset_at,
+                                            detail: redact_and_bound(&detail, 512),
+                                        },
+                                    })
+                                    .await;
+                            }
+                            SessionEvent::ApprovalRequested { detail, .. }
+                            | SessionEvent::InputRequested { detail, .. } => {
+                                let clean = redact_and_bound(&detail, 512);
+                                self.logger.write_event(
+                                    Some(task_id.as_str()),
+                                    Some(generation),
+                                    Some(&session_id),
+                                    Some(&turn_id),
+                                    "warn",
+                                    "operator_block",
+                                    &clean,
+                                );
+                                close_session_bounded(session).await;
+                                let _ = publish_agent_receipt(
+                                    &receipt_path,
+                                    &task_id,
+                                    generation,
+                                    &record.worktree_path,
+                                    &clean,
+                                );
+                                drop(agent_lock);
+                                self.emit_blocked(&event_tx, &launch, clean, false).await;
+                                return;
+                            }
+                            SessionEvent::TransportFailed { error } => {
+                                close_session_bounded(session).await;
+                                let receipt = publish_agent_receipt(
+                                    &receipt_path,
+                                    &task_id,
+                                    generation,
+                                    &record.worktree_path,
+                                    "transport failed",
+                                );
+                                drop(agent_lock);
+                                self.emit_failed(&event_tx, &launch, redact_agent_error(error), receipt).await;
+                                return;
+                            }
+                            SessionEvent::TurnCompleted { turn_id: cid, outcome, .. } => {
+                                match outcome {
+                                    TurnOutcome::Completed { mut final_result } => {
+                                        final_result.summary = redact_and_bound(&final_result.summary, 1024);
+                                        self.logger.write_event(
+                                            Some(task_id.as_str()),
+                                            Some(generation),
+                                            Some(&session_id),
+                                            Some(&cid),
+                                            "info",
+                                            "turn_completed",
+                                            &format!(
+                                                "turn `{cid}` completed ({:?}): {}",
+                                                final_result.status, final_result.summary
+                                            ),
+                                        );
+                                        let _ = event_tx
+                                            .send(WorkerEventEnvelope {
+                                                tracker_id: tracker_id.clone(),
+                                                task_id: task_id.clone(),
+                                                generation,
+                                                event: WorkerEvent::TurnCompleted {
+                                                    turn_id: cid,
+                                                    outcome: TurnOutcome::Completed {
+                                                        final_result: final_result.clone(),
+                                                    },
+                                                },
+                                            })
+                                            .await;
+
+                                        match final_result.status {
+                                            FinalResultStatus::Blocked => {
+                                                close_session_bounded(session).await;
+                                                let _ = publish_agent_receipt(
+                                                    &receipt_path,
+                                                    &task_id,
+                                                    generation,
+                                                    &record.worktree_path,
+                                                    "agent reported blocked",
+                                                );
+                                                drop(agent_lock);
+                                                return;
+                                            }
+                                            FinalResultStatus::ReadyForReview => {
+                                                ready_summary = final_result.summary;
+                                                break 'turn_loop;
+                                            }
+                                            FinalResultStatus::Continue => {
+                                                // SPEC: If both session limit and task allowance expire together,
+                                                // the task allowance wins!
+                                                if remaining_task_turns == 0 {
+                                                    close_session_bounded(session).await;
+                                                    let reason = format!(
+                                                        "task turn allowance exhausted ({} turns)",
+                                                        self.workflow.config.agent.max_task_turns
+                                                    );
+                                                    let receipt = publish_agent_receipt(
+                                                        &receipt_path,
+                                                        &task_id,
+                                                        generation,
+                                                        &record.worktree_path,
+                                                        &reason,
+                                                    );
+                                                    drop(agent_lock);
+                                                    self.emit_budget_exhausted(&event_tx, &launch, reason, receipt).await;
+                                                    return;
+                                                }
+
+                                                // Session turn limit reached while task allowance remains:
+                                                // clean teardown -> 1s RetryWait continuation recheck (0 failure retries).
+                                                if session_turns_used >= launch.session_max_turns {
+                                                    close_session_bounded(session).await;
+                                                    let _ = publish_agent_receipt(
+                                                        &receipt_path,
+                                                        &task_id,
+                                                        generation,
+                                                        &record.worktree_path,
+                                                        "session turn limit reached; scheduling 1s recheck",
+                                                    );
+                                                    drop(agent_lock);
+                                                    let _ = event_tx
+                                                        .send(WorkerEventEnvelope {
+                                                            tracker_id: tracker_id.clone(),
+                                                            task_id: task_id.clone(),
+                                                            generation,
+                                                            event: WorkerEvent::SessionRecheckRequested {
+                                                                summary: final_result.summary,
+                                                            },
+                                                        })
+                                                        .await;
+                                                    return;
+                                                }
+
+                                                // Same-session continuation: recheck task eligibility via tracker.
+                                                if let Ok(refreshed) = self.tracker.by_ids(std::slice::from_ref(&task_id)).await {
+                                                    let still_eligible = refreshed.first().is_some_and(|t| {
+                                                        t.state.is_active()
+                                                            && t.dispatchability.is_eligible()
+                                                    });
+                                                    if !still_eligible {
+                                                        close_session_bounded(session).await;
+                                                        let receipt = publish_agent_receipt(
+                                                            &receipt_path,
+                                                            &task_id,
+                                                            generation,
+                                                            &record.worktree_path,
+                                                            "task no longer eligible for continuation",
+                                                        );
+                                                        drop(agent_lock);
+                                                        self.emit_teardown(&event_tx, &launch, receipt, false, false).await;
+                                                        return;
+                                                    }
+                                                }
+
+                                                next_turn_input = TurnInput::Continuation {
+                                                    guidance: format!(
+                                                        "Continue task {} (session turn {}/{}). Prior summary: {}",
+                                                        launch.task.identifier,
+                                                        session_turns_used + 1,
+                                                        launch.session_max_turns,
+                                                        redact_and_bound(&final_result.summary, 512)
+                                                    ),
+                                                };
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    TurnOutcome::Failed { error } => {
+                                        close_session_bounded(session).await;
+                                        let receipt = publish_agent_receipt(
+                                            &receipt_path,
+                                            &task_id,
+                                            generation,
+                                            &record.worktree_path,
+                                            "turn failed",
+                                        );
+                                        drop(agent_lock);
+                                        self.emit_failed(&event_tx, &launch, redact_agent_error(error), receipt).await;
+                                        return;
+                                    }
+                                    TurnOutcome::Interrupted { reason } => {
+                                        close_session_bounded(session).await;
+                                        let receipt = publish_agent_receipt(
+                                            &receipt_path,
+                                            &task_id,
+                                            generation,
+                                            &record.worktree_path,
+                                            &reason,
+                                        );
+                                        drop(agent_lock);
+                                        self.emit_teardown(&event_tx, &launch, receipt, false, false).await;
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. ReadyForReview: close agent session, confirm process stopped, release agent lock,
+        // then enter `Verifying` and run configured verification commands under `symphony __worker-supervisor`.
+        close_session_bounded(session).await;
+        let agent_receipt = publish_agent_receipt(
+            &receipt_path,
+            &task_id,
+            generation,
+            &record.worktree_path,
+            "agent ready_for_review teardown complete",
+        );
+        drop(agent_lock);
+
+        // Check if cancellation arrived right before verification.
+        if let Ok(cmd) = cmd_rx.try_recv() {
+            let (was_canceled, was_shutdown) = classify_stop_cmd(Some(cmd));
+            self.emit_teardown(
+                &event_tx,
+                &launch,
+                agent_receipt,
+                was_canceled,
+                was_shutdown,
+            )
+            .await;
+            return;
+        }
+
+        let _ = event_tx
+            .send(WorkerEventEnvelope {
+                tracker_id: tracker_id.clone(),
+                task_id: task_id.clone(),
+                generation,
+                event: WorkerEvent::ReadyForVerification {
+                    summary: ready_summary.clone(),
+                    teardown_receipt: agent_receipt,
+                },
+            })
+            .await;
+
+        let remaining_ms = launch
+            .remaining_task_timeout
+            .saturating_sub(started_at.elapsed())
+            .as_millis() as u64;
+        if remaining_ms == 0 {
+            self.emit_budget_exhausted(
+                &event_tx,
+                &launch,
+                "task execution time allowance exhausted before verification".to_owned(),
+                None,
+            )
+            .await;
+            return;
+        }
+
+        let verify_outcome = run_verification_suite(
+            &self.supervisor_bin,
+            &self.locks_dir,
+            &self.receipts_dir,
+            &task_id,
+            generation,
+            &record.worktree_path,
+            &self.workflow.config.verification.commands,
+            self.workflow.config.verification.timeout_seconds,
+            Some(remaining_ms),
+            Some(&mut cmd_rx),
+        )
+        .await;
+
+        match verify_outcome {
+            VerificationRunOutcome::Stopped {
+                was_canceled,
+                was_shutdown,
+                receipt,
+            } => {
+                self.emit_teardown(&event_tx, &launch, receipt, was_canceled, was_shutdown)
+                    .await;
+            }
+            VerificationRunOutcome::Completed { results } => {
+                let all_passed = results.iter().all(|r| r.passed);
+                let inspection = match manager.inspect_worktree(&record) {
+                    Ok(ins) => ins,
+                    Err(err) => {
+                        self.emit_blocked(
+                            &event_tx,
+                            &launch,
+                            format!("worktree inspection failed after verification: {err}"),
+                            false,
+                        )
+                        .await;
+                        return;
+                    }
+                };
+
+                let review_record = ReviewRecord::from_inspection(
+                    task_id.as_str().to_owned(),
+                    launch.task.identifier.clone(),
+                    generation,
+                    all_passed,
+                    "autonomous",
+                    record.worktree_path.clone(),
+                    &inspection,
+                    results.clone(),
+                    Some(&ready_summary),
+                );
+                let evidence_path = review_record.write_durable(&self.evidence_dir).ok();
+
+                if all_passed {
+                    self.logger.write_event(
+                        Some(task_id.as_str()),
+                        Some(generation),
+                        Some(&session_id),
+                        None,
+                        "info",
+                        "verification_passed",
+                        &format!(
+                            "verification passed ({} commands); digest={}",
+                            results.len(),
+                            inspection.content_digest
+                        ),
+                    );
+                    let _ = event_tx
+                        .send(WorkerEventEnvelope {
+                            tracker_id,
+                            task_id,
+                            generation,
+                            event: WorkerEvent::VerificationPassed {
+                                worktree_content_digest: inspection.content_digest,
+                                evidence_path,
+                                summary: ready_summary,
+                            },
+                        })
+                        .await;
+                } else {
+                    let failed = results
+                        .iter()
+                        .find(|r| !r.passed)
+                        .expect("at least one failed command");
+                    let feedback = format_verification_feedback(failed);
+                    self.logger.write_event(
+                        Some(task_id.as_str()),
+                        Some(generation),
+                        Some(&session_id),
+                        None,
+                        "warn",
+                        "verification_failed",
+                        &format!(
+                            "verification command {:?} failed (exit={:?}, timed_out={})",
+                            failed.argv, failed.exit_status, failed.timed_out
+                        ),
+                    );
+                    let _ = event_tx
+                        .send(WorkerEventEnvelope {
+                            tracker_id,
+                            task_id,
+                            generation,
+                            event: WorkerEvent::VerificationFailed {
+                                command: failed.argv.clone(),
+                                exit_status: failed.exit_status,
+                                feedback,
+                            },
+                        })
+                        .await;
+                }
+            }
+            VerificationRunOutcome::Error(reason) => {
+                self.emit_blocked(&event_tx, &launch, reason, true).await;
+            }
+        }
+    }
+
+    async fn effective_advisory_token_budget(
+        &self,
+        tracker_id: &symphony_core::TrackerId,
+        task_id: &symphony_core::TaskId,
+    ) -> Option<u64> {
+        let base = self.advisory_token_budget?;
+        let extra = self
+            .journal
+            .get_task(tracker_id, task_id)
+            .await
+            .ok()
+            .flatten()
+            .map_or(0, |r| r.extra_tokens_allowance);
+        Some(base.saturating_add(extra))
+    }
+
+    async fn emit_blocked(
+        &self,
+        event_tx: &mpsc::Sender<WorkerEventEnvelope>,
+        launch: &WorkerLaunch,
+        reason: String,
+        fenced: bool,
+    ) {
+        let clean = redact_and_bound(&reason, 1024);
+        self.logger.write_event(
+            Some(launch.task_id.as_str()),
+            Some(launch.generation),
+            None,
+            None,
+            "warn",
+            "blocked",
+            &clean,
+        );
+        let _ = event_tx
+            .send(WorkerEventEnvelope {
+                tracker_id: launch.tracker_id.clone(),
+                task_id: launch.task_id.clone(),
+                generation: launch.generation,
+                event: WorkerEvent::Blocked {
+                    reason: clean,
+                    fenced,
+                },
+            })
+            .await;
+    }
+
+    async fn emit_budget_exhausted(
+        &self,
+        event_tx: &mpsc::Sender<WorkerEventEnvelope>,
+        launch: &WorkerLaunch,
+        reason: String,
+        teardown_receipt: Option<TeardownReceipt>,
+    ) {
+        let clean = redact_and_bound(&reason, 1024);
+        self.logger.write_event(
+            Some(launch.task_id.as_str()),
+            Some(launch.generation),
+            None,
+            None,
+            "warn",
+            "budget_exhausted",
+            &clean,
+        );
+        let _ = event_tx
+            .send(WorkerEventEnvelope {
+                tracker_id: launch.tracker_id.clone(),
+                task_id: launch.task_id.clone(),
+                generation: launch.generation,
+                event: WorkerEvent::BudgetExhausted {
+                    reason: clean,
+                    teardown_receipt,
+                },
+            })
+            .await;
+    }
+
+    async fn emit_failed(
+        &self,
+        event_tx: &mpsc::Sender<WorkerEventEnvelope>,
+        launch: &WorkerLaunch,
+        error: AgentError,
+        teardown_receipt: Option<TeardownReceipt>,
+    ) {
+        let error = redact_agent_error(error);
+        self.logger.write_event(
+            Some(launch.task_id.as_str()),
+            Some(launch.generation),
+            None,
+            None,
+            "warn",
+            "attempt_failed",
+            &error.to_string(),
+        );
+        let _ = event_tx
+            .send(WorkerEventEnvelope {
+                tracker_id: launch.tracker_id.clone(),
+                task_id: launch.task_id.clone(),
+                generation: launch.generation,
+                event: WorkerEvent::Failed {
+                    error,
+                    teardown_receipt,
+                },
+            })
+            .await;
+    }
+
+    async fn emit_teardown(
+        &self,
+        event_tx: &mpsc::Sender<WorkerEventEnvelope>,
+        launch: &WorkerLaunch,
+        receipt: Option<TeardownReceipt>,
+        was_canceled: bool,
+        was_shutdown: bool,
+    ) {
+        let _ = event_tx
+            .send(WorkerEventEnvelope {
+                tracker_id: launch.tracker_id.clone(),
+                task_id: launch.task_id.clone(),
+                generation: launch.generation,
+                event: WorkerEvent::TeardownComplete {
+                    receipt,
+                    was_canceled,
+                    was_shutdown,
+                },
+            })
+            .await;
+    }
+}
+
+pub enum VerificationRunOutcome {
+    Completed {
+        results: Vec<VerificationCommandResult>,
+    },
+    Stopped {
+        was_canceled: bool,
+        was_shutdown: bool,
+        receipt: Option<TeardownReceipt>,
+    },
+    Error(String),
+}
+
+/// Runs configured `verification.commands` argv arrays sequentially in `worktree_path`
+/// under `symphony __worker-supervisor` (owned process group, execution lock, restricted env,
+/// bounded output, timeout enforcement, and cooperative cancellation).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_verification_suite(
+    supervisor_bin: &Path,
+    locks_dir: &Path,
+    receipts_dir: &Path,
+    task_id: &symphony_core::TaskId,
+    generation: u64,
+    worktree_path: &Path,
+    commands: &[VerificationCommand],
+    timeout_seconds: u64,
+    remaining_task_ms: Option<u64>,
+    mut cmd_rx: Option<&mut mpsc::Receiver<WorkerCommand>>,
+) -> VerificationRunOutcome {
+    let Ok(lock_path) = lock_path_for_task(locks_dir, task_id) else {
+        return VerificationRunOutcome::Error("invalid task_id for verification lock".to_owned());
+    };
+    let mut results = Vec::with_capacity(commands.len());
+    let suite_start = Instant::now();
+    let per_cmd_timeout_ms = timeout_seconds.saturating_mul(1000).max(1);
+
+    for (idx, cmd) in commands.iter().enumerate() {
+        let Some(raw_program) = cmd.argv.first() else {
+            return VerificationRunOutcome::Error("empty verification command argv".to_owned());
+        };
+        let program = resolve_verifier_program(raw_program);
+        let args: Vec<String> = cmd.argv[1..].to_vec();
+
+        let effective_timeout_ms = match remaining_task_ms {
+            Some(rem) => {
+                let left = rem.saturating_sub(suite_start.elapsed().as_millis() as u64);
+                if left == 0 {
+                    results.push(VerificationCommandResult {
+                        argv: cmd.argv.clone(),
+                        exit_status: None,
+                        timed_out: true,
+                        passed: false,
+                        duration_ms: 0,
+                        output:
+                            "task execution time allowance exhausted before verification command"
+                                .to_owned(),
+                    });
+                    break;
+                }
+                per_cmd_timeout_ms.min(left)
+            }
+            None => per_cmd_timeout_ms,
+        };
+
+        let verify_receipt_path = receipts_dir.join(format!(
+            "{}-g{}-verify-{idx}.json",
+            task_id.as_str(),
+            generation
+        ));
+        let env = trusted_minimal_env(None, None);
+        let sup_spec = SupervisorLaunchSpec {
+            task_id: task_id.clone(),
+            generation,
+            worktree_path: worktree_path.to_path_buf(),
+            lock_path: lock_path.clone(),
+            receipt_path: verify_receipt_path,
+            program,
+            args,
+            env,
+            clear_env: true,
+            grace_period_ms: DEFAULT_TEARDOWN_GRACE_MS,
+            timeout_ms: Some(effective_timeout_ms),
+            pause_after_reap_before_receipt_ms: None,
+        };
+
+        let cmd_start = Instant::now();
+        let mut supervisor = match SupervisorProcess::spawn(supervisor_bin, &sup_spec).await {
+            Ok(s) => s,
+            Err(err) => {
+                return VerificationRunOutcome::Error(format!(
+                    "failed to spawn verifier supervisor: {err}"
+                ));
+            }
+        };
+
+        let mut output_lines: Vec<String> = Vec::new();
+        let mut exit_status: Option<i32> = None;
+        let mut timed_out = false;
+        let mut stop_requested: Option<(bool, bool)> = None;
+        let mut final_receipt: Option<TeardownReceipt> = None;
+
+        loop {
+            let next_cmd = async {
+                match cmd_rx.as_mut() {
+                    Some(rx) if stop_requested.is_none() => rx.recv().await,
+                    _ => std::future::pending().await,
+                }
+            };
+
+            tokio::select! {
+                biased;
+                maybe_cmd = next_cmd => {
+                    let (was_canceled, was_shutdown) = classify_stop_cmd(maybe_cmd);
+                    stop_requested = Some((was_canceled, was_shutdown));
+                    let reason = if was_canceled { "operator cancel during verification" } else { "service shutdown during verification" };
+                    let _ = supervisor.send_cancel(reason).await;
+                }
+                ev = supervisor.next_event() => {
+                    match ev {
+                        Ok(Some(SupervisorEvent::ChildStdout { line })) => {
+                            if output_lines.len() < MAX_VERIFIER_OUTPUT_LINES {
+                                output_lines.push(line);
+                            }
+                        }
+                        Ok(Some(SupervisorEvent::ChildStderr { line })) => {
+                            if output_lines.len() < MAX_VERIFIER_OUTPUT_LINES {
+                                output_lines.push(line);
+                            }
+                        }
+                        Ok(Some(SupervisorEvent::ChildReaped { exit_status: es, signal, .. })) => {
+                            exit_status = es;
+                            if es.is_none() && signal.is_some() && stop_requested.is_none() {
+                                timed_out = true;
+                            }
+                        }
+                        Ok(Some(SupervisorEvent::TeardownComplete { receipt })) => {
+                            if exit_status.is_none() {
+                                exit_status = receipt.exit_status;
+                            }
+                            final_receipt = Some(receipt);
+                            break;
+                        }
+                        Ok(Some(SupervisorEvent::LockContended { lock_path })) => {
+                            let _ = supervisor.wait().await;
+                            return VerificationRunOutcome::Error(format!(
+                                "verification execution lock contended at `{}`",
+                                lock_path.display()
+                            ));
+                        }
+                        Ok(Some(SupervisorEvent::TeardownUnconfirmed { reason })) => {
+                            let _ = supervisor.wait().await;
+                            return VerificationRunOutcome::Error(reason);
+                        }
+                        Ok(Some(SupervisorEvent::Error { message })) => {
+                            let _ = supervisor.wait().await;
+                            output_lines.push(message);
+                            break;
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+            }
+        }
+
+        let _ = supervisor.wait().await;
+
+        if let Some((was_canceled, was_shutdown)) = stop_requested {
+            return VerificationRunOutcome::Stopped {
+                was_canceled,
+                was_shutdown,
+                receipt: final_receipt,
+            };
+        }
+
+        let duration_ms = cmd_start.elapsed().as_millis() as u64;
+        if !timed_out && exit_status.is_none() && duration_ms >= effective_timeout_ms {
+            timed_out = true;
+        }
+        let passed = !timed_out && exit_status == Some(0);
+        let combined_output = redact_and_bound(&output_lines.join("\n"), MAX_COMMAND_OUTPUT_BYTES);
+
+        results.push(VerificationCommandResult {
+            argv: cmd.argv.clone(),
+            exit_status,
+            timed_out,
+            passed,
+            duration_ms,
+            output: combined_output,
+        });
+
+        if !passed {
+            break;
+        }
+    }
+
+    VerificationRunOutcome::Completed { results }
+}
+
+/// Validates that the worktree's current `content_digest` still matches `expected_digest`.
+/// Returns `Ok(())` when unchanged, or an error refusing completion when modified.
+pub fn revalidate_worktree_digest(worktree_identity: &str, expected_digest: &str) -> Result<()> {
+    let record = WorktreeRecord::from_identity_string(worktree_identity)
+        .context("failed to parse registered worktree identity")?;
+    let manager = WorktreeManager::new(&record.git_common_dir, &record.workspace_root)
+        .context("failed to initialize worktree manager for digest revalidation")?;
+    manager
+        .revalidate_worktree(&record)
+        .context("worktree revalidation failed before completion")?;
+    let inspection = manager
+        .inspect_worktree(&record)
+        .context("worktree inspection failed before completion")?;
+    if inspection.content_digest != expected_digest {
+        anyhow::bail!(
+            "refusing completion: worktree contents changed since last passing verification (verified={}, current={}); run `symphony task verify <ID>` first",
+            expected_digest,
+            inspection.content_digest
+        );
+    }
+    Ok(())
+}
+
+pub fn format_verification_feedback(failed: &VerificationCommandResult) -> String {
+    let status_desc = if failed.timed_out {
+        "timed out".to_owned()
+    } else {
+        match failed.exit_status {
+            Some(code) => format!("exit status {code}"),
+            None => "terminated by signal".to_owned(),
+        }
+    };
+    let raw = format!(
+        "Verification command failed: {:?} ({status_desc})\nOutput:\n{}",
+        failed.argv, failed.output
+    );
+    redact_and_bound(&raw, MAX_FEEDBACK_BYTES)
+}
+
+async fn close_session_bounded(session: Box<dyn Session>) {
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, session.close()).await;
+}
+
+fn publish_agent_receipt(
+    receipt_path: &Path,
+    task_id: &symphony_core::TaskId,
+    generation: u64,
+    worktree_path: &Path,
+    reason: &str,
+) -> Option<TeardownReceipt> {
+    let doc = TeardownReceiptDocument {
+        schema_version: 1,
+        task_id: task_id.clone(),
+        generation,
+        worktree_path: worktree_path.to_path_buf(),
+        confirmed_at: Utc::now(),
+        exit_status: Some(0),
+        signal: None,
+        child_reaped: true,
+        group_disappeared: true,
+        escalated_to_sigkill: false,
+        termination_reason: redact_and_bound(reason, 256),
+    };
+    write_teardown_receipt_durable(receipt_path, &doc).ok()
+}
+
+fn resolve_verifier_program(program: &str) -> PathBuf {
+    let path = Path::new(program);
+    if path.components().count() > 1 {
+        return path.to_path_buf();
+    }
+    if let Some(paths) = env::var_os("PATH") {
+        for dir in env::split_paths(&paths) {
+            let candidate = dir.join(path);
+            if candidate.is_file() {
+                return fs::canonicalize(&candidate).unwrap_or(candidate);
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+fn classify_stop_cmd(cmd: Option<WorkerCommand>) -> (bool, bool) {
+    match cmd {
+        Some(WorkerCommand::Cancel { .. }) => (true, false),
+        Some(WorkerCommand::Shutdown { .. }) | None => (false, true),
+        Some(WorkerCommand::InterruptTurn { .. }) => (false, false),
+    }
+}
+
+fn issue_from_task(task: &Task) -> Issue {
+    Issue {
+        id: task.id.as_str().to_owned(),
+        identifier: task.identifier.clone(),
+        title: task.title.clone(),
+        description: task.description.clone(),
+        priority: task.priority,
+        state: task.state.as_str().to_owned(),
+        labels: task.labels.clone(),
+        blockers: task
+            .dependencies
+            .iter()
+            .map(|dep| IssueBlocker {
+                id: dep.id.as_str().to_owned(),
+                identifier: dep.identifier.clone(),
+                title: dep.title.clone(),
+                state: dep.state.as_str().to_owned(),
+            })
+            .collect(),
+        created_at: task.created_at.map(|ts| ts.to_rfc3339()),
+        updated_at: task.updated_at.map(|ts| ts.to_rfc3339()),
+    }
+}
+
+fn map_authorization_error(error: AuthorizationError) -> AgentError {
+    let message = error.to_string();
+    match error {
+        AuthorizationError::AccountUnavailable { .. }
+        | AuthorizationError::UnauthorizedAccountClass { .. } => {
+            AgentError::Authentication { message }
+        }
+        AuthorizationError::RateLimited { reset_at } => AgentError::RateLimited {
+            reset_at: DateTime::parse_from_rfc3339(&reset_at)
+                .ok()
+                .map(|time| time.to_utc()),
+            message,
+        },
+        AuthorizationError::ProfileBroader { .. }
+        | AuthorizationError::ProfileMismatch { .. }
+        | AuthorizationError::ApprovalPolicyMismatch { .. }
+        | AuthorizationError::ProfileConfinementIncomplete { .. } => {
+            AgentError::PermissionDenied { message }
+        }
+        _ => AgentError::Unsupported { message },
+    }
+}
+
+fn redact_agent_error(error: AgentError) -> AgentError {
+    match error {
+        AgentError::Transient { message } => AgentError::Transient {
+            message: redact_and_bound(&message, 1024),
+        },
+        AgentError::RateLimited { reset_at, message } => AgentError::RateLimited {
+            reset_at,
+            message: redact_and_bound(&message, 1024),
+        },
+        AgentError::Authentication { message } => AgentError::Authentication {
+            message: redact_and_bound(&message, 1024),
+        },
+        AgentError::Unsupported { message } => AgentError::Unsupported {
+            message: redact_and_bound(&message, 1024),
+        },
+        AgentError::PermissionDenied { message } => AgentError::PermissionDenied {
+            message: redact_and_bound(&message, 1024),
+        },
+        AgentError::ProtocolMismatch { message } => AgentError::ProtocolMismatch {
+            message: redact_and_bound(&message, 1024),
+        },
+        AgentError::Permanent { message } => AgentError::Permanent {
+            message: redact_and_bound(&message, 1024),
+        },
+    }
+}

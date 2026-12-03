@@ -1,0 +1,1003 @@
+#![forbid(unsafe_code)]
+
+mod evidence;
+mod ipc;
+mod logging;
+mod project;
+mod service;
+mod views;
+mod worker;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use chrono::Utc;
+use clap::{Parser, Subcommand};
+use serde::Serialize;
+use symphony_agents::phase1_required_profile;
+use symphony_core::{
+    Attempt, Issue, Journal, ProjectDb, ServiceMetaRecord, ShutdownReport, Tracker, TrackerState,
+    Workflow,
+};
+use symphony_trackers::{
+    CreateTaskInput, LOCAL_TRACKER_ID, LocalTracker, LocalTrackerHook, phase1_tracker_kind,
+};
+
+use crate::ipc::{IpcClientError, IpcRequest, IpcResponse, send_request};
+use crate::project::{ProjectLock, ProjectPaths};
+use crate::service::{TestWorkerMode, run_service};
+use crate::views::{
+    LogsView, SNAPSHOT_MODE_OFFLINE, StatusView, TaskAddView, TaskListView, TaskView,
+    build_offline_status_view,
+};
+
+#[derive(Debug, Parser)]
+#[command(name = "symphony", version, about = "Local Symphony Phase 1 CLI")]
+struct Cli {
+    /// Optional project state directory override (also honored via SYMPHONY_STATE_DIR env var).
+    #[arg(long, global = true)]
+    state_dir: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Validate a workflow file and render deterministic example prompts without launching a provider or mutating the project.
+    Preflight {
+        /// Path to the workflow file (defaults to ./WORKFLOW.md).
+        #[arg(long, default_value = "WORKFLOW.md")]
+        workflow: PathBuf,
+
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Run the foreground Symphony scheduler service for this project.
+    Start {
+        /// Path to the workflow file (defaults to ./WORKFLOW.md).
+        #[arg(long, default_value = "WORKFLOW.md")]
+        workflow: PathBuf,
+
+        /// In-process / fixture worker behavior (launches zero real Codex processes).
+        #[arg(long, value_enum, hide = true)]
+        test_worker: Option<TestWorkerMode>,
+
+        /// Optional JSON fixture spec for `--test-worker supervised-fixture`.
+        #[arg(long, hide = true)]
+        fixture_spec: Option<PathBuf>,
+    },
+
+    /// Internal private worker supervisor entry point (uses stdin as controller-lifetime pipe).
+    #[command(name = "__worker-supervisor", hide = true)]
+    WorkerSupervisor,
+
+    /// Stop the running Symphony service gracefully and report final teardown status.
+    Stop {
+        /// Optional shutdown reason.
+        #[arg(long, default_value = "operator stop")]
+        reason: String,
+
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Manage local queue tasks and task lifecycle transitions.
+    Task {
+        #[command(subcommand)]
+        action: TaskAction,
+    },
+
+    /// Inspect live service status or the last committed offline snapshot.
+    Status {
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Show structured task events and activity logs.
+    Logs {
+        /// Task ID, identifier (e.g. SYM-1), or idempotency key.
+        id: String,
+
+        /// Maximum number of recent events to return.
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TaskAction {
+    /// Create a local task (use `--id KEY` for replay-safe idempotency).
+    Add {
+        /// Optional caller-supplied idempotency key.
+        #[arg(long = "id")]
+        idempotency_key: Option<String>,
+
+        /// Task title.
+        #[arg(long)]
+        title: String,
+
+        /// Optional task description.
+        #[arg(long)]
+        description: Option<String>,
+
+        /// Optional priority (1 = highest .. 4 = lowest).
+        #[arg(long)]
+        priority: Option<u8>,
+
+        /// Repeatable label tag.
+        #[arg(long = "label")]
+        labels: Vec<String>,
+
+        /// Repeatable dependency task ID, identifier, or idempotency key.
+        #[arg(long = "depends-on")]
+        depends_on: Vec<String>,
+
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// List local tasks with tracker eligibility and journal state.
+    List {
+        /// Optional tracker state filter (`Open`, `Done`, `Canceled`).
+        #[arg(long)]
+        state: Option<TrackerState>,
+
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Show detailed tracker and journal state for one task.
+    Show {
+        /// Task ID, identifier (e.g. SYM-1), or idempotency key.
+        id: String,
+
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Update priority (1..=4) of an Open task.
+    Priority {
+        /// Task ID, identifier, or idempotency key.
+        id: String,
+
+        /// Priority (1 = highest .. 4 = lowest).
+        priority: u8,
+
+        /// Optional optimistic concurrency revision check.
+        #[arg(long)]
+        expected_revision: Option<u64>,
+
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Cancel a task safely (requires a live service).
+    Cancel {
+        /// Task ID, identifier, or idempotency key.
+        id: String,
+
+        /// Cancellation reason.
+        #[arg(long, default_value = "operator canceled")]
+        reason: String,
+
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Retry a Blocked, BudgetExhausted, or HumanReview task (requires a live service).
+    Retry {
+        /// Task ID, identifier, or idempotency key.
+        id: String,
+
+        /// Change request feedback (required for HumanReview).
+        #[arg(long)]
+        changes: Option<String>,
+
+        /// Additional task turns allowance (for BudgetExhausted).
+        #[arg(long)]
+        add_turns: Option<u32>,
+
+        /// Additional active execution seconds allowance (for BudgetExhausted).
+        #[arg(long)]
+        add_seconds: Option<u64>,
+
+        /// Additional advisory token allowance (for BudgetExhausted).
+        #[arg(long)]
+        add_tokens: Option<u64>,
+
+        /// Expected task revision (required for BudgetExhausted extensions).
+        #[arg(long)]
+        expected_revision: Option<u64>,
+
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Re-run verification on a HumanReview task without starting Codex (requires a live service).
+    Verify {
+        /// Task ID, identifier, or idempotency key.
+        id: String,
+
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Mark an already verified HumanReview task Done (works online or offline under project lock).
+    Done {
+        /// Task ID, identifier, or idempotency key.
+        id: String,
+
+        /// Optional optimistic concurrency revision check.
+        #[arg(long)]
+        expected_revision: Option<u64>,
+
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Serialize)]
+struct PreflightReport {
+    status: &'static str,
+    mode: &'static str,
+    dispatch_enabled: bool,
+    provider_launched: bool,
+    project_mutated: bool,
+    workflow_path: PathBuf,
+    workflow_digest_sha256: String,
+    tracker: String,
+    workspace_root: PathBuf,
+    base_ref: String,
+    model: String,
+    effort: String,
+    account_class: String,
+    profile: String,
+    approval_policy: String,
+    verification_commands: usize,
+    rendered_first_attempt_bytes: usize,
+    rendered_retry_attempt_bytes: usize,
+    note: &'static str,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    // Run the private worker supervisor synchronously with zero Tokio overhead
+    // so it inherits minimal FDs and uses stdin as the controller-lifetime pipe.
+    if matches!(cli.command, Command::WorkerSupervisor) {
+        symphony_core::run_supervisor_from_stdio()
+            .map_err(|err| anyhow::anyhow!("worker supervisor failed: {err}"))?;
+        return Ok(());
+    }
+
+    init_tracing();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("failed to build Tokio runtime")?;
+    rt.block_on(run_async_cli(cli))
+}
+
+async fn run_async_cli(cli: Cli) -> Result<()> {
+    match cli.command {
+        Command::WorkerSupervisor => unreachable!("handled synchronously"),
+        Command::Preflight { workflow, json } => run_preflight(workflow, json),
+        Command::Start {
+            workflow,
+            test_worker,
+            fixture_spec,
+        } => {
+            let paths = ProjectPaths::resolve(cli.state_dir)?;
+            run_service(paths, workflow, test_worker, fixture_spec).await
+        }
+        Command::Stop { reason, json } => {
+            let paths = ProjectPaths::resolve(cli.state_dir)?;
+            run_stop(&paths, reason, json).await
+        }
+        Command::Task { action } => {
+            let paths = ProjectPaths::resolve(cli.state_dir)?;
+            run_task_action(&paths, action).await
+        }
+        Command::Status { json } => {
+            let paths = ProjectPaths::resolve(cli.state_dir)?;
+            run_status(&paths, json).await
+        }
+        Command::Logs { id, limit, json } => {
+            let paths = ProjectPaths::resolve(cli.state_dir)?;
+            run_logs(&paths, id, limit, json).await
+        }
+    }
+}
+
+fn init_tracing() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
+}
+
+fn run_preflight(workflow_path: PathBuf, json: bool) -> Result<()> {
+    let workflow = Workflow::load(&workflow_path)?;
+    anyhow::ensure!(
+        workflow.config.tracker.kind == phase1_tracker_kind(),
+        "tracker kind `{}` is not supported by symphony-trackers",
+        workflow.config.tracker.kind
+    );
+    anyhow::ensure!(
+        workflow.config.codex.profile.as_str() == phase1_required_profile(),
+        "codex profile `{}` does not match required profile `{}`",
+        workflow.config.codex.profile,
+        phase1_required_profile()
+    );
+    let example_issue = Issue::preflight_example();
+
+    let first_prompt = workflow.render_prompt(&example_issue, Attempt::First)?;
+    let retry_attempt = Attempt::retry(1).expect("1 is non-zero");
+    let retry_prompt = workflow.render_prompt(&example_issue, retry_attempt)?;
+
+    let report = PreflightReport {
+        status: "config_ok",
+        mode: "configuration-only",
+        dispatch_enabled: false,
+        provider_launched: false,
+        project_mutated: false,
+        workflow_path,
+        workflow_digest_sha256: workflow.digest.as_str().to_owned(),
+        tracker: workflow.config.tracker.kind.to_string(),
+        workspace_root: workflow.config.workspace.root.clone(),
+        base_ref: workflow.config.workspace.base_ref.to_string(),
+        model: workflow.config.codex.model.to_string(),
+        effort: workflow.config.codex.effort.to_string(),
+        account_class: workflow.config.codex.account_class.to_string(),
+        profile: workflow.config.codex.profile.to_string(),
+        approval_policy: workflow.config.codex.approval_policy.to_string(),
+        verification_commands: workflow.config.verification.commands.len(),
+        rendered_first_attempt_bytes: first_prompt.len(),
+        rendered_retry_attempt_bytes: retry_prompt.len(),
+        note: "Configuration-only preflight passed. Actual dispatch is disabled; live provider discovery and host confinement checks were not executed.",
+    };
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("Symphony preflight: OK (configuration-only; actual dispatch disabled)");
+        println!("  workflow: {}", report.workflow_path.display());
+        println!("  digest (sha256): {}", report.workflow_digest_sha256);
+        println!("  tracker: {}", report.tracker);
+        println!("  workspace.root: {}", report.workspace_root.display());
+        println!("  workspace.base_ref: {}", report.base_ref);
+        println!(
+            "  codex: model={} effort={} account={} profile={} approval={}",
+            report.model,
+            report.effort,
+            report.account_class,
+            report.profile,
+            report.approval_policy
+        );
+        println!("  verification.commands: {}", report.verification_commands);
+        println!(
+            "  prompt render: first={} bytes, retry(1)={} bytes",
+            report.rendered_first_attempt_bytes, report.rendered_retry_attempt_bytes
+        );
+        println!("  dispatch: disabled (no provider launched, no project mutated)");
+    }
+
+    Ok(())
+}
+
+async fn run_stop(paths: &ProjectPaths, reason: String, json: bool) -> Result<()> {
+    let req = IpcRequest::Stop { reason };
+    let data = require_live_service(paths, &req).await?;
+    let report: ShutdownReport = serde_json::from_value(data)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Symphony stopped: interrupted={}, cleanly_stopped={}, unconfirmed={}",
+            report.interrupted_workers,
+            report.cleanly_stopped_workers,
+            report.unconfirmed_workers.len()
+        );
+    }
+    Ok(())
+}
+
+async fn run_task_action(paths: &ProjectPaths, action: TaskAction) -> Result<()> {
+    match action {
+        TaskAction::Add {
+            idempotency_key,
+            title,
+            description,
+            priority,
+            labels,
+            depends_on,
+            json,
+        } => {
+            let input = CreateTaskInput {
+                idempotency_key,
+                title,
+                description,
+                priority,
+                labels,
+                dependencies: depends_on,
+                created_at: None,
+            };
+            let req = IpcRequest::TaskAdd {
+                input: input.clone(),
+            };
+            let view: TaskAddView = match send_request(&paths.socket_path, &req).await {
+                Ok(resp) => parse_ipc_data(resp)?,
+                Err(IpcClientError::Unavailable) => {
+                    // Offline mutation: acquire the project lock and run the exact same SQLite transaction.
+                    let _lock = acquire_offline_mutation_lock(paths)?;
+                    paths.ensure_dirs()?;
+                    let db = ProjectDb::open(&paths.db_path)?;
+                    let _journal = Journal::new(db.clone())?;
+                    let tracker = LocalTracker::new(db)?;
+                    let outcome = tracker.add_task_blocking(input)?;
+                    TaskAddView {
+                        service_running: false,
+                        replayed: outcome.replayed,
+                        task: outcome.task,
+                    }
+                }
+                Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
+            };
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&view)?);
+            } else {
+                let mode = if view.service_running {
+                    "online"
+                } else {
+                    "offline"
+                };
+                let replay_note = if view.replayed { " (replayed)" } else { "" };
+                println!(
+                    "{} ({}) [{} rev {}]{replay_note}: {} [mode: {mode}]",
+                    view.task.identifier,
+                    view.task.id,
+                    view.task.state,
+                    view.task.revision,
+                    view.task.title
+                );
+            }
+            Ok(())
+        }
+
+        TaskAction::List { state, json } => {
+            let req = IpcRequest::TaskList { state };
+            let view: TaskListView = match send_request(&paths.socket_path, &req).await {
+                Ok(resp) => parse_ipc_data(resp)?,
+                Err(IpcClientError::Unavailable) => read_task_list_offline(paths, state)?,
+                Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
+            };
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&view)?);
+            } else {
+                if !view.service_running {
+                    println!("Offline (last committed snapshot)");
+                }
+                if view.tasks.is_empty() {
+                    println!("No tasks.");
+                } else {
+                    for tv in &view.tasks {
+                        let prio = tv
+                            .task
+                            .priority
+                            .map_or_else(|| "-".to_owned(), |p| format!("P{p}"));
+                        let elig = match &tv.task.dispatchability {
+                            symphony_core::Dispatchability::Eligible => "eligible".to_owned(),
+                            symphony_core::Dispatchability::Ineligible { reason } => {
+                                format!("ineligible: {reason}")
+                            }
+                        };
+                        println!(
+                            "{} ({}) | {} | journal={} | {} | rev={} | {} | {}",
+                            tv.task.identifier,
+                            tv.task.id,
+                            prio,
+                            tv.journal_state,
+                            tv.task.state,
+                            tv.task.revision,
+                            elig,
+                            tv.task.title
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        TaskAction::Show { id, json } => {
+            let req = IpcRequest::TaskShow {
+                reference: id.clone(),
+            };
+            let view: TaskView = match send_request(&paths.socket_path, &req).await {
+                Ok(resp) => parse_ipc_data(resp)?,
+                Err(IpcClientError::Unavailable) => read_task_show_offline(paths, &id)?,
+                Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
+            };
+
+            print_task_view(&view, json)
+        }
+
+        TaskAction::Priority {
+            id,
+            priority,
+            expected_revision,
+            json,
+        } => {
+            let req = IpcRequest::TaskPriority {
+                reference: id.clone(),
+                priority: Some(priority),
+                expected_revision,
+            };
+            let view: TaskView = match send_request(&paths.socket_path, &req).await {
+                Ok(resp) => parse_ipc_data(resp)?,
+                Err(IpcClientError::Unavailable) => {
+                    let _lock = acquire_offline_mutation_lock(paths)?;
+                    paths.ensure_dirs()?;
+                    let db = ProjectDb::open(&paths.db_path)?;
+                    let journal = Journal::new(db.clone())?;
+                    let tracker = LocalTracker::new(db)?;
+                    let task =
+                        tracker.set_priority_blocking(&id, Some(priority), expected_revision)?;
+                    let jrec = journal.get_task_blocking(tracker.tracker_id(), &task.id)?;
+                    TaskView::from_parts(false, task, jrec)
+                }
+                Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
+            };
+
+            print_task_view(&view, json)
+        }
+
+        TaskAction::Cancel { id, reason, json } => {
+            let req = IpcRequest::TaskCancel {
+                reference: id,
+                reason,
+            };
+            let data = require_live_service(paths, &req).await?;
+            let view: TaskView = serde_json::from_value(data)?;
+            print_task_view(&view, json)
+        }
+
+        TaskAction::Retry {
+            id,
+            changes,
+            add_turns,
+            add_seconds,
+            add_tokens,
+            expected_revision,
+            json,
+        } => {
+            let req = IpcRequest::TaskRetry {
+                reference: id,
+                changes,
+                add_turns,
+                add_seconds,
+                add_tokens,
+                expected_revision,
+            };
+            let data = require_live_service(paths, &req).await?;
+            let view: TaskView = serde_json::from_value(data)?;
+            print_task_view(&view, json)
+        }
+
+        TaskAction::Verify { id, json } => {
+            let req = IpcRequest::TaskVerify { reference: id };
+            let data = require_live_service(paths, &req).await?;
+            let view: TaskView = serde_json::from_value(data)?;
+            print_task_view(&view, json)
+        }
+
+        TaskAction::Done {
+            id,
+            expected_revision,
+            json,
+        } => {
+            let req = IpcRequest::TaskDone {
+                reference: id.clone(),
+                expected_revision,
+            };
+            let view: TaskView = match send_request(&paths.socket_path, &req).await {
+                Ok(resp) => parse_ipc_data(resp)?,
+                Err(IpcClientError::Unavailable) => {
+                    // Offline closure of an already verified HumanReview task under project lock.
+                    let _lock = acquire_offline_mutation_lock(paths)?;
+                    paths.ensure_dirs()?;
+                    let db = ProjectDb::open(&paths.db_path)?;
+                    let journal = Journal::new(db.clone())?;
+                    let tracker = LocalTracker::new(db)?;
+                    let task_id = tracker.resolve_task_id_blocking(&id)?;
+                    if let Ok(Some(jrec)) =
+                        journal.get_task_blocking(tracker.tracker_id(), &task_id)
+                        && let (Some(identity), Some(expected_digest)) = (
+                            jrec.worktree_identity.as_deref(),
+                            jrec.verified_content_digest.as_deref(),
+                        )
+                        && symphony_core::WorktreeRecord::from_identity_string(identity).is_ok()
+                    {
+                        worker::revalidate_worktree_digest(identity, expected_digest)?;
+                    }
+                    let hook = Arc::new(LocalTrackerHook::new(tracker.tracker_id().clone()));
+                    let (jrec, _new_rev) = journal.mark_done_atomic_blocking_with_hook(
+                        tracker.tracker_id(),
+                        &task_id,
+                        expected_revision,
+                        hook,
+                        Utc::now(),
+                    )?;
+                    let task = tracker.get_task_blocking(task_id.as_str())?;
+                    TaskView::from_parts(false, task, Some(jrec))
+                }
+                Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
+            };
+
+            print_task_view(&view, json)
+        }
+    }
+}
+
+async fn run_status(paths: &ProjectPaths, json: bool) -> Result<()> {
+    let view: StatusView = match send_request(&paths.socket_path, &IpcRequest::Status).await {
+        Ok(resp) => parse_ipc_data(resp)?,
+        Err(IpcClientError::Unavailable) => read_status_offline(paths)?,
+        Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
+    };
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&view)?);
+    } else {
+        if view.service_running {
+            println!("Symphony status: RUNNING (live)");
+        } else {
+            println!("Symphony status: OFFLINE (last committed snapshot)");
+        }
+        println!("  project_id: {}", view.project_id);
+        println!("  state_dir: {}", view.state_dir);
+        if let Some(digest) = &view.workflow_digest {
+            println!("  workflow_digest: {digest}");
+        }
+        if let Some(polls) = view.poll_count {
+            println!("  polls: {polls}");
+        }
+        if let Some(last_poll) = view.last_poll_at {
+            println!("  last_poll_at: {}", last_poll.to_rfc3339());
+        }
+        if let Some(err) = &view.last_refresh_error {
+            println!("  last_refresh_error: {err}");
+        }
+        if let Some(err) = &view.last_candidate_error {
+            println!("  last_candidate_error: {err}");
+        }
+        if let Some(ps) = &view.provider_status {
+            println!("  provider ({}): {:?}", ps.provider, ps.health);
+            if let Some(reset) = ps.rate_limit_reset_at {
+                println!("    rate_limit_reset_at: {}", reset.to_rfc3339());
+            }
+            if let Some(reason) = &ps.reason {
+                println!("    reason: {reason}");
+            }
+        }
+        println!(
+            "  tasks: total={} queued={} active={} retry_wait={} human_review={} blocked={} budget_exhausted={} done={} canceled={}",
+            view.counts.total,
+            view.counts.queued,
+            view.counts.active,
+            view.counts.retry_wait,
+            view.counts.human_review,
+            view.counts.blocked,
+            view.counts.budget_exhausted,
+            view.counts.done,
+            view.counts.canceled
+        );
+        if !view.active_workers.is_empty() {
+            println!("  active_workers:");
+            for w in &view.active_workers {
+                println!(
+                    "    - {} ({}) gen={} state={} stopping={}",
+                    w.identifier, w.task_id, w.generation, w.tracker_state, w.stopping
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_logs(paths: &ProjectPaths, id: String, limit: usize, json: bool) -> Result<()> {
+    let req = IpcRequest::Logs {
+        reference: id.clone(),
+        limit,
+    };
+    let view: LogsView = match send_request(&paths.socket_path, &req).await {
+        Ok(resp) => parse_ipc_data(resp)?,
+        Err(IpcClientError::Unavailable) => read_logs_offline(paths, &id, limit)?,
+        Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
+    };
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&view)?);
+    } else {
+        if !view.service_running {
+            println!("Offline (last committed snapshot)");
+        }
+        println!("Logs for {} ({}):", view.identifier, view.task_id);
+        if view.events.is_empty() {
+            println!("  (no recorded events)");
+        } else {
+            for ev in &view.events {
+                let gen_s = ev
+                    .generation
+                    .map_or_else(|| "-".to_owned(), |g| format!("g{g}"));
+                println!(
+                    "  {} [{}] [{}] ({}) {}",
+                    ev.created_at.to_rfc3339(),
+                    ev.level,
+                    ev.event_kind,
+                    gen_s,
+                    ev.message
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn require_live_service(paths: &ProjectPaths, req: &IpcRequest) -> Result<serde_json::Value> {
+    match send_request(&paths.socket_path, req).await {
+        Ok(resp) => parse_ipc_raw(resp),
+        Err(IpcClientError::Unavailable) => {
+            if paths.lock_path.exists() && ProjectLock::try_acquire(&paths.lock_path)?.is_none() {
+                bail!(
+                    "retryable service error: project lock `{}` is held while control socket `{}` is unavailable; retry shortly",
+                    paths.lock_path.display(),
+                    paths.socket_path.display()
+                );
+            }
+            bail!("service is not running; execution controls require a live scheduler");
+        }
+        Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
+    }
+}
+
+fn acquire_offline_mutation_lock(paths: &ProjectPaths) -> Result<ProjectLock> {
+    match ProjectLock::try_acquire(&paths.lock_path)? {
+        Some(lock) => Ok(lock),
+        None => bail!(
+            "retryable service error: project lock `{}` is held while control socket `{}` is unavailable; retry shortly",
+            paths.lock_path.display(),
+            paths.socket_path.display()
+        ),
+    }
+}
+
+fn parse_ipc_raw(resp: IpcResponse) -> Result<serde_json::Value> {
+    match resp {
+        IpcResponse::Ok { data } => Ok(data),
+        IpcResponse::Err {
+            code,
+            retryable,
+            message,
+        } => {
+            if retryable {
+                bail!("retryable service error ({code}): {message}");
+            }
+            bail!("{code}: {message}");
+        }
+    }
+}
+
+fn parse_ipc_data<T: serde::de::DeserializeOwned>(resp: IpcResponse) -> Result<T> {
+    let raw = parse_ipc_raw(resp)?;
+    serde_json::from_value(raw).context("failed to decode service response payload")
+}
+
+fn read_task_list_offline(
+    paths: &ProjectPaths,
+    state_filter: Option<TrackerState>,
+) -> Result<TaskListView> {
+    if !paths.db_path.exists() {
+        return Ok(TaskListView {
+            service_running: false,
+            snapshot_mode: SNAPSHOT_MODE_OFFLINE.to_owned(),
+            tasks: Vec::new(),
+        });
+    }
+    let db = ProjectDb::open_read_only(&paths.db_path)?;
+    let tracker = LocalTracker::from_read_only(db.clone());
+    let journal = Journal::from_read_only(db);
+    let tasks = match state_filter {
+        Some(st) => tracker.by_states_blocking(&[st])?,
+        None => tracker.list_all_blocking()?,
+    };
+    let jrows = journal
+        .list_tasks_blocking(tracker.tracker_id())
+        .unwrap_or_default();
+    let jmap: HashMap<_, _> = jrows.into_iter().map(|r| (r.task_id.clone(), r)).collect();
+    let views = tasks
+        .into_iter()
+        .map(|task| {
+            let jrec = jmap.get(&task.id).cloned();
+            TaskView::from_parts(false, task, jrec)
+        })
+        .collect();
+    Ok(TaskListView {
+        service_running: false,
+        snapshot_mode: SNAPSHOT_MODE_OFFLINE.to_owned(),
+        tasks: views,
+    })
+}
+
+fn read_task_show_offline(paths: &ProjectPaths, reference: &str) -> Result<TaskView> {
+    if !paths.db_path.exists() {
+        bail!("task `{reference}` not found (no project database initialized)");
+    }
+    let db = ProjectDb::open_read_only(&paths.db_path)?;
+    let tracker = LocalTracker::from_read_only(db.clone());
+    let journal = Journal::from_read_only(db);
+    let task = tracker.get_task_blocking(reference)?;
+    let jrec = journal
+        .get_task_blocking(tracker.tracker_id(), &task.id)
+        .ok()
+        .flatten();
+    Ok(TaskView::from_parts(false, task, jrec))
+}
+
+fn read_status_offline(paths: &ProjectPaths) -> Result<StatusView> {
+    if !paths.db_path.exists() {
+        return Ok(build_offline_status_view(
+            paths.project_id.clone(),
+            paths.state_dir.to_string_lossy().into_owned(),
+            ServiceMetaRecord::default(),
+            None,
+            &[],
+        ));
+    }
+    let db = ProjectDb::open_read_only(&paths.db_path)?;
+    let tracker = LocalTracker::from_read_only(db.clone());
+    let journal = Journal::from_read_only(db);
+    let tasks = tracker.list_all_blocking().unwrap_or_default();
+    let jrows = journal
+        .list_tasks_blocking(tracker.tracker_id())
+        .unwrap_or_default();
+    let jmap: HashMap<_, _> = jrows.into_iter().map(|r| (r.task_id.clone(), r)).collect();
+    let views: Vec<TaskView> = tasks
+        .into_iter()
+        .map(|task| {
+            let jrec = jmap.get(&task.id).cloned();
+            TaskView::from_parts(false, task, jrec)
+        })
+        .collect();
+    let meta = journal.get_service_meta_blocking().unwrap_or_default();
+    let provider_status = journal.get_provider_status_blocking("codex").ok().flatten();
+    Ok(build_offline_status_view(
+        paths.project_id.clone(),
+        paths.state_dir.to_string_lossy().into_owned(),
+        meta,
+        provider_status,
+        &views,
+    ))
+}
+
+fn read_logs_offline(paths: &ProjectPaths, reference: &str, limit: usize) -> Result<LogsView> {
+    if !paths.db_path.exists() {
+        bail!("task `{reference}` not found (no project database initialized)");
+    }
+    let db = ProjectDb::open_read_only(&paths.db_path)?;
+    let tracker = LocalTracker::from_read_only(db.clone());
+    let journal = Journal::from_read_only(db);
+    let task = tracker.get_task_blocking(reference)?;
+    let tracker_id = symphony_core::TrackerId::new(LOCAL_TRACKER_ID).expect("local");
+    let mut events = journal
+        .list_events_blocking(&tracker_id, &task.id, limit)
+        .unwrap_or_default();
+    for ev in &mut events {
+        ev.message = logging::redact_secrets(&ev.message);
+    }
+    Ok(LogsView {
+        service_running: false,
+        snapshot_mode: SNAPSHOT_MODE_OFFLINE.to_owned(),
+        task_id: task.id.as_str().to_owned(),
+        identifier: task.identifier,
+        events,
+    })
+}
+
+fn print_task_view(view: &TaskView, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(view)?);
+    } else {
+        if !view.service_running {
+            println!("Offline (last committed snapshot)");
+        }
+        println!(
+            "{} ({}) — {}",
+            view.task.identifier, view.task.id, view.task.title
+        );
+        println!(
+            "  tracker_state: {} (rev {})",
+            view.task.state, view.task.revision
+        );
+        println!("  journal_state: {}", view.journal_state);
+        if let Some(p) = view.task.priority {
+            println!("  priority: P{p}");
+        }
+        if !view.task.labels.is_empty() {
+            println!("  labels: {}", view.task.labels.join(", "));
+        }
+        match &view.task.dispatchability {
+            symphony_core::Dispatchability::Eligible => println!("  dispatchability: eligible"),
+            symphony_core::Dispatchability::Ineligible { reason } => {
+                println!("  dispatchability: ineligible ({reason})")
+            }
+        }
+        if let Some(j) = &view.journal {
+            println!(
+                "  generation: {} (attempts={}, failures={}, turns={})",
+                j.current_generation, j.cumulative_attempts, j.failure_count, j.task_turns_used
+            );
+            if let Some(due) = j.retry_due_at {
+                println!("  retry_due_at: {}", due.to_rfc3339());
+            }
+            if let Some(reason) = &j.block_reason {
+                println!("  block_reason: {reason}");
+            }
+            if j.fenced {
+                println!("  fenced: true");
+            }
+            if let Some(wt) = &j.worktree_path {
+                println!("  worktree: {}", wt.display());
+            }
+            if let Some(ev) = &j.evidence_path {
+                println!("  evidence: {}", ev.display());
+            }
+            if j.usage.has_unknown_usage && j.usage.known_total_tokens == 0 {
+                println!(
+                    "  usage: unknown (has_unknown=true reset_anomaly={})",
+                    j.usage.reset_anomaly_detected
+                );
+            } else {
+                println!(
+                    "  usage: known_total_tokens={} has_unknown={} reset_anomaly={}",
+                    j.usage.known_total_tokens,
+                    j.usage.has_unknown_usage,
+                    j.usage.reset_anomaly_detected
+                );
+            }
+            if let Some(review) = &view.review {
+                println!(
+                    "  review: passed={} trigger={} digest={} files={} untracked={}",
+                    review.passed,
+                    review.trigger,
+                    review.worktree_content_digest,
+                    review.change_inventory.len(),
+                    review.untracked_files.len()
+                );
+            }
+        }
+    }
+    Ok(())
+}

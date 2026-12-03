@@ -1,0 +1,64 @@
+#![forbid(unsafe_code)]
+
+//! Core domain types, workflow parsing/rendering, discovery authorization,
+//! tracker/agent contracts, SQLite runtime journal, and deterministic scheduler
+//! for Symphony Phase 1.
+
+pub mod agent;
+pub mod clock;
+pub mod db;
+pub mod domain;
+pub mod journal;
+pub mod policy;
+pub mod prompt;
+pub mod scheduler;
+pub mod supervisor;
+pub mod tracker;
+pub mod workflow;
+pub mod worktree;
+
+pub use agent::{
+    Agent, AgentError, FinalResult, FinalResultStatus, ProgressEvent, RunContext, Session,
+    SessionEvent, TeardownReceipt, ThreadUsage, TurnInput, TurnOutcome, UsageCoverage,
+    UsageSnapshot, WorkerCommand, WorkerEvent, WorkerEventEnvelope, WorkerLaunch, WorkerSpawner,
+};
+pub use clock::{Clock, SystemClock, TokioAnchoredClock};
+pub use db::{DbError, ProjectDb};
+pub use domain::{Attempt, Issue, IssueBlocker, TaskId, TrackerId, WorkflowDigest};
+pub use journal::{
+    CancelOutcome, ClaimReceipt, ClaimRequest, GenerationRecord, Journal, JournalError,
+    JournalEventRecord, JournalState, JournalTaskRecord, OperatorRetryRequest, ProviderHealth,
+    ProviderStatus, ReconciliationReport, SeedJournalTask, ServiceMetaRecord,
+    compute_failure_backoff_seconds,
+};
+pub use policy::{
+    AccountClass, AccountObservation, ApprovalPolicy, AuthorizationError, AuthorizedExecution,
+    Availability, CapabilityStatus, ModelCapability, ModelId, ProfileConfinement, ProfileName,
+    ProfileObservation, REQUIRED_PROFILE_NAME, ReasoningEffort, authorize_discovery,
+};
+pub use prompt::{MAX_PROMPT_TEMPLATE_BYTES, PromptError, PromptTemplate};
+pub use scheduler::{
+    ActiveWorkerSummary, Scheduler, SchedulerControl, SchedulerHandle, SchedulerStatus,
+    ShutdownReport, admissible_journal_reservation, compare_candidate_rank, has_required_labels,
+};
+pub use supervisor::{
+    DEFAULT_TEARDOWN_GRACE_MS, GroupProbe, ReceiptVerification, RecoveryPaths, SupervisorCommand,
+    SupervisorError, SupervisorEvent, SupervisorLaunchSpec, SupervisorProcess,
+    TeardownReceiptDocument, WorktreeExecutionLock, lock_path_for_task, probe_process_alive,
+    probe_process_group, read_and_verify_teardown_receipt, receipt_path_for_generation,
+    reconcile_startup_from_disk, run_supervisor_from_stdio, write_teardown_receipt_durable,
+};
+pub use tracker::{
+    BoxFuture, DependencyRef, Dispatchability, LocalTrackerTxHook, Task, Tracker, TrackerError,
+    TrackerState,
+};
+pub use workflow::{
+    AgentLimitsConfig, BaseRef, CodexConfig, MAX_FRONT_MATTER_BYTES, MAX_WORKFLOW_BYTES,
+    PollingConfig, TrackerConfig, TrackerKind, VerificationCommand, VerificationConfig, Workflow,
+    WorkflowConfig, WorkflowError, WorkspaceConfig,
+};
+pub use worktree::{
+    WorktreeConfinementConfig, WorktreeError, WorktreeFileStatus, WorktreeInspection,
+    WorktreeManager, WorktreeRecord, build_confined_sandbox_command, trusted_minimal_env,
+    validate_task_key,
+};
