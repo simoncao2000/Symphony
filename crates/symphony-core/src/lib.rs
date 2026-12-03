@@ -10,6 +10,7 @@ pub mod clock;
 pub mod db;
 pub mod domain;
 pub mod hooks;
+pub mod interaction;
 pub mod journal;
 pub mod policy;
 pub mod prompt;
@@ -31,6 +32,12 @@ pub use db::{DbError, ProjectDb};
 pub use domain::{Attempt, Issue, IssueBlocker, TaskId, TrackerId, WorkflowDigest};
 pub use hooks::{
     HookExecutionOutcome, HookExecutionRequest, HookKind, hook_receipt_path, run_supervised_hook,
+};
+pub use interaction::{
+    ApprovalGrant, ConsequentialAction, ExecutionMode, InteractionConfig, InteractionDecision,
+    InteractionRequest, InteractionRequestKind, InteractionRequestStatus, LearnStage, LearnState,
+    ModeChangeReceipt, ModeChangeTiming, ModeSource, OwnershipClaim, ResolvedMode,
+    SessionMessageOutcome, SubtaskSpec, TaskOwner, resolve_effective_mode,
 };
 pub use journal::{
     CancelOutcome, ClaimReceipt, ClaimRequest, GenerationRecord, Journal, JournalError,

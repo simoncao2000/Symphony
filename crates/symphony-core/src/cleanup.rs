@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 use crate::agent::WorkerCommand;
 use crate::domain::{TaskId, TrackerId, WorkflowDigest};
 use crate::hooks::{HookExecutionOutcome, HookExecutionRequest, HookKind, run_supervised_hook};
+use crate::interaction::{ExecutionMode, TaskOwner};
 use crate::journal::{Journal, JournalState};
 use crate::policy::ProfileName;
 use crate::supervisor::{WorktreeExecutionLock, lock_path_for_task};
@@ -158,6 +159,25 @@ pub async fn reconcile_terminal_worktrees(
             let reason =
                 "unreviewed worktree (task canceled without accepted review); retaining worktree"
                     .to_owned();
+            record_retained_if_changed(journal, tracker_id, &rec, &reason, now).await;
+            report.retained.push(CleanupAction::Retained {
+                task_id: Some(rec.task_id),
+                path: wt_path,
+                reason,
+            });
+            continue;
+        }
+
+        // Human-owned or Learn-mode human-attempt worktrees -> always retain!
+        if rec.owner == TaskOwner::Human || rec.effective_mode == ExecutionMode::Learn {
+            if !wt_path.exists() {
+                continue;
+            }
+            let reason = if rec.effective_mode == ExecutionMode::Learn {
+                "Learn mode human attempt worktree; retaining worktree".to_owned()
+            } else {
+                "human-owned worktree; retaining worktree".to_owned()
+            };
             record_retained_if_changed(journal, tracker_id, &rec, &reason, now).await;
             report.retained.push(CleanupAction::Retained {
                 task_id: Some(rec.task_id),
@@ -435,6 +455,8 @@ pub async fn reconcile_terminal_worktrees(
                             Some(WorkerCommand::Cancel { reason })
                             | Some(WorkerCommand::Shutdown { reason })
                             | Some(WorkerCommand::InterruptTurn { reason }) => reason,
+                            Some(WorkerCommand::ApplyModeChange { .. })
+                            | Some(WorkerCommand::DeliverSessionMessage { .. }) => continue,
                             None => "shutdown channel closed".to_owned(),
                         };
                         Some(reason)

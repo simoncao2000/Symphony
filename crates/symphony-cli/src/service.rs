@@ -10,12 +10,13 @@ use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use symphony_agents::{authorize_discovery, codex::CodexAgent, phase1_required_profile};
 use symphony_core::{
-    Agent, AgentError, BaseRef, BoxFuture, CleanupContext, DEFAULT_TEARDOWN_GRACE_MS, Journal,
-    OperatorRetryRequest, ProgressEvent, ProjectDb, RecoveryPaths, ReloadAuthorizer, ReloadOutcome,
-    Scheduler, SchedulerHandle, SupervisorEvent, SupervisorLaunchSpec, SupervisorProcess,
-    TeardownReceipt, Tracker, WorkerCommand, WorkerEvent, WorkerEventEnvelope, WorkerLaunch,
-    WorkerSpawner, Workflow, WorkflowConfig, WorkflowFileFingerprint, WorktreeManager,
-    WorktreeRecord, lock_path_for_task, receipt_path_for_generation,
+    Agent, AgentError, BaseRef, BoxFuture, CleanupContext, DEFAULT_TEARDOWN_GRACE_MS,
+    ExecutionMode, InteractionDecision, Journal, OperatorRetryRequest, ProgressEvent, ProjectDb,
+    RecoveryPaths, ReloadAuthorizer, ReloadOutcome, Scheduler, SchedulerHandle, SupervisorEvent,
+    SupervisorLaunchSpec, SupervisorProcess, TeardownReceipt, Tracker, WorkerCommand, WorkerEvent,
+    WorkerEventEnvelope, WorkerLaunch, WorkerSpawner, Workflow, WorkflowConfig,
+    WorkflowFileFingerprint, WorktreeManager, WorktreeRecord, lock_path_for_task,
+    receipt_path_for_generation, resolve_effective_mode,
 };
 use symphony_trackers::{LocalTracker, phase1_tracker_kind};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -28,7 +29,8 @@ use crate::ipc::{IpcRequest, IpcResponse};
 use crate::logging::{MAX_FEEDBACK_BYTES, RotatingLogWriter, redact_and_bound, redact_secrets};
 use crate::project::{ProjectLock, ProjectPaths};
 use crate::views::{
-    LogsView, SNAPSHOT_MODE_LIVE, TaskAddView, TaskListView, TaskView, build_live_status_view,
+    DecomposeView, LearnHintView, LogsView, ModeView, SNAPSHOT_MODE_LIVE, TaskAddView,
+    TaskListView, TaskView, build_live_status_view,
 };
 use crate::worker::{
     AutonomousWorker, VerificationRunOutcome, format_verification_feedback,
@@ -570,7 +572,9 @@ fn classify_stop_cmd(cmd: Option<WorkerCommand>) -> (bool, bool) {
     match cmd {
         Some(WorkerCommand::Cancel { .. }) => (true, false),
         Some(WorkerCommand::Shutdown { .. }) | None => (false, true),
-        Some(WorkerCommand::InterruptTurn { .. }) => (false, false),
+        Some(WorkerCommand::InterruptTurn { .. })
+        | Some(WorkerCommand::ApplyModeChange { .. })
+        | Some(WorkerCommand::DeliverSessionMessage { .. }) => (false, false),
     }
 }
 
@@ -629,7 +633,9 @@ impl WorkerSpawner for ScriptedServiceWorker {
                         let (was_canceled, was_shutdown) = match cmd {
                             Some(WorkerCommand::Cancel { .. }) => (true, false),
                             Some(WorkerCommand::Shutdown { .. }) | None => (false, true),
-                            Some(WorkerCommand::InterruptTurn { .. }) => (false, false),
+                            Some(WorkerCommand::InterruptTurn { .. })
+                            | Some(WorkerCommand::ApplyModeChange { .. })
+                            | Some(WorkerCommand::DeliverSessionMessage { .. }) => (false, false),
                         };
                         let receipt = TeardownReceipt {
                             task_id: launch.task_id.clone(),
@@ -1332,18 +1338,61 @@ async fn dispatch_ipc(
             Ok(report) => (IpcResponse::ok(&report), Some(reason)),
             Err(err) => (IpcResponse::err("shutdown_error", false, err), Some(reason)),
         },
-        IpcRequest::TaskAdd { input } => match tracker.add_task(input).await {
-            Ok(outcome) => {
-                let _ = handle.trigger_tick().await;
-                let view = TaskAddView {
-                    service_running: true,
-                    replayed: outcome.replayed,
-                    task: outcome.task,
-                };
-                (IpcResponse::ok(&view), None)
+        IpcRequest::TaskAdd {
+            input,
+            mode,
+            owner,
+            parent,
+            workspace_key,
+        } => {
+            let parent_task_id = match parent {
+                Some(ref pref) => match tracker.resolve_task_id(pref).await {
+                    Ok(pid) => Some(pid),
+                    Err(err) => return (tracker_err_to_ipc(err), None),
+                },
+                None => None,
+            };
+            match tracker.add_task(input).await {
+                Ok(outcome) => {
+                    if mode.is_some()
+                        || owner.is_some()
+                        || parent_task_id.is_some()
+                        || workspace_key.is_some()
+                    {
+                        let meta = journal.get_service_meta().await.unwrap_or_default();
+                        let wf_mode = svc_ctx.current_workflow().config.interaction.mode;
+                        let resolved = resolve_effective_mode(
+                            mode,
+                            meta.project_mode.or(wf_mode),
+                            meta.global_mode,
+                        );
+                        if let Err(err) = journal
+                            .initialize_task_interaction(
+                                tracker.tracker_id(),
+                                &outcome.task.id,
+                                mode,
+                                resolved.mode,
+                                owner.unwrap_or_default(),
+                                parent_task_id,
+                                workspace_key,
+                                Utc::now(),
+                            )
+                            .await
+                        {
+                            return (journal_err_to_ipc(err), None);
+                        }
+                    }
+                    let _ = handle.trigger_tick().await;
+                    let view = TaskAddView {
+                        service_running: true,
+                        replayed: outcome.replayed,
+                        task: outcome.task,
+                    };
+                    (IpcResponse::ok(&view), None)
+                }
+                Err(err) => (tracker_err_to_ipc(err), None),
             }
-            Err(err) => (tracker_err_to_ipc(err), None),
-        },
+        }
         IpcRequest::TaskList { state } => {
             match build_task_views_live(tracker, journal, state).await {
                 Ok(tasks) => {
@@ -1520,6 +1569,253 @@ async fn dispatch_ipc(
             },
             Err(err) => (tracker_err_to_ipc(err), None),
         },
+        IpcRequest::ModeShow => {
+            let meta = journal.get_service_meta().await.unwrap_or_default();
+            let project_mode = meta.project_mode.or(svc_ctx.current_workflow().config.interaction.mode);
+            let resolved = resolve_effective_mode(None, project_mode, meta.global_mode);
+            let view = ModeView {
+                service_running: true,
+                global_mode: meta.global_mode,
+                project_mode,
+                effective_mode: resolved.mode,
+                source: resolved.source,
+            };
+            (IpcResponse::ok(&view), None)
+        }
+        IpcRequest::ModeSetGlobal { mode } => match handle.set_global_mode(mode).await {
+            Ok(meta) => {
+                let project_mode = meta.project_mode.or(svc_ctx.current_workflow().config.interaction.mode);
+                let resolved = resolve_effective_mode(None, project_mode, meta.global_mode);
+                let view = ModeView {
+                    service_running: true,
+                    global_mode: meta.global_mode,
+                    project_mode,
+                    effective_mode: resolved.mode,
+                    source: resolved.source,
+                };
+                (IpcResponse::ok(&view), None)
+            }
+            Err(err) => (journal_err_to_ipc(err), None),
+        },
+        IpcRequest::ModeSetProject { mode } => match handle.set_project_mode(mode).await {
+            Ok(meta) => {
+                let project_mode = meta.project_mode.or(svc_ctx.current_workflow().config.interaction.mode);
+                let resolved = resolve_effective_mode(None, project_mode, meta.global_mode);
+                let view = ModeView {
+                    service_running: true,
+                    global_mode: meta.global_mode,
+                    project_mode,
+                    effective_mode: resolved.mode,
+                    source: resolved.source,
+                };
+                (IpcResponse::ok(&view), None)
+            }
+            Err(err) => (journal_err_to_ipc(err), None),
+        },
+        IpcRequest::TaskMode { reference, mode } => match tracker.resolve_task_id(&reference).await {
+            Ok(task_id) => match handle.set_task_mode(task_id, mode).await {
+                Ok(receipt) => (IpcResponse::ok(&receipt), None),
+                Err(err) => (journal_err_to_ipc(err), None),
+            },
+            Err(err) => (tracker_err_to_ipc(err), None),
+        },
+        IpcRequest::TaskOwner { reference, owner } => {
+            match tracker.resolve_task_id(&reference).await {
+                Ok(task_id) => match handle.set_task_owner(task_id.clone(), owner).await {
+                    Ok(jrec) => match tracker.get_task(task_id.as_str()).await {
+                        Ok(task) => {
+                            let view = TaskView::from_parts(true, task, Some(jrec));
+                            (IpcResponse::ok(&view), None)
+                        }
+                        Err(err) => (tracker_err_to_ipc(err), None),
+                    },
+                    Err(err) => (journal_err_to_ipc(err), None),
+                },
+                Err(err) => (tracker_err_to_ipc(err), None),
+            }
+        }
+        IpcRequest::TaskApprove {
+            reference,
+            request_id,
+            revision,
+            note,
+        } => match tracker.resolve_task_id(&reference).await {
+            Ok(task_id) => match handle
+                .resolve_interaction_request(
+                    task_id.clone(),
+                    request_id,
+                    revision,
+                    InteractionDecision::Approve,
+                    note,
+                )
+                .await
+            {
+                Ok((jrec, _req)) => match tracker.get_task(task_id.as_str()).await {
+                    Ok(task) => (IpcResponse::ok(&TaskView::from_parts(true, task, Some(jrec))), None),
+                    Err(err) => (tracker_err_to_ipc(err), None),
+                },
+                Err(err) => (journal_err_to_ipc(err), None),
+            },
+            Err(err) => (tracker_err_to_ipc(err), None),
+        },
+        IpcRequest::TaskReject {
+            reference,
+            request_id,
+            revision,
+            reason,
+        } => match tracker.resolve_task_id(&reference).await {
+            Ok(task_id) => match handle
+                .resolve_interaction_request(
+                    task_id.clone(),
+                    request_id,
+                    revision,
+                    InteractionDecision::Reject,
+                    reason,
+                )
+                .await
+            {
+                Ok((jrec, _req)) => match tracker.get_task(task_id.as_str()).await {
+                    Ok(task) => (IpcResponse::ok(&TaskView::from_parts(true, task, Some(jrec))), None),
+                    Err(err) => (tracker_err_to_ipc(err), None),
+                },
+                Err(err) => (journal_err_to_ipc(err), None),
+            },
+            Err(err) => (tracker_err_to_ipc(err), None),
+        },
+        IpcRequest::TaskRespond {
+            reference,
+            request_id,
+            revision,
+            answer,
+        } => match tracker.resolve_task_id(&reference).await {
+            Ok(task_id) => match handle
+                .resolve_interaction_request(
+                    task_id.clone(),
+                    request_id,
+                    revision,
+                    InteractionDecision::Answer,
+                    Some(answer),
+                )
+                .await
+            {
+                Ok((jrec, _req)) => match tracker.get_task(task_id.as_str()).await {
+                    Ok(task) => (IpcResponse::ok(&TaskView::from_parts(true, task, Some(jrec))), None),
+                    Err(err) => (tracker_err_to_ipc(err), None),
+                },
+                Err(err) => (journal_err_to_ipc(err), None),
+            },
+            Err(err) => (tracker_err_to_ipc(err), None),
+        },
+        IpcRequest::TaskDecompose {
+            parent_reference,
+            subtasks,
+        } => match tracker.resolve_task_id(&parent_reference).await {
+            Ok(parent_id) => {
+                let mut created = Vec::new();
+                for spec in subtasks {
+                    let input = symphony_trackers::CreateTaskInput {
+                        idempotency_key: None,
+                        title: spec.title,
+                        description: spec.description,
+                        priority: None,
+                        labels: vec!["collaborate".to_owned()],
+                        dependencies: Vec::new(),
+                        created_at: None,
+                    };
+                    let outcome = match tracker.add_task(input).await {
+                        Ok(o) => o,
+                        Err(err) => return (tracker_err_to_ipc(err), None),
+                    };
+                    let jrec = match journal
+                        .initialize_task_interaction(
+                            tracker.tracker_id(),
+                            &outcome.task.id,
+                            Some(ExecutionMode::Collaborate),
+                            ExecutionMode::Collaborate,
+                            spec.owner,
+                            Some(parent_id.clone()),
+                            spec.workspace_key,
+                            Utc::now(),
+                        )
+                        .await
+                    {
+                        Ok(r) => r,
+                        Err(err) => return (journal_err_to_ipc(err), None),
+                    };
+                    created.push(TaskView::from_parts(true, outcome.task, Some(jrec)));
+                }
+                let _ = handle.trigger_tick().await;
+                let view = DecomposeView {
+                    service_running: true,
+                    parent_task_id: parent_id.as_str().to_owned(),
+                    subtasks: created,
+                };
+                (IpcResponse::ok(&view), None)
+            }
+            Err(err) => (tracker_err_to_ipc(err), None),
+        },
+        IpcRequest::TaskMessage { reference, text } => {
+            match tracker.resolve_task_id(&reference).await {
+                Ok(task_id) => match handle.send_session_message(task_id, text).await {
+                    Ok(outcome) => (IpcResponse::ok(&outcome), None),
+                    Err(err) => (journal_err_to_ipc(err), None),
+                },
+                Err(err) => (tracker_err_to_ipc(err), None),
+            }
+        }
+        IpcRequest::TaskLearnHint { reference } => {
+            match tracker.resolve_task_id(&reference).await {
+                Ok(task_id) => match handle.learn_hint(task_id.clone()).await {
+                    Ok((jrec, hint)) => {
+                        let (revealed, total) = jrec
+                            .learn_state
+                            .as_ref()
+                            .map(|l| (l.hints_revealed, l.hints.len()))
+                            .unwrap_or((0, 0));
+                        let view = LearnHintView {
+                            service_running: true,
+                            task_id: task_id.as_str().to_owned(),
+                            hint,
+                            hints_revealed: revealed,
+                            hints_total: total,
+                        };
+                        (IpcResponse::ok(&view), None)
+                    }
+                    Err(err) => (journal_err_to_ipc(err), None),
+                },
+                Err(err) => (tracker_err_to_ipc(err), None),
+            }
+        }
+        IpcRequest::TaskLearnSubmit { reference, notes } => {
+            match tracker.resolve_task_id(&reference).await {
+                Ok(task_id) => {
+                    let digest = if let Ok(Some(jrec)) =
+                        journal.get_task(tracker.tracker_id(), &task_id).await
+                        && let Some(identity) = jrec.worktree_identity.as_deref()
+                        && let Ok(wt_rec) = WorktreeRecord::from_identity_string(identity)
+                        && let Ok(mgr) = WorktreeManager::new(
+                            &wt_rec.git_common_dir,
+                            &wt_rec.workspace_root,
+                        )
+                    {
+                        mgr.inspect_worktree(&wt_rec).ok().map(|i| i.content_digest)
+                    } else {
+                        None
+                    };
+                    match handle.learn_submit(task_id.clone(), digest, notes).await {
+                        Ok(jrec) => match tracker.get_task(task_id.as_str()).await {
+                            Ok(task) => (
+                                IpcResponse::ok(&TaskView::from_parts(true, task, Some(jrec))),
+                                None,
+                            ),
+                            Err(err) => (tracker_err_to_ipc(err), None),
+                        },
+                        Err(err) => (journal_err_to_ipc(err), None),
+                    }
+                }
+                Err(err) => (tracker_err_to_ipc(err), None),
+            }
+        }
     }
 }
 
@@ -1807,6 +2103,9 @@ fn journal_err_to_ipc(err: symphony_core::JournalError) -> IpcResponse {
         JournalError::BudgetExhausted { .. } => "budget_exhausted",
         JournalError::InvalidTransition { .. } => "invalid_transition",
         JournalError::StaleRevision { .. } => "stale_revision",
+        JournalError::OwnershipConflict { .. } => "ownership_conflict",
+        JournalError::ObsoleteRequest { .. } => "obsolete_request",
+        JournalError::UnsupportedOperation { .. } => "unsupported",
         JournalError::Tracker(te) => return tracker_err_to_ipc(te.clone()),
         JournalError::Db(_) | JournalError::Sqlite(_) | JournalError::CorruptState { .. } => {
             "journal_error"

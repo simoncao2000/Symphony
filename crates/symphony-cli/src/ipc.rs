@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use symphony_core::TrackerState;
+use symphony_core::{ExecutionMode, SubtaskSpec, TaskOwner, TrackerState};
 use symphony_trackers::CreateTaskInput;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -17,6 +17,14 @@ pub enum IpcRequest {
     },
     TaskAdd {
         input: CreateTaskInput,
+        #[serde(default)]
+        mode: Option<ExecutionMode>,
+        #[serde(default)]
+        owner: Option<TaskOwner>,
+        #[serde(default)]
+        parent: Option<String>,
+        #[serde(default)]
+        workspace_key: Option<String>,
     },
     TaskList {
         state: Option<TrackerState>,
@@ -51,6 +59,54 @@ pub enum IpcRequest {
     Logs {
         reference: String,
         limit: usize,
+    },
+    ModeShow,
+    ModeSetGlobal {
+        mode: Option<ExecutionMode>,
+    },
+    ModeSetProject {
+        mode: Option<ExecutionMode>,
+    },
+    TaskMode {
+        reference: String,
+        mode: ExecutionMode,
+    },
+    TaskOwner {
+        reference: String,
+        owner: TaskOwner,
+    },
+    TaskApprove {
+        reference: String,
+        request_id: String,
+        revision: u64,
+        note: Option<String>,
+    },
+    TaskReject {
+        reference: String,
+        request_id: String,
+        revision: u64,
+        reason: Option<String>,
+    },
+    TaskRespond {
+        reference: String,
+        request_id: String,
+        revision: u64,
+        answer: String,
+    },
+    TaskDecompose {
+        parent_reference: String,
+        subtasks: Vec<SubtaskSpec>,
+    },
+    TaskMessage {
+        reference: String,
+        text: String,
+    },
+    TaskLearnHint {
+        reference: String,
+    },
+    TaskLearnSubmit {
+        reference: String,
+        notes: Option<String>,
     },
 }
 

@@ -533,7 +533,9 @@ impl WorkerSpawner for RecordingWorker {
                     let (was_canceled, was_shutdown) = match cmd {
                         WorkerCommand::Cancel { .. } => (true, false),
                         WorkerCommand::Shutdown { .. } => (false, true),
-                        WorkerCommand::InterruptTurn { .. } => (false, false),
+                        WorkerCommand::InterruptTurn { .. }
+                        | WorkerCommand::ApplyModeChange { .. }
+                        | WorkerCommand::DeliverSessionMessage { .. } => (false, false),
                     };
                     let _ = event_tx
                         .send(WorkerEventEnvelope {

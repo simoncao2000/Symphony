@@ -441,6 +441,10 @@ impl<C: Clock + 'static> WorkerSpawner for HoldWorker<C> {
                             Some(WorkerCommand::Cancel { reason }) => (reason, true, false),
                             Some(WorkerCommand::Shutdown { reason }) => (reason, false, true),
                             Some(WorkerCommand::InterruptTurn { reason }) => (reason, false, false),
+                            Some(WorkerCommand::ApplyModeChange { .. })
+                            | Some(WorkerCommand::DeliverSessionMessage { .. }) => {
+                                ("control".to_owned(), false, false)
+                            }
                             None => ("closed".to_owned(), false, true),
                         };
                         stopped.lock().unwrap().push((launch.task_id.clone(), reason));

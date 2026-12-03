@@ -16,6 +16,10 @@ use crate::agent::{
 use crate::cleanup::{CleanupContext, CleanupReport, reconcile_terminal_worktrees};
 use crate::clock::{Clock, SystemClock};
 use crate::domain::{TaskId, TrackerId, WorkflowDigest};
+use crate::interaction::{
+    ExecutionMode, InteractionDecision, InteractionRequest, InteractionRequestKind, LearnStage,
+    ModeChangeReceipt, ModeChangeTiming, SessionMessageOutcome, TaskOwner, resolve_effective_mode,
+};
 use crate::journal::{
     CancelOutcome, Journal, JournalError, JournalState, JournalTaskRecord, OperatorRetryRequest,
     ProviderHealth, ProviderStatus, ReconciliationReport, ServiceMetaRecord,
@@ -81,6 +85,17 @@ pub fn admissible_journal_reservation(
         None => Some(None),
         Some(rec) => {
             if rec.fenced {
+                return None;
+            }
+            // Human-owned tasks are never dispatched for agent edits, except during the
+            // read-only Learn review stage after the human submits their attempt (Phase 3D).
+            if rec.owner == TaskOwner::Human
+                && !(rec.effective_mode == ExecutionMode::Learn
+                    && rec
+                        .learn_state
+                        .as_ref()
+                        .is_some_and(|l| l.stage == LearnStage::Reviewing))
+            {
                 return None;
             }
             match rec.state {
@@ -179,6 +194,47 @@ pub enum SchedulerControl {
     },
     ReconcileCleanup {
         reply: oneshot::Sender<CleanupReport>,
+    },
+    SetGlobalMode {
+        mode: Option<ExecutionMode>,
+        reply: oneshot::Sender<Result<ServiceMetaRecord, JournalError>>,
+    },
+    SetProjectMode {
+        mode: Option<ExecutionMode>,
+        reply: oneshot::Sender<Result<ServiceMetaRecord, JournalError>>,
+    },
+    SetTaskMode {
+        task_id: TaskId,
+        mode: ExecutionMode,
+        reply: oneshot::Sender<Result<ModeChangeReceipt, JournalError>>,
+    },
+    SetTaskOwner {
+        task_id: TaskId,
+        owner: TaskOwner,
+        reply: oneshot::Sender<Result<JournalTaskRecord, JournalError>>,
+    },
+    ResolveInteractionRequest {
+        task_id: TaskId,
+        request_id: String,
+        expected_revision: u64,
+        decision: InteractionDecision,
+        note: Option<String>,
+        reply: oneshot::Sender<Result<(JournalTaskRecord, InteractionRequest), JournalError>>,
+    },
+    SendSessionMessage {
+        task_id: TaskId,
+        text: String,
+        reply: oneshot::Sender<Result<SessionMessageOutcome, JournalError>>,
+    },
+    LearnHint {
+        task_id: TaskId,
+        reply: oneshot::Sender<Result<(JournalTaskRecord, Option<String>), JournalError>>,
+    },
+    LearnSubmit {
+        task_id: TaskId,
+        human_attempt_digest: Option<String>,
+        notes: Option<String>,
+        reply: oneshot::Sender<Result<JournalTaskRecord, JournalError>>,
     },
     Shutdown {
         reason: String,
@@ -300,6 +356,167 @@ impl SchedulerHandle {
         rx.await.map_err(|_| "scheduler dropped reply".to_owned())
     }
 
+    pub async fn set_global_mode(
+        &self,
+        mode: Option<ExecutionMode>,
+    ) -> Result<ServiceMetaRecord, JournalError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(SchedulerControl::SetGlobalMode { mode, reply })
+            .await
+            .map_err(|_| JournalError::CorruptState {
+                detail: "scheduler stopped".to_owned(),
+            })?;
+        rx.await.map_err(|_| JournalError::CorruptState {
+            detail: "scheduler dropped reply".to_owned(),
+        })?
+    }
+
+    pub async fn set_project_mode(
+        &self,
+        mode: Option<ExecutionMode>,
+    ) -> Result<ServiceMetaRecord, JournalError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(SchedulerControl::SetProjectMode { mode, reply })
+            .await
+            .map_err(|_| JournalError::CorruptState {
+                detail: "scheduler stopped".to_owned(),
+            })?;
+        rx.await.map_err(|_| JournalError::CorruptState {
+            detail: "scheduler dropped reply".to_owned(),
+        })?
+    }
+
+    pub async fn set_task_mode(
+        &self,
+        task_id: TaskId,
+        mode: ExecutionMode,
+    ) -> Result<ModeChangeReceipt, JournalError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(SchedulerControl::SetTaskMode {
+                task_id,
+                mode,
+                reply,
+            })
+            .await
+            .map_err(|_| JournalError::CorruptState {
+                detail: "scheduler stopped".to_owned(),
+            })?;
+        rx.await.map_err(|_| JournalError::CorruptState {
+            detail: "scheduler dropped reply".to_owned(),
+        })?
+    }
+
+    pub async fn set_task_owner(
+        &self,
+        task_id: TaskId,
+        owner: TaskOwner,
+    ) -> Result<JournalTaskRecord, JournalError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(SchedulerControl::SetTaskOwner {
+                task_id,
+                owner,
+                reply,
+            })
+            .await
+            .map_err(|_| JournalError::CorruptState {
+                detail: "scheduler stopped".to_owned(),
+            })?;
+        rx.await.map_err(|_| JournalError::CorruptState {
+            detail: "scheduler dropped reply".to_owned(),
+        })?
+    }
+
+    pub async fn resolve_interaction_request(
+        &self,
+        task_id: TaskId,
+        request_id: String,
+        expected_revision: u64,
+        decision: InteractionDecision,
+        note: Option<String>,
+    ) -> Result<(JournalTaskRecord, InteractionRequest), JournalError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(SchedulerControl::ResolveInteractionRequest {
+                task_id,
+                request_id,
+                expected_revision,
+                decision,
+                note,
+                reply,
+            })
+            .await
+            .map_err(|_| JournalError::CorruptState {
+                detail: "scheduler stopped".to_owned(),
+            })?;
+        rx.await.map_err(|_| JournalError::CorruptState {
+            detail: "scheduler dropped reply".to_owned(),
+        })?
+    }
+
+    pub async fn send_session_message(
+        &self,
+        task_id: TaskId,
+        text: String,
+    ) -> Result<SessionMessageOutcome, JournalError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(SchedulerControl::SendSessionMessage {
+                task_id,
+                text,
+                reply,
+            })
+            .await
+            .map_err(|_| JournalError::CorruptState {
+                detail: "scheduler stopped".to_owned(),
+            })?;
+        rx.await.map_err(|_| JournalError::CorruptState {
+            detail: "scheduler dropped reply".to_owned(),
+        })?
+    }
+
+    pub async fn learn_hint(
+        &self,
+        task_id: TaskId,
+    ) -> Result<(JournalTaskRecord, Option<String>), JournalError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(SchedulerControl::LearnHint { task_id, reply })
+            .await
+            .map_err(|_| JournalError::CorruptState {
+                detail: "scheduler stopped".to_owned(),
+            })?;
+        rx.await.map_err(|_| JournalError::CorruptState {
+            detail: "scheduler dropped reply".to_owned(),
+        })?
+    }
+
+    pub async fn learn_submit(
+        &self,
+        task_id: TaskId,
+        human_attempt_digest: Option<String>,
+        notes: Option<String>,
+    ) -> Result<JournalTaskRecord, JournalError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(SchedulerControl::LearnSubmit {
+                task_id,
+                human_attempt_digest,
+                notes,
+                reply,
+            })
+            .await
+            .map_err(|_| JournalError::CorruptState {
+                detail: "scheduler stopped".to_owned(),
+            })?;
+        rx.await.map_err(|_| JournalError::CorruptState {
+            detail: "scheduler dropped reply".to_owned(),
+        })?
+    }
+
     pub async fn reconcile_cleanup(&self) -> Result<CleanupReport, String> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -389,6 +606,9 @@ pub struct Scheduler<T: Tracker, W: WorkerSpawner, C: Clock = SystemClock> {
     last_cleanup: Option<CleanupReport>,
     recent_stop_reasons: BTreeMap<String, String>,
     recovery_paths: Option<RecoveryPaths>,
+    pending_session_messages:
+        HashMap<String, oneshot::Sender<Result<SessionMessageOutcome, JournalError>>>,
+    next_message_seq: u64,
 }
 
 impl<T: Tracker + 'static, W: WorkerSpawner + 'static> Scheduler<T, W, SystemClock> {
@@ -451,6 +671,8 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
             last_cleanup: None,
             recent_stop_reasons: BTreeMap::new(),
             recovery_paths: None,
+            pending_session_messages: HashMap::new(),
+            next_message_seq: 0,
         };
 
         (scheduler, SchedulerHandle { tx: control_tx })
@@ -681,6 +903,8 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                 last_reload_at: self.last_reload_at,
                 last_reload_error: self.last_reload_error.clone(),
                 pending_reload_authorization: self.pending_reload_authorization.clone(),
+                global_mode: None,
+                project_mode: None,
                 updated_at: Some(self.clock.now_utc()),
             })
             .await;
@@ -1059,6 +1283,18 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                 },
             );
 
+            let meta = self.journal.get_service_meta().await.unwrap_or_default();
+            let resolved = resolve_effective_mode(
+                receipt.record.task_mode_override,
+                meta.project_mode.or(self.config.interaction.mode),
+                meta.global_mode,
+            );
+            let effective_mode = if receipt.record.task_mode_override.is_some() {
+                receipt.record.effective_mode
+            } else {
+                resolved.mode
+            };
+
             let launch = WorkerLaunch {
                 tracker_id: self.tracker_id().clone(),
                 task_id: task.id.clone(),
@@ -1075,6 +1311,11 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                 session_max_turns: self.config.agent.max_turns,
                 inactivity_timeout,
                 remaining_task_timeout,
+                effective_mode,
+                owner: receipt.record.owner,
+                journal_revision: receipt.record.journal_revision,
+                approval_grant: receipt.record.approval_grant.clone(),
+                learn_state: receipt.record.learn_state.clone(),
             };
 
             info!(
@@ -1519,6 +1760,153 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                 .await;
                 true
             }
+            WorkerEvent::ModeCheckpointApplied { new_mode, .. } => {
+                let _ = self
+                    .journal
+                    .apply_pending_mode_checkpoint(
+                        &envelope.tracker_id,
+                        &envelope.task_id,
+                        envelope.generation,
+                        new_mode,
+                        now_utc,
+                    )
+                    .await;
+                false
+            }
+            WorkerEvent::ApprovalRequired {
+                action,
+                summary,
+                detail,
+                plan,
+                teardown_receipt,
+            } => {
+                let _ = self.remove_worker_elapsed_ms(&envelope.task_id, now_inst);
+                let task_rev = self
+                    .journal
+                    .get_task(&envelope.tracker_id, &envelope.task_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|r| r.tracker_revision_at_claim)
+                    .unwrap_or(1);
+                let _ = self
+                    .journal
+                    .record_interaction_request(
+                        &envelope.tracker_id,
+                        &envelope.task_id,
+                        envelope.generation,
+                        InteractionRequestKind::Approval,
+                        Some(action),
+                        summary,
+                        detail,
+                        plan,
+                        task_rev,
+                        teardown_receipt,
+                        now_utc,
+                    )
+                    .await;
+                true
+            }
+            WorkerEvent::InputRequired {
+                summary,
+                detail,
+                teardown_receipt,
+            } => {
+                let _ = self.remove_worker_elapsed_ms(&envelope.task_id, now_inst);
+                let task_rev = self
+                    .journal
+                    .get_task(&envelope.tracker_id, &envelope.task_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|r| r.tracker_revision_at_claim)
+                    .unwrap_or(1);
+                let _ = self
+                    .journal
+                    .record_interaction_request(
+                        &envelope.tracker_id,
+                        &envelope.task_id,
+                        envelope.generation,
+                        InteractionRequestKind::Input,
+                        None,
+                        summary,
+                        detail,
+                        None,
+                        task_rev,
+                        teardown_receipt,
+                        now_utc,
+                    )
+                    .await;
+                true
+            }
+            WorkerEvent::LearnExplanationReady {
+                explanation,
+                grounded_files,
+                hints,
+                teardown_receipt,
+            } => {
+                let _ = self.remove_worker_elapsed_ms(&envelope.task_id, now_inst);
+                let _ = self
+                    .journal
+                    .record_learn_explanation(
+                        &envelope.tracker_id,
+                        &envelope.task_id,
+                        envelope.generation,
+                        explanation,
+                        grounded_files,
+                        hints,
+                        teardown_receipt,
+                        now_utc,
+                    )
+                    .await;
+                true
+            }
+            WorkerEvent::LearnReviewReady {
+                review_feedback,
+                learning_summary,
+                human_attempt_preserved,
+                worktree_content_digest,
+                evidence_path,
+                teardown_receipt,
+            } => {
+                let _ = self.remove_worker_elapsed_ms(&envelope.task_id, now_inst);
+                let _ = self
+                    .journal
+                    .record_learn_review(
+                        &envelope.tracker_id,
+                        &envelope.task_id,
+                        envelope.generation,
+                        review_feedback,
+                        learning_summary,
+                        human_attempt_preserved,
+                        worktree_content_digest,
+                        evidence_path,
+                        teardown_receipt,
+                        now_utc,
+                    )
+                    .await;
+                true
+            }
+            WorkerEvent::SessionMessageResult {
+                message_id,
+                delivered,
+                detail,
+            } => {
+                if let Some(reply) = self.pending_session_messages.remove(&message_id) {
+                    if delivered {
+                        let _ = reply.send(Ok(SessionMessageOutcome {
+                            task_id: envelope.task_id.clone(),
+                            delivered: true,
+                            detail,
+                        }));
+                    } else {
+                        let _ = reply.send(Err(JournalError::UnsupportedOperation {
+                            reason: detail,
+                        }));
+                    }
+                }
+                false
+            }
             WorkerEvent::TeardownComplete {
                 receipt,
                 was_canceled,
@@ -1915,6 +2303,143 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
             SchedulerControl::ReconcileCleanup { reply } => {
                 let report = self.run_cleanup_reconciliation().await;
                 let _ = reply.send(report);
+            }
+            SchedulerControl::SetGlobalMode { mode, reply } => {
+                let res = self.journal.set_global_mode(mode, now_utc).await;
+                let _ = reply.send(res);
+            }
+            SchedulerControl::SetProjectMode { mode, reply } => {
+                let res = self.journal.set_project_mode(mode, now_utc).await;
+                let _ = reply.send(res);
+            }
+            SchedulerControl::SetTaskMode {
+                task_id,
+                mode,
+                reply,
+            } => {
+                let res = self
+                    .journal
+                    .set_task_mode(self.tracker_id(), &task_id, mode, now_utc)
+                    .await;
+                if let Ok(ref receipt) = res
+                    && receipt.takes_effect == ModeChangeTiming::NextSafeCheckpoint
+                    && let Some(worker) = self.active_workers.get(&task_id)
+                {
+                    let more_restrictive = mode.is_more_restrictive_than(receipt.effective_mode);
+                    let _ = worker
+                        .cmd_tx
+                        .send(WorkerCommand::ApplyModeChange {
+                            new_mode: mode,
+                            more_restrictive,
+                        })
+                        .await;
+                }
+                let _ = reply.send(res);
+            }
+            SchedulerControl::SetTaskOwner {
+                task_id,
+                owner,
+                reply,
+            } => {
+                let res = self
+                    .journal
+                    .set_task_owner(self.tracker_id(), &task_id, owner, now_utc)
+                    .await;
+                if res.is_ok() && owner == TaskOwner::Agent && !self.shutting_down {
+                    self.run_tick().await;
+                }
+                let _ = reply.send(res);
+            }
+            SchedulerControl::ResolveInteractionRequest {
+                task_id,
+                request_id,
+                expected_revision,
+                decision,
+                note,
+                reply,
+            } => {
+                let res = self
+                    .journal
+                    .resolve_interaction_request(
+                        self.tracker_id(),
+                        &task_id,
+                        &request_id,
+                        expected_revision,
+                        decision,
+                        note,
+                        now_utc,
+                    )
+                    .await;
+                if res.is_ok()
+                    && matches!(
+                        decision,
+                        InteractionDecision::Approve | InteractionDecision::Answer
+                    )
+                    && !self.shutting_down
+                {
+                    self.run_tick().await;
+                }
+                let _ = reply.send(res);
+            }
+            SchedulerControl::SendSessionMessage {
+                task_id,
+                text,
+                reply,
+            } => {
+                if let Some(worker) = self.active_workers.get(&task_id) {
+                    self.next_message_seq = self.next_message_seq.saturating_add(1);
+                    let message_id = format!("msg-{}", self.next_message_seq);
+                    self.pending_session_messages
+                        .insert(message_id.clone(), reply);
+                    if worker
+                        .cmd_tx
+                        .send(WorkerCommand::DeliverSessionMessage {
+                            message_id: message_id.clone(),
+                            text,
+                        })
+                        .await
+                        .is_err()
+                        && let Some(r) = self.pending_session_messages.remove(&message_id)
+                    {
+                        let _ = r.send(Err(JournalError::UnsupportedOperation {
+                            reason: "active worker command channel closed".to_owned(),
+                        }));
+                    }
+                } else {
+                    let _ = reply.send(Err(JournalError::UnsupportedOperation {
+                        reason: format!(
+                            "no active session for task `{task_id}`; live session communication requires a running worker whose adapter supports it"
+                        ),
+                    }));
+                }
+            }
+            SchedulerControl::LearnHint { task_id, reply } => {
+                let res = self
+                    .journal
+                    .reveal_learn_hint(self.tracker_id(), &task_id, now_utc)
+                    .await;
+                let _ = reply.send(res);
+            }
+            SchedulerControl::LearnSubmit {
+                task_id,
+                human_attempt_digest,
+                notes,
+                reply,
+            } => {
+                let res = self
+                    .journal
+                    .submit_learn_attempt(
+                        self.tracker_id(),
+                        &task_id,
+                        human_attempt_digest,
+                        notes,
+                        now_utc,
+                    )
+                    .await;
+                if res.is_ok() && !self.shutting_down {
+                    self.run_tick().await;
+                }
+                let _ = reply.send(res);
             }
             SchedulerControl::Shutdown { .. } => {}
         }

@@ -18,8 +18,9 @@ use clap::{Parser, Subcommand};
 use serde::Serialize;
 use symphony_agents::phase1_required_profile;
 use symphony_core::{
-    Attempt, Issue, Journal, ProjectDb, ServiceMetaRecord, ShutdownReport, Tracker, TrackerState,
-    Workflow,
+    Attempt, ExecutionMode, InteractionDecision, Issue, Journal, ModeChangeReceipt, ProjectDb,
+    ServiceMetaRecord, SessionMessageOutcome, ShutdownReport, SubtaskSpec, TaskOwner, Tracker,
+    TrackerState, Workflow, resolve_effective_mode,
 };
 use symphony_trackers::{
     CreateTaskInput, LOCAL_TRACKER_ID, LocalTracker, LocalTrackerHook, phase1_tracker_kind,
@@ -29,8 +30,8 @@ use crate::ipc::{IpcClientError, IpcRequest, IpcResponse, send_request};
 use crate::project::{ProjectLock, ProjectPaths};
 use crate::service::{TestWorkerMode, run_service};
 use crate::views::{
-    LogsView, SNAPSHOT_MODE_OFFLINE, StatusView, TaskAddView, TaskListView, TaskView,
-    build_offline_status_view,
+    DecomposeView, LearnHintView, LogsView, ModeView, SNAPSHOT_MODE_OFFLINE, StatusView,
+    TaskAddView, TaskListView, TaskView, build_offline_status_view,
 };
 
 #[derive(Debug, Parser)]
@@ -87,6 +88,12 @@ enum Command {
         json: bool,
     },
 
+    /// Manage global and project execution mode defaults (Phase 3A).
+    Mode {
+        #[command(subcommand)]
+        action: ModeAction,
+    },
+
     /// Manage local queue tasks and task lifecycle transitions.
     Task {
         #[command(subcommand)]
@@ -108,6 +115,59 @@ enum Command {
         /// Maximum number of recent events to return.
         #[arg(long, default_value_t = 100)]
         limit: usize,
+
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ModeAction {
+    /// Show global, project, and effective execution mode.
+    Show {
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set the global or project execution mode (`auto`, `supervised`, `collaborate`, `learn`).
+    Set {
+        /// Execution mode to set (`auto`, `supervised`, `collaborate`, `learn`).
+        mode: ExecutionMode,
+
+        /// Apply to global default instead of project scope.
+        #[arg(long)]
+        global: bool,
+
+        /// Apply to project scope (default when `--global` is omitted).
+        #[arg(long)]
+        project: bool,
+
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum LearnAction {
+    /// Reveal the next progressive hint before a solution (Phase 3D).
+    Hint {
+        /// Task ID, identifier, or idempotency key.
+        id: String,
+
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Submit the human implementation attempt for read-only review and learning summary (Phase 3D).
+    Submit {
+        /// Task ID, identifier, or idempotency key.
+        id: String,
+
+        /// Optional reflection or notes from the human attempt.
+        #[arg(long)]
+        notes: Option<String>,
 
         /// Emit machine-readable JSON output.
         #[arg(long)]
@@ -142,6 +202,22 @@ enum TaskAction {
         /// Repeatable dependency task ID, identifier, or idempotency key.
         #[arg(long = "depends-on")]
         depends_on: Vec<String>,
+
+        /// Optional per-task execution mode override (`auto`, `supervised`, `collaborate`, `learn`).
+        #[arg(long)]
+        mode: Option<ExecutionMode>,
+
+        /// Explicit edit/execution owner (`agent` or `human`).
+        #[arg(long)]
+        owner: Option<TaskOwner>,
+
+        /// Optional parent task ID/identifier for Collaborate subtask decomposition.
+        #[arg(long)]
+        parent: Option<String>,
+
+        /// Optional explicit edit workspace key (duplicate active keys are refused).
+        #[arg(long)]
+        workspace_key: Option<String>,
 
         /// Emit machine-readable JSON output.
         #[arg(long)]
@@ -253,6 +329,132 @@ enum TaskAction {
         #[arg(long)]
         json: bool,
     },
+
+    /// Set a task's execution mode (`auto`, `supervised`, `collaborate`, `learn`), applying at the next safe checkpoint if live.
+    Mode {
+        /// Task ID, identifier, or idempotency key.
+        id: String,
+
+        /// New execution mode.
+        mode: ExecutionMode,
+
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Transfer explicit edit ownership (`agent` or `human`), refusing conflicting concurrent edit ownership.
+    Owner {
+        /// Task ID, identifier, or idempotency key.
+        id: String,
+
+        /// New owner (`agent` or `human`).
+        owner: TaskOwner,
+
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Approve a pending Supervised consequential action bound to the exact request ID and revision.
+    Approve {
+        /// Task ID, identifier, or idempotency key.
+        id: String,
+
+        /// Exact pending interaction request ID.
+        #[arg(long)]
+        request_id: String,
+
+        /// Exact bound journal revision.
+        #[arg(long)]
+        revision: u64,
+
+        /// Optional operator note.
+        #[arg(long)]
+        note: Option<String>,
+
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Reject a pending Supervised consequential action bound to the exact request ID and revision.
+    Reject {
+        /// Task ID, identifier, or idempotency key.
+        id: String,
+
+        /// Exact pending interaction request ID.
+        #[arg(long)]
+        request_id: String,
+
+        /// Exact bound journal revision.
+        #[arg(long)]
+        revision: u64,
+
+        /// Optional rejection reason.
+        #[arg(long)]
+        reason: Option<String>,
+
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Answer a pending Supervised input request bound to the exact request ID and revision.
+    Respond {
+        /// Task ID, identifier, or idempotency key.
+        id: String,
+
+        /// Exact pending interaction request ID.
+        #[arg(long)]
+        request_id: String,
+
+        /// Exact bound journal revision.
+        #[arg(long)]
+        revision: u64,
+
+        /// Human answer text.
+        #[arg(long)]
+        answer: String,
+
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Decompose a task into Collaborate subtasks with explicit ownership and independent workspaces.
+    Decompose {
+        /// Parent task ID, identifier, or idempotency key.
+        id: String,
+
+        /// Repeatable subtask spec formatted as `TITLE` or `TITLE:agent|human` or `TITLE:agent|human:WORKSPACE_KEY`.
+        #[arg(long = "subtask", required = true)]
+        subtasks: Vec<String>,
+
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Send a live session message to an active Collaborate task (only when the adapter supports it).
+    Message {
+        /// Task ID, identifier, or idempotency key.
+        id: String,
+
+        /// Message text to deliver to the active session.
+        #[arg(long)]
+        text: String,
+
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Learn mode human controls (progressive hints and attempt submission).
+    Learn {
+        #[command(subcommand)]
+        action: LearnAction,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -316,6 +518,10 @@ async fn run_async_cli(cli: Cli) -> Result<()> {
         Command::Stop { reason, json } => {
             let paths = ProjectPaths::resolve(cli.state_dir)?;
             run_stop(&paths, reason, json).await
+        }
+        Command::Mode { action } => {
+            let paths = ProjectPaths::resolve(cli.state_dir)?;
+            run_mode_action(&paths, action).await
         }
         Command::Task { action } => {
             let paths = ProjectPaths::resolve(cli.state_dir)?;
@@ -457,6 +663,52 @@ async fn run_stop(paths: &ProjectPaths, reason: String, json: bool) -> Result<()
     Ok(())
 }
 
+async fn run_mode_action(paths: &ProjectPaths, action: ModeAction) -> Result<()> {
+    match action {
+        ModeAction::Show { json } => {
+            let view: ModeView = match send_request(&paths.socket_path, &IpcRequest::ModeShow).await
+            {
+                Ok(resp) => parse_ipc_data(resp)?,
+                Err(IpcClientError::Unavailable) => read_mode_show_offline(paths)?,
+                Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
+            };
+            print_mode_view(&view, json)
+        }
+        ModeAction::Set {
+            mode,
+            global,
+            project,
+            json,
+        } => {
+            if global && project {
+                bail!("`--global` and `--project` are mutually exclusive");
+            }
+            let req = if global {
+                IpcRequest::ModeSetGlobal { mode: Some(mode) }
+            } else {
+                IpcRequest::ModeSetProject { mode: Some(mode) }
+            };
+            let view: ModeView = match send_request(&paths.socket_path, &req).await {
+                Ok(resp) => parse_ipc_data(resp)?,
+                Err(IpcClientError::Unavailable) => {
+                    let _lock = acquire_offline_mutation_lock(paths)?;
+                    paths.ensure_dirs()?;
+                    let db = ProjectDb::open(&paths.db_path)?;
+                    let journal = Journal::new(db)?;
+                    let meta = if global {
+                        journal.set_global_mode_blocking(Some(mode), Utc::now())?
+                    } else {
+                        journal.set_project_mode_blocking(Some(mode), Utc::now())?
+                    };
+                    mode_view_from_meta(false, &meta)
+                }
+                Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
+            };
+            print_mode_view(&view, json)
+        }
+    }
+}
+
 async fn run_task_action(paths: &ProjectPaths, action: TaskAction) -> Result<()> {
     match action {
         TaskAction::Add {
@@ -466,6 +718,10 @@ async fn run_task_action(paths: &ProjectPaths, action: TaskAction) -> Result<()>
             priority,
             labels,
             depends_on,
+            mode,
+            owner,
+            parent,
+            workspace_key,
             json,
         } => {
             let input = CreateTaskInput {
@@ -479,6 +735,10 @@ async fn run_task_action(paths: &ProjectPaths, action: TaskAction) -> Result<()>
             };
             let req = IpcRequest::TaskAdd {
                 input: input.clone(),
+                mode,
+                owner,
+                parent: parent.clone(),
+                workspace_key: workspace_key.clone(),
             };
             let view: TaskAddView = match send_request(&paths.socket_path, &req).await {
                 Ok(resp) => parse_ipc_data(resp)?,
@@ -487,9 +747,32 @@ async fn run_task_action(paths: &ProjectPaths, action: TaskAction) -> Result<()>
                     let _lock = acquire_offline_mutation_lock(paths)?;
                     paths.ensure_dirs()?;
                     let db = ProjectDb::open(&paths.db_path)?;
-                    let _journal = Journal::new(db.clone())?;
+                    let journal = Journal::new(db.clone())?;
                     let tracker = LocalTracker::new(db)?;
+                    let parent_id = match parent {
+                        Some(ref pref) => Some(tracker.resolve_task_id_blocking(pref)?),
+                        None => None,
+                    };
                     let outcome = tracker.add_task_blocking(input)?;
+                    if mode.is_some()
+                        || owner.is_some()
+                        || parent_id.is_some()
+                        || workspace_key.is_some()
+                    {
+                        let meta = journal.get_service_meta_blocking().unwrap_or_default();
+                        let resolved =
+                            resolve_effective_mode(mode, meta.project_mode, meta.global_mode);
+                        journal.initialize_task_interaction_blocking(
+                            tracker.tracker_id(),
+                            &outcome.task.id,
+                            mode,
+                            resolved.mode,
+                            owner.unwrap_or_default(),
+                            parent_id,
+                            workspace_key,
+                            Utc::now(),
+                        )?;
+                    }
                     TaskAddView {
                         service_running: false,
                         replayed: outcome.replayed,
@@ -692,6 +975,252 @@ async fn run_task_action(paths: &ProjectPaths, action: TaskAction) -> Result<()>
 
             print_task_view(&view, json)
         }
+
+        TaskAction::Mode { id, mode, json } => {
+            let req = IpcRequest::TaskMode {
+                reference: id.clone(),
+                mode,
+            };
+            let receipt: ModeChangeReceipt = match send_request(&paths.socket_path, &req).await {
+                Ok(resp) => parse_ipc_data(resp)?,
+                Err(IpcClientError::Unavailable) => {
+                    let _lock = acquire_offline_mutation_lock(paths)?;
+                    paths.ensure_dirs()?;
+                    let db = ProjectDb::open(&paths.db_path)?;
+                    let journal = Journal::new(db.clone())?;
+                    let tracker = LocalTracker::new(db)?;
+                    let task_id = tracker.resolve_task_id_blocking(&id)?;
+                    journal.set_task_mode_blocking(
+                        tracker.tracker_id(),
+                        &task_id,
+                        mode,
+                        Utc::now(),
+                    )?
+                }
+                Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&receipt)?);
+            } else {
+                println!(
+                    "task {}: effective_mode={} takes_effect={} journal_revision={}",
+                    receipt.task_id,
+                    receipt.effective_mode,
+                    receipt.takes_effect,
+                    receipt.journal_revision
+                );
+                if let Some(pending) = receipt.pending_mode {
+                    println!("  pending_mode: {pending} (applies at next safe checkpoint)");
+                }
+            }
+            Ok(())
+        }
+
+        TaskAction::Owner { id, owner, json } => {
+            let req = IpcRequest::TaskOwner {
+                reference: id.clone(),
+                owner,
+            };
+            let view: TaskView = match send_request(&paths.socket_path, &req).await {
+                Ok(resp) => parse_ipc_data(resp)?,
+                Err(IpcClientError::Unavailable) => {
+                    let _lock = acquire_offline_mutation_lock(paths)?;
+                    paths.ensure_dirs()?;
+                    let db = ProjectDb::open(&paths.db_path)?;
+                    let journal = Journal::new(db.clone())?;
+                    let tracker = LocalTracker::new(db)?;
+                    let task_id = tracker.resolve_task_id_blocking(&id)?;
+                    let jrec = journal.set_task_owner_blocking(
+                        tracker.tracker_id(),
+                        &task_id,
+                        owner,
+                        Utc::now(),
+                    )?;
+                    let task = tracker.get_task_blocking(task_id.as_str())?;
+                    TaskView::from_parts(false, task, Some(jrec))
+                }
+                Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
+            };
+            print_task_view(&view, json)
+        }
+
+        TaskAction::Approve {
+            id,
+            request_id,
+            revision,
+            note,
+            json,
+        } => {
+            let req = IpcRequest::TaskApprove {
+                reference: id.clone(),
+                request_id: request_id.clone(),
+                revision,
+                note: note.clone(),
+            };
+            let view: TaskView = match send_request(&paths.socket_path, &req).await {
+                Ok(resp) => parse_ipc_data(resp)?,
+                Err(IpcClientError::Unavailable) => resolve_interaction_offline(
+                    paths,
+                    &id,
+                    request_id,
+                    revision,
+                    InteractionDecision::Approve,
+                    note,
+                )?,
+                Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
+            };
+            print_task_view(&view, json)
+        }
+
+        TaskAction::Reject {
+            id,
+            request_id,
+            revision,
+            reason,
+            json,
+        } => {
+            let req = IpcRequest::TaskReject {
+                reference: id.clone(),
+                request_id: request_id.clone(),
+                revision,
+                reason: reason.clone(),
+            };
+            let view: TaskView = match send_request(&paths.socket_path, &req).await {
+                Ok(resp) => parse_ipc_data(resp)?,
+                Err(IpcClientError::Unavailable) => resolve_interaction_offline(
+                    paths,
+                    &id,
+                    request_id,
+                    revision,
+                    InteractionDecision::Reject,
+                    reason,
+                )?,
+                Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
+            };
+            print_task_view(&view, json)
+        }
+
+        TaskAction::Respond {
+            id,
+            request_id,
+            revision,
+            answer,
+            json,
+        } => {
+            let req = IpcRequest::TaskRespond {
+                reference: id.clone(),
+                request_id: request_id.clone(),
+                revision,
+                answer: answer.clone(),
+            };
+            let view: TaskView = match send_request(&paths.socket_path, &req).await {
+                Ok(resp) => parse_ipc_data(resp)?,
+                Err(IpcClientError::Unavailable) => resolve_interaction_offline(
+                    paths,
+                    &id,
+                    request_id,
+                    revision,
+                    InteractionDecision::Answer,
+                    Some(answer),
+                )?,
+                Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
+            };
+            print_task_view(&view, json)
+        }
+
+        TaskAction::Decompose { id, subtasks, json } => {
+            let specs = subtasks
+                .iter()
+                .map(|raw| parse_subtask_spec(raw))
+                .collect::<Result<Vec<_>>>()?;
+            let req = IpcRequest::TaskDecompose {
+                parent_reference: id.clone(),
+                subtasks: specs.clone(),
+            };
+            let view: DecomposeView = match send_request(&paths.socket_path, &req).await {
+                Ok(resp) => parse_ipc_data(resp)?,
+                Err(IpcClientError::Unavailable) => decompose_offline(paths, &id, specs)?,
+                Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&view)?);
+            } else {
+                if !view.service_running {
+                    println!("Offline (last committed snapshot)");
+                }
+                println!("parent task: {}", view.parent_task_id);
+                for tv in &view.subtasks {
+                    let owner = tv
+                        .journal
+                        .as_ref()
+                        .map_or_else(|| "-".to_owned(), |j| j.owner.to_string());
+                    println!(
+                        "  {} ({}) | {} | owner={} | {}",
+                        tv.task.identifier, tv.task.id, tv.journal_state, owner, tv.task.title
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        TaskAction::Message { id, text, json } => {
+            let req = IpcRequest::TaskMessage {
+                reference: id,
+                text,
+            };
+            let data = require_live_service(paths, &req).await?;
+            let outcome: SessionMessageOutcome = serde_json::from_value(data)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&outcome)?);
+            } else {
+                println!(
+                    "session message to {}: delivered={} — {}",
+                    outcome.task_id, outcome.delivered, outcome.detail
+                );
+            }
+            Ok(())
+        }
+
+        TaskAction::Learn { action } => match action {
+            LearnAction::Hint { id, json } => {
+                let req = IpcRequest::TaskLearnHint {
+                    reference: id.clone(),
+                };
+                let view: LearnHintView = match send_request(&paths.socket_path, &req).await {
+                    Ok(resp) => parse_ipc_data(resp)?,
+                    Err(IpcClientError::Unavailable) => learn_hint_offline(paths, &id)?,
+                    Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
+                };
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&view)?);
+                } else {
+                    if !view.service_running {
+                        println!("Offline (last committed snapshot)");
+                    }
+                    println!(
+                        "task {}: hints_revealed={}/{}",
+                        view.task_id, view.hints_revealed, view.hints_total
+                    );
+                    match &view.hint {
+                        Some(hint) => println!("  hint: {hint}"),
+                        None => println!("  hint: (no further hints; solution withheld)"),
+                    }
+                }
+                Ok(())
+            }
+            LearnAction::Submit { id, notes, json } => {
+                let req = IpcRequest::TaskLearnSubmit {
+                    reference: id.clone(),
+                    notes: notes.clone(),
+                };
+                let view: TaskView = match send_request(&paths.socket_path, &req).await {
+                    Ok(resp) => parse_ipc_data(resp)?,
+                    Err(IpcClientError::Unavailable) => learn_submit_offline(paths, &id, notes)?,
+                    Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
+                };
+                print_task_view(&view, json)
+            }
+        },
     }
 }
 
@@ -754,11 +1283,12 @@ async fn run_status(paths: &ProjectPaths, json: bool) -> Result<()> {
             }
         }
         println!(
-            "  tasks: total={} queued={} active={} retry_wait={} human_review={} blocked={} budget_exhausted={} done={} canceled={}",
+            "  tasks: total={} queued={} active={} retry_wait={} awaiting_human={} human_review={} blocked={} budget_exhausted={} done={} canceled={}",
             view.counts.total,
             view.counts.queued,
             view.counts.active,
             view.counts.retry_wait,
+            view.counts.awaiting_human,
             view.counts.human_review,
             view.counts.blocked,
             view.counts.budget_exhausted,
@@ -977,6 +1507,191 @@ fn read_logs_offline(paths: &ProjectPaths, reference: &str, limit: usize) -> Res
     })
 }
 
+fn mode_view_from_meta(service_running: bool, meta: &ServiceMetaRecord) -> ModeView {
+    let resolved = resolve_effective_mode(None, meta.project_mode, meta.global_mode);
+    ModeView {
+        service_running,
+        global_mode: meta.global_mode,
+        project_mode: meta.project_mode,
+        effective_mode: resolved.mode,
+        source: resolved.source,
+    }
+}
+
+fn read_mode_show_offline(paths: &ProjectPaths) -> Result<ModeView> {
+    if !paths.db_path.exists() {
+        return Ok(mode_view_from_meta(false, &ServiceMetaRecord::default()));
+    }
+    let db = ProjectDb::open_read_only(&paths.db_path)?;
+    let journal = Journal::from_read_only(db);
+    let meta = journal.get_service_meta_blocking().unwrap_or_default();
+    Ok(mode_view_from_meta(false, &meta))
+}
+
+fn print_mode_view(view: &ModeView, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(view)?);
+    } else {
+        if !view.service_running {
+            println!("Offline (last committed snapshot)");
+        }
+        println!(
+            "  global_mode: {}",
+            view.global_mode
+                .map_or_else(|| "(unset)".to_owned(), |m| m.to_string())
+        );
+        println!(
+            "  project_mode: {}",
+            view.project_mode
+                .map_or_else(|| "(unset)".to_owned(), |m| m.to_string())
+        );
+        println!(
+            "  effective_mode: {} (source: {})",
+            view.effective_mode, view.source
+        );
+    }
+    Ok(())
+}
+
+fn parse_subtask_spec(raw: &str) -> Result<SubtaskSpec> {
+    let mut parts = raw.splitn(3, ':');
+    let title = parts.next().unwrap_or_default().trim();
+    if title.is_empty() {
+        bail!("subtask spec `{raw}` is missing a title");
+    }
+    let owner = match parts.next() {
+        Some(token) => token
+            .trim()
+            .parse::<TaskOwner>()
+            .map_err(|err| anyhow::anyhow!("invalid subtask spec `{raw}`: {err}"))?,
+        None => TaskOwner::Agent,
+    };
+    let workspace_key = parts
+        .next()
+        .map(|key| key.trim().to_owned())
+        .filter(|key| !key.is_empty());
+    Ok(SubtaskSpec {
+        title: title.to_owned(),
+        description: None,
+        owner,
+        workspace_key,
+    })
+}
+
+fn decompose_offline(
+    paths: &ProjectPaths,
+    parent_reference: &str,
+    specs: Vec<SubtaskSpec>,
+) -> Result<DecomposeView> {
+    let _lock = acquire_offline_mutation_lock(paths)?;
+    paths.ensure_dirs()?;
+    let db = ProjectDb::open(&paths.db_path)?;
+    let journal = Journal::new(db.clone())?;
+    let tracker = LocalTracker::new(db)?;
+    let parent_id = tracker.resolve_task_id_blocking(parent_reference)?;
+    let mut created = Vec::new();
+    for spec in specs {
+        let input = CreateTaskInput {
+            idempotency_key: None,
+            title: spec.title,
+            description: spec.description,
+            priority: None,
+            labels: vec!["collaborate".to_owned()],
+            dependencies: Vec::new(),
+            created_at: None,
+        };
+        let outcome = tracker.add_task_blocking(input)?;
+        let jrec = journal.initialize_task_interaction_blocking(
+            tracker.tracker_id(),
+            &outcome.task.id,
+            Some(ExecutionMode::Collaborate),
+            ExecutionMode::Collaborate,
+            spec.owner,
+            Some(parent_id.clone()),
+            spec.workspace_key,
+            Utc::now(),
+        )?;
+        created.push(TaskView::from_parts(false, outcome.task, Some(jrec)));
+    }
+    Ok(DecomposeView {
+        service_running: false,
+        parent_task_id: parent_id.as_str().to_owned(),
+        subtasks: created,
+    })
+}
+
+fn resolve_interaction_offline(
+    paths: &ProjectPaths,
+    reference: &str,
+    request_id: String,
+    revision: u64,
+    decision: InteractionDecision,
+    note: Option<String>,
+) -> Result<TaskView> {
+    let _lock = acquire_offline_mutation_lock(paths)?;
+    paths.ensure_dirs()?;
+    let db = ProjectDb::open(&paths.db_path)?;
+    let journal = Journal::new(db.clone())?;
+    let tracker = LocalTracker::new(db)?;
+    let task_id = tracker.resolve_task_id_blocking(reference)?;
+    let (jrec, _request) = journal.resolve_interaction_request_blocking(
+        tracker.tracker_id(),
+        &task_id,
+        &request_id,
+        revision,
+        decision,
+        note,
+        Utc::now(),
+    )?;
+    let task = tracker.get_task_blocking(task_id.as_str())?;
+    Ok(TaskView::from_parts(false, task, Some(jrec)))
+}
+
+fn learn_hint_offline(paths: &ProjectPaths, reference: &str) -> Result<LearnHintView> {
+    let _lock = acquire_offline_mutation_lock(paths)?;
+    paths.ensure_dirs()?;
+    let db = ProjectDb::open(&paths.db_path)?;
+    let journal = Journal::new(db.clone())?;
+    let tracker = LocalTracker::new(db)?;
+    let task_id = tracker.resolve_task_id_blocking(reference)?;
+    let (jrec, hint) =
+        journal.reveal_learn_hint_blocking(tracker.tracker_id(), &task_id, Utc::now())?;
+    let (hints_revealed, hints_total) = jrec
+        .learn_state
+        .as_ref()
+        .map(|learn| (learn.hints_revealed, learn.hints.len()))
+        .unwrap_or((0, 0));
+    Ok(LearnHintView {
+        service_running: false,
+        task_id: task_id.as_str().to_owned(),
+        hint,
+        hints_revealed,
+        hints_total,
+    })
+}
+
+fn learn_submit_offline(
+    paths: &ProjectPaths,
+    reference: &str,
+    notes: Option<String>,
+) -> Result<TaskView> {
+    let _lock = acquire_offline_mutation_lock(paths)?;
+    paths.ensure_dirs()?;
+    let db = ProjectDb::open(&paths.db_path)?;
+    let journal = Journal::new(db.clone())?;
+    let tracker = LocalTracker::new(db)?;
+    let task_id = tracker.resolve_task_id_blocking(reference)?;
+    let jrec = journal.submit_learn_attempt_blocking(
+        tracker.tracker_id(),
+        &task_id,
+        None,
+        notes,
+        Utc::now(),
+    )?;
+    let task = tracker.get_task_blocking(task_id.as_str())?;
+    Ok(TaskView::from_parts(false, task, Some(jrec)))
+}
+
 fn print_task_view(view: &TaskView, json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(view)?);
@@ -993,6 +1708,53 @@ fn print_task_view(view: &TaskView, json: bool) -> Result<()> {
             view.task.state, view.task.revision
         );
         println!("  journal_state: {}", view.journal_state);
+        if let Some(j) = &view.journal {
+            println!("  effective_mode: {}", j.effective_mode);
+            if let Some(over) = j.task_mode_override {
+                println!("  task_mode_override: {over}");
+            }
+            if let Some(pending) = j.pending_mode {
+                println!("  pending_mode: {pending} (applies at next safe checkpoint)");
+            }
+            println!("  owner: {}", j.owner);
+            if let Some(parent) = &j.parent_task_id {
+                println!("  parent_task_id: {parent}");
+            }
+            if let Some(req) = &j.pending_request {
+                println!(
+                    "  pending_request: {} kind={} status={}",
+                    req.request_id, req.kind, req.status
+                );
+                if let Some(action) = req.action {
+                    println!("    action: {action}");
+                }
+                println!("    bound_journal_revision: {}", req.bound_journal_revision);
+                println!("    summary: {}", logging::redact_secrets(&req.summary));
+                if let Some(plan) = &req.plan {
+                    println!("    plan: {}", logging::redact_secrets(plan));
+                }
+            }
+            if let Some(learn) = &j.learn_state {
+                println!(
+                    "  learn_state: stage={} hints_revealed={}/{}",
+                    learn.stage,
+                    learn.hints_revealed,
+                    learn.hints.len()
+                );
+                if let Some(explanation) = &learn.explanation {
+                    println!("    explanation: {}", logging::redact_secrets(explanation));
+                }
+                if let Some(feedback) = &learn.review_feedback {
+                    println!("    review_feedback: {}", logging::redact_secrets(feedback));
+                }
+                if let Some(summary) = &learn.learning_summary {
+                    println!("    learning_summary: {}", logging::redact_secrets(summary));
+                }
+                if let Some(preserved) = learn.human_attempt_preserved {
+                    println!("    human_attempt_preserved: {preserved}");
+                }
+            }
+        }
         if let Some(p) = view.task.priority {
             println!("  priority: P{p}");
         }

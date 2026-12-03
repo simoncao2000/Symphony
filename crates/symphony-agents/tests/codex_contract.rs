@@ -97,6 +97,7 @@ impl Fixture {
                 approval_policy: workflow.config.codex.approval_policy.clone(),
                 account_class: workflow.config.codex.account_class.clone(),
             },
+            read_only: false,
         };
         let agent = CodexAgent::new(workflow.config, None)
             .unwrap()

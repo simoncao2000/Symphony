@@ -126,6 +126,24 @@ pub fn check_permission_expansion(old: &WorkflowConfig, new: &WorkflowConfig) ->
         }
     }
 
+    // Phase 3A: relaxing interaction.mode to a less restrictive mode or removing supervised
+    // consequential-action gates expands execution authority and requires re-authorization.
+    let old_mode = old.interaction.mode.unwrap_or_default();
+    let new_mode = new.interaction.mode.unwrap_or_default();
+    if new_mode.is_less_restrictive_than(old_mode) {
+        reasons.push(format!(
+            "interaction.mode relaxed from `{old_mode}` to `{new_mode}`"
+        ));
+    }
+    if old
+        .interaction
+        .consequential_actions
+        .iter()
+        .any(|action| !new.interaction.consequential_actions.contains(action))
+    {
+        reasons.push("interaction.consequential_actions removed a supervised approval gate".to_owned());
+    }
+
     if reasons.is_empty() {
         PermissionChange::UnchangedOrNarrowed
     } else {
