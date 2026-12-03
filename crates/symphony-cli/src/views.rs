@@ -1,8 +1,9 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use symphony_core::{
-    ActiveWorkerSummary, CleanupReport, JournalEventRecord, JournalState, JournalTaskRecord,
-    ProviderStatus, ReconciliationReport, SchedulerStatus, ServiceMetaRecord, Task,
+    ActiveWorkerSummary, CleanupReport, ExecutionMode, JournalEventRecord, JournalState,
+    JournalTaskRecord, ModeSource, ProviderStatus, ReconciliationReport, SchedulerStatus,
+    ServiceMetaRecord, Task,
 };
 
 use crate::evidence::ReviewRecord;
@@ -43,11 +44,38 @@ pub struct TaskSummaryCounts {
     pub queued: usize,
     pub active: usize,
     pub retry_wait: usize,
+    #[serde(default)]
+    pub awaiting_human: usize,
     pub human_review: usize,
     pub blocked: usize,
     pub budget_exhausted: usize,
     pub done: usize,
     pub canceled: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModeView {
+    pub service_running: bool,
+    pub global_mode: Option<ExecutionMode>,
+    pub project_mode: Option<ExecutionMode>,
+    pub effective_mode: ExecutionMode,
+    pub source: ModeSource,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecomposeView {
+    pub service_running: bool,
+    pub parent_task_id: String,
+    pub subtasks: Vec<TaskView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LearnHintView {
+    pub service_running: bool,
+    pub task_id: String,
+    pub hint: Option<String>,
+    pub hints_revealed: usize,
+    pub hints_total: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +167,7 @@ pub fn summarize_counts(views: &[TaskView]) -> TaskSummaryCounts {
         queued: 0,
         active: 0,
         retry_wait: 0,
+        awaiting_human: 0,
         human_review: 0,
         blocked: 0,
         budget_exhausted: 0,
@@ -154,6 +183,7 @@ pub fn summarize_counts(views: &[TaskView]) -> TaskSummaryCounts {
             | JournalState::Canceling
             | JournalState::Recovering => counts.active += 1,
             JournalState::RetryWait => counts.retry_wait += 1,
+            JournalState::AwaitingHuman => counts.awaiting_human += 1,
             JournalState::HumanReview => counts.human_review += 1,
             JournalState::Blocked => counts.blocked += 1,
             JournalState::BudgetExhausted => counts.budget_exhausted += 1,

@@ -1,8 +1,8 @@
-# Symphony (Rust, Phase 1 and Phase 2)
+# Symphony (Rust, Phases 1–3)
 
 A local-first Rust CLI that takes an eligible task from a queue to a **verified Git worktree ready for human review**. One foreground service runs the scheduling loop; its only agent is a private [Codex App Server](https://developers.openai.com/codex/app-server/) process using an authorized ChatGPT login, and its only tracker is a local SQLite task queue.
 
-Phase 1 is a fixture-verified engineering baseline. The live subscription-backed Codex check (F2) is **still open** pending separate operator authorization; see [docs/PHASE-1-PROGRESS.md](docs/PHASE-1-PROGRESS.md). Phase 2 adds supervised workspace lifecycle hooks, validated live workflow reload, and conservative terminal workspace cleanup with restart recovery; see [docs/PHASE-2-PROGRESS.md](docs/PHASE-2-PROGRESS.md).
+Phase 1 and Phase 2 are accepted on fixture-verified evidence; the live subscription-backed Codex check (F2) is **still open** pending separate operator authorization; see [docs/PHASE-1-PROGRESS.md](docs/PHASE-1-PROGRESS.md). Phase 2 adds supervised workspace lifecycle hooks, validated live workflow reload, and conservative terminal workspace cleanup with restart recovery; see [docs/PHASE-2-PROGRESS.md](docs/PHASE-2-PROGRESS.md). Phase 3 adds four human-interaction modes on the same engine (`auto`, `supervised`, `collaborate`, `learn`), verified with scripted providers and deterministic fixtures; no live provider check for Phase 3 has run yet. See [docs/PHASE-3-PLAN.md](docs/PHASE-3-PLAN.md).
 
 ## Attribution
 
@@ -11,7 +11,7 @@ This project implements the behavior described by [openai/symphony](https://gith
 - Upstream specification (reference): [`SPEC.md`](SPEC.md), archived as [`docs/UPSTREAM-SPEC.md`](docs/UPSTREAM-SPEC.md)
 - License: [`docs/upstream/LICENSE`](docs/upstream/LICENSE) · Notice: [`docs/upstream/NOTICE`](docs/upstream/NOTICE)
 - Upstream Elixir README, preserved verbatim: [`docs/upstream/README-ELIXIR.md`](docs/upstream/README-ELIXIR.md)
-- Rust design and deviations: [`docs/SPEC.md`](docs/SPEC.md) · Plan: [`docs/PHASE-1-PLAN.md`](docs/PHASE-1-PLAN.md) · Compatibility record: [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md)
+- Rust design and deviations: [`docs/SPEC.md`](docs/SPEC.md) · Plan: [`docs/PHASE-1-PLAN.md`](docs/PHASE-1-PLAN.md) · Phase 3 plan: [`docs/PHASE-3-PLAN.md`](docs/PHASE-3-PLAN.md) · Compatibility record: [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md)
 
 ## Install and build
 
@@ -34,7 +34,7 @@ Global option: `--state-dir <DIR>` (or `SYMPHONY_STATE_DIR`) overrides the per-u
 | `symphony preflight [--workflow WORKFLOW.md] [--json]` | Validate the workflow, including configured hooks and their timeout, and render deterministic example prompts. Launches no provider and mutates nothing. |
 | `symphony start [--workflow WORKFLOW.md]` | Run the foreground scheduler. Watches the workflow for validated reloads. Holds an exclusive project lock; a second `start` fails before dispatch. |
 | `symphony stop [--reason TEXT] [--json]` | Gracefully stop the service and report teardown status. |
-| `symphony task add --title T [--id KEY] [--description D] [--priority 1..4] [--label L]... [--depends-on REF]... [--json]` | Create a task; `--id` makes replays idempotent. |
+| `symphony task add --title T [--id KEY] [--description D] [--priority 1..4] [--label L]... [--depends-on REF]... [--mode MODE] [--owner agent\|human] [--parent ID] [--workspace-key KEY] [--json]` | Create a task; `--id` makes replays idempotent. Phase 3 adds a mode override, explicit owner, Collaborate parent link, and an explicit edit workspace key. |
 | `symphony task list` / `task show <ID>` | Tracker eligibility and journal state. |
 | `symphony task priority <ID> <1..4>` | Reprioritize an Open task. |
 | `symphony task cancel <ID>` | Cancel safely (needs a live service). |
@@ -43,8 +43,14 @@ Global option: `--state-dir <DIR>` (or `SYMPHONY_STATE_DIR`) overrides the per-u
 | `symphony task done <ID>` | Mark a verified HumanReview task Done (online, or offline under the project lock). Unblocks dependents. |
 | `symphony status [--json]` | Live status, or the last committed offline snapshot (`snapshot_mode: offline_last_committed_snapshot`). Includes workflow digest, reload errors and pending reload authorization, and the last cleanup report. Unknown usage is reported as unknown. |
 | `symphony logs <ID> [--limit N] [--json]` | Structured, redacted task events. |
+| `symphony mode show [--json]` / `symphony mode set <auto\|supervised\|collaborate\|learn> [--global\|--project] [--json]` | Show global, project, and effective mode with its source; persist a project or global default (online, or offline under the project lock). |
+| `symphony task mode <ID> <MODE>` / `symphony task owner <ID> <agent\|human>` | Change a task's mode (immediate, or at the next safe checkpoint when live) or transfer edit ownership; conflicting ownership is refused. |
+| `symphony task approve\|reject\|respond <ID> --request-id <ID> --revision <N> ...` | Resolve one pending Supervised approval, rejection, or input request bound to the exact request and journal revision; obsolete replays are refused. `approve`/`reject` take `--note`/`--reason`; `respond` takes `--answer`. |
+| `symphony task decompose <ID> --subtask "TITLE[:agent\|human[:KEY]]"...` | Create Collaborate subtasks linked to a parent; each dispatched subtask gets its own Git worktree. |
+| `symphony task message <ID> --text TEXT` | Deliver a live message only when the active adapter supports it; the Codex App Server session does not, so it refuses explicitly. Needs a live service. |
+| `symphony task learn hint <ID>` / `symphony task learn submit <ID> [--notes TEXT]` | Reveal the next progressive hint, or submit the human attempt for read-only review, shared verification, and a learning summary. |
 
-Typical flow: copy [`WORKFLOW.md`](WORKFLOW.md) into your repo, edit `verification.commands`, optional `hooks`, and the prompt, run `symphony preflight`, then `symphony start` in one terminal and `symphony task add ...` in another. When a task reaches `HumanReview`, inspect its worktree and `task show --json` change inventory, then `task done`. Phase 2 automatically removes only positively owned, reviewed `Done` worktrees whose contents still match the accepted revision and whose workers have stopped; unreviewed, dirty, human-owned, interrupted, or ambiguous worktrees and their evidence are retained.
+Typical flow: copy [`WORKFLOW.md`](WORKFLOW.md) into your repo, edit `verification.commands`, optional `hooks`, optional `interaction`, and the prompt, run `symphony preflight`, then `symphony start` in one terminal and `symphony task add ...` in another. When a task reaches `HumanReview`, inspect its worktree and `task show --json` change inventory, then `task done`. Phase 2 automatically removes only positively owned, reviewed `Done` worktrees whose contents still match the accepted revision and whose workers have stopped; unreviewed, dirty, human-owned, interrupted, or ambiguous worktrees and their evidence are retained. Phase 3 adds `mode show|set`, per-task `--mode`/`--owner`, `task approve|reject|respond`, `task decompose`, `task message`, and `task learn hint|submit` on the same service and worktrees.
 
 ## Verification recipe
 
@@ -56,19 +62,24 @@ cargo build --workspace && fixtures/verify_cli_recipe.sh   # prints RECIPE OK, e
 
 Phase 2 policy and recovery fixtures: `cargo test -p symphony-core --test phase2_lifecycle` and `cargo test -p symphony-cli --test phase2_exit_check`.
 
+Phase 3 policy and interaction fixtures: `cargo test -p symphony-core --test phase3_interaction`. These use scripted providers and deterministic clocks; they are fixture-verified behavior, not a live provider check.
+
 Full gate: `cargo fmt --all -- --check`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo build --workspace`.
 
 ## Scope and deviations from upstream §18.1
 
-In scope: local tracker, native Codex App Server adapter, one worker by default, persistent claims/retries/usage, verification, review handoff, and Phase 2 workspace lifecycle hooks, reload, and recovery. Remaining differences are documented in [`docs/SPEC.md`](docs/SPEC.md); unsupported configuration is rejected with its field name:
+In scope: local tracker, native Codex App Server adapter, one worker by default, persistent claims/retries/usage, verification, review handoff, Phase 2 workspace lifecycle hooks, reload, recovery, and Phase 3 human-interaction modes on the same engine. Remaining differences are documented in [`docs/SPEC.md`](docs/SPEC.md); unsupported configuration is rejected with its field name:
 
 - **Workflow reload**: a background watcher publishes complete valid candidates. Active attempts stay pinned to their authorized snapshot, and permission-expanding reloads require re-authorization before dispatch.
 - **Hooks**: `after_create`, `before_run`, `after_run`, and `before_remove` run under `symphony __worker-supervisor`; `timeout_ms` defaults to `60000`. `after_create`/`before_run` failures are fatal; `after_run`/`before_remove` failures are logged and ignored. Interrupted hooks are recorded and never replayed automatically.
 - **`codex.command`**: a pinned argv executable, not a shell command string.
 - **`$VAR` resolution**: dollar-variable environment resolution is not supported.
 - **Workspace cleanup**: only positively owned, reviewed `Done` worktrees whose contents still match the accepted revision and whose workers have stopped are removed. Unreviewed, dirty, human-owned, interrupted, or ambiguous worktrees and independent evidence are retained.
+- **Interaction modes (Phase 3)**: `auto`, `supervised`, `collaborate`, and `learn` share one scheduler, worktree model, cancellation path, budget, and verifier. Effective mode is `task > project > global > Auto`; a live task applies a mode change at its next safe checkpoint.
+- **Supervised approvals**: a pending approval binds to the exact `(request_id, journal revision)`. The worker pauses in `AwaitingHuman` before applying edits when `edit` is a configured consequential action; a replayed obsolete request cannot authorize an edit.
+- **Live session messaging**: `task message` works only when the active adapter supports it. The Codex App Server session does not, so the command is refused rather than faked.
 - **Operator blocks** persist across restarts (upstream keeps them in memory).
-- **No** web dashboard/HTTP status server, and no additional providers, trackers, or operating modes.
+- **No** web dashboard/HTTP status server, and no additional providers or trackers.
 
 ## Adding an adapter
 

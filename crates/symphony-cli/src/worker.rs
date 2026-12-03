@@ -11,12 +11,12 @@ use symphony_agents::{
     codex::{CodexAgent, record_usage},
 };
 use symphony_core::{
-    Agent, AgentError, BoxFuture, DEFAULT_TEARDOWN_GRACE_MS, FinalResultStatus,
-    HookExecutionOutcome, HookExecutionRequest, HookKind, Issue, IssueBlocker, Journal,
-    JournalError, ProgressEvent, RunContext, Session, SessionEvent, SupervisorEvent,
-    SupervisorLaunchSpec, SupervisorProcess, Task, TeardownReceipt, TeardownReceiptDocument,
-    Tracker, TurnInput, TurnOutcome, VerificationCommand, WorkerCommand, WorkerEvent,
-    WorkerEventEnvelope, WorkerLaunch, WorkerSpawner, Workflow, WorktreeExecutionLock,
+    Agent, AgentError, BoxFuture, ConsequentialAction, DEFAULT_TEARDOWN_GRACE_MS, ExecutionMode,
+    FinalResultStatus, HookExecutionOutcome, HookExecutionRequest, HookKind, Issue, IssueBlocker,
+    Journal, JournalError, LearnStage, ProgressEvent, RunContext, Session, SessionEvent,
+    SupervisorEvent, SupervisorLaunchSpec, SupervisorProcess, Task, TeardownReceipt,
+    TeardownReceiptDocument, Tracker, TurnInput, TurnOutcome, VerificationCommand, WorkerCommand,
+    WorkerEvent, WorkerEventEnvelope, WorkerLaunch, WorkerSpawner, Workflow, WorktreeExecutionLock,
     WorktreeManager, WorktreeRecord, lock_path_for_task, receipt_path_for_generation,
     run_supervised_hook, trusted_minimal_env, write_teardown_receipt_durable,
 };
@@ -554,6 +554,33 @@ impl AutonomousWorker {
             .await;
 
         // 4. Open native Codex App Server session.
+        let mut current_mode = launch.effective_mode;
+        let mut pending_mode_tightened = false;
+        let learn_stage = launch
+            .learn_state
+            .as_ref()
+            .map(|l| l.stage)
+            .unwrap_or(LearnStage::Explaining);
+        let has_valid_initial_approval = launch.approval_grant.as_ref().is_some_and(|g| {
+            g.approved_at_revision == launch.journal_revision
+                && g.action == ConsequentialAction::Edit
+        });
+        let is_read_only_stage = current_mode == ExecutionMode::Learn
+            || (current_mode == ExecutionMode::Supervised
+                && workflow
+                    .config
+                    .interaction
+                    .requires_approval_for(ConsequentialAction::Edit)
+                && !has_valid_initial_approval);
+        let pre_session_digest = if is_read_only_stage {
+            manager
+                .inspect_worktree(&record)
+                .ok()
+                .map(|i| i.content_digest)
+        } else {
+            None
+        };
+
         let run_ctx = RunContext {
             tracker_id: tracker_id.clone(),
             task_id: task_id.clone(),
@@ -564,6 +591,7 @@ impl AutonomousWorker {
             base_commit: Some(record.base_commit.clone()),
             workflow_digest: launch.workflow_digest.clone(),
             execution: authorized,
+            read_only: is_read_only_stage,
         };
 
         let open_res = tokio::select! {
@@ -663,10 +691,24 @@ impl AutonomousWorker {
             }
         };
 
-        let sanitized_feedback = launch
-            .controller_feedback
-            .as_deref()
-            .map(|fb| redact_and_bound(fb, MAX_FEEDBACK_BYTES));
+        let mode_guidance = build_mode_guidance(
+            current_mode,
+            learn_stage,
+            launch.approval_grant.as_ref(),
+            launch.journal_revision,
+        );
+        let sanitized_feedback = match (
+            mode_guidance,
+            launch
+                .controller_feedback
+                .as_deref()
+                .map(|fb| redact_and_bound(fb, MAX_FEEDBACK_BYTES)),
+        ) {
+            (Some(guide), Some(fb)) => Some(format!("{guide}\n\n{fb}")),
+            (Some(guide), None) => Some(guide),
+            (None, Some(fb)) => Some(fb),
+            (None, None) => None,
+        };
 
         let mut next_turn_input = TurnInput::Initial {
             prompt: initial_prompt,
@@ -874,32 +916,86 @@ impl AutonomousWorker {
                     biased;
 
                     cmd = cmd_rx.recv() => {
-                        let (was_canceled, was_shutdown) = classify_stop_cmd(cmd);
-                        let _ = tokio::time::timeout(INTERRUPT_TIMEOUT, session.interrupt()).await;
-                        close_session_bounded(session).await;
-                        let receipt = publish_agent_receipt(
-                            &receipt_path,
-                            &task_id,
-                            generation,
-                            &record.worktree_path,
-                            if was_canceled { "operator canceled" } else { "service shutdown" },
-                        );
-                        drop(agent_lock);
-                        self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
-                            .await;
-                        self.logger.write_event(
-                            Some(task_id.as_str()),
-                            Some(generation),
-                            Some(&session_id),
-                            Some(&turn_id),
-                            "info",
-                            "teardown_complete",
-                            &format!(
-                                "stopped turn `{turn_id}` (canceled={was_canceled}, shutdown={was_shutdown}, coalesced_progress={suppressed_progress_events})"
-                            ),
-                        );
-                        self.emit_teardown(&event_tx, &launch, receipt, was_canceled, was_shutdown).await;
-                        return;
+                        match cmd {
+                            Some(WorkerCommand::ApplyModeChange {
+                                new_mode,
+                                more_restrictive,
+                            }) => {
+                                current_mode = new_mode;
+                                if more_restrictive {
+                                    pending_mode_tightened = true;
+                                }
+                                let _ = event_tx
+                                    .send(WorkerEventEnvelope {
+                                        tracker_id: tracker_id.clone(),
+                                        task_id: task_id.clone(),
+                                        generation,
+                                        event: WorkerEvent::ModeCheckpointApplied {
+                                            new_mode,
+                                            note: Some(format!(
+                                                "mode change to `{new_mode}` armed for safe checkpoint"
+                                            )),
+                                        },
+                                    })
+                                    .await;
+                                continue;
+                            }
+                            Some(WorkerCommand::DeliverSessionMessage { message_id, text }) => {
+                                let (delivered, detail) = if session.supports_messaging() {
+                                    match session.send_message(text).await {
+                                        Ok(()) => (true, "delivered to active session".to_owned()),
+                                        Err(err) => (false, err.to_string()),
+                                    }
+                                } else {
+                                    (
+                                        false,
+                                        "active agent adapter does not support live session communication"
+                                            .to_owned(),
+                                    )
+                                };
+                                let _ = event_tx
+                                    .send(WorkerEventEnvelope {
+                                        tracker_id: tracker_id.clone(),
+                                        task_id: task_id.clone(),
+                                        generation,
+                                        event: WorkerEvent::SessionMessageResult {
+                                            message_id,
+                                            delivered,
+                                            detail,
+                                        },
+                                    })
+                                    .await;
+                                continue;
+                            }
+                            other => {
+                                let (was_canceled, was_shutdown) = classify_stop_cmd(other);
+                                let _ = tokio::time::timeout(INTERRUPT_TIMEOUT, session.interrupt()).await;
+                                close_session_bounded(session).await;
+                                let receipt = publish_agent_receipt(
+                                    &receipt_path,
+                                    &task_id,
+                                    generation,
+                                    &record.worktree_path,
+                                    if was_canceled { "operator canceled" } else { "service shutdown" },
+                                );
+                                drop(agent_lock);
+                                self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+                                    .await;
+                                self.logger.write_event(
+                                    Some(task_id.as_str()),
+                                    Some(generation),
+                                    Some(&session_id),
+                                    Some(&turn_id),
+                                    "info",
+                                    "teardown_complete",
+                                    &format!(
+                                        "stopped turn `{turn_id}` (canceled={was_canceled}, shutdown={was_shutdown}, coalesced_progress={suppressed_progress_events})"
+                                    ),
+                                );
+                                self.emit_teardown(&event_tx, &launch, receipt, was_canceled, was_shutdown).await;
+                                return;
+                            }
+                        }
                     }
 
                     () = &mut task_sleep => {
@@ -1059,8 +1155,39 @@ impl AutonomousWorker {
                                     })
                                     .await;
                             }
-                            SessionEvent::ApprovalRequested { detail, .. }
-                            | SessionEvent::InputRequested { detail, .. } => {
+                            SessionEvent::InputRequested { detail, .. } => {
+                                let clean = redact_and_bound(&detail, 512);
+                                close_session_bounded(session).await;
+                                let receipt = publish_agent_receipt(
+                                    &receipt_path,
+                                    &task_id,
+                                    generation,
+                                    &record.worktree_path,
+                                    &clean,
+                                );
+                                drop(agent_lock);
+                                self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+                                    .await;
+                                if current_mode == ExecutionMode::Supervised {
+                                    let _ = event_tx
+                                        .send(WorkerEventEnvelope {
+                                            tracker_id: tracker_id.clone(),
+                                            task_id: task_id.clone(),
+                                            generation,
+                                            event: WorkerEvent::InputRequired {
+                                                summary: "ambiguous requirement requires human input"
+                                                    .to_owned(),
+                                                detail: Some(clean),
+                                                teardown_receipt: receipt,
+                                            },
+                                        })
+                                        .await;
+                                } else {
+                                    self.emit_blocked(&event_tx, &launch, clean, false).await;
+                                }
+                                return;
+                            }
+                            SessionEvent::ApprovalRequested { detail, .. } => {
                                 let clean = redact_and_bound(&detail, 512);
                                 self.logger.write_event(
                                     Some(task_id.as_str()),
@@ -1072,7 +1199,7 @@ impl AutonomousWorker {
                                     &clean,
                                 );
                                 close_session_bounded(session).await;
-                                let _ = publish_agent_receipt(
+                                let receipt = publish_agent_receipt(
                                     &receipt_path,
                                     &task_id,
                                     generation,
@@ -1082,7 +1209,25 @@ impl AutonomousWorker {
                                 drop(agent_lock);
                                 self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
                                     .await;
-                                self.emit_blocked(&event_tx, &launch, clean, false).await;
+                                if current_mode == ExecutionMode::Supervised {
+                                    let _ = event_tx
+                                        .send(WorkerEventEnvelope {
+                                            tracker_id: tracker_id.clone(),
+                                            task_id: task_id.clone(),
+                                            generation,
+                                            event: WorkerEvent::ApprovalRequired {
+                                                action: ConsequentialAction::Command,
+                                                summary: "approval requested for consequential action"
+                                                    .to_owned(),
+                                                detail: Some(clean.clone()),
+                                                plan: Some(clean),
+                                                teardown_receipt: receipt,
+                                            },
+                                        })
+                                        .await;
+                                } else {
+                                    self.emit_blocked(&event_tx, &launch, clean, false).await;
+                                }
                                 return;
                             }
                             SessionEvent::TransportFailed { error } => {
@@ -1129,6 +1274,344 @@ impl AutonomousWorker {
                                                 },
                                             })
                                             .await;
+
+                                        // Phase 3D: Learn mode stages (codebase-grounded explanation + hints before solution,
+                                        // then read-only review + shared verification leaving human attempt intact).
+                                        if current_mode == ExecutionMode::Learn {
+                                            close_session_bounded(session).await;
+                                            let post_turn_digest = manager
+                                                .inspect_worktree(&record)
+                                                .ok()
+                                                .map(|i| i.content_digest);
+                                            if is_read_only_stage
+                                                && (pre_session_digest.is_none()
+                                                    || pre_session_digest != post_turn_digest)
+                                            {
+                                                let _ = publish_agent_receipt(
+                                                    &receipt_path,
+                                                    &task_id,
+                                                    generation,
+                                                    &record.worktree_path,
+                                                    "read-only stage violated: worktree modified without authorization",
+                                                );
+                                                drop(agent_lock);
+                                                self.run_after_run_best_effort(
+                                                    &workflow, &manager, &record, &launch,
+                                                )
+                                                .await;
+                                                self.emit_blocked(
+                                                    &event_tx,
+                                                    &launch,
+                                                    "read-only stage violated: worktree was modified without authorization"
+                                                        .to_owned(),
+                                                    false,
+                                                )
+                                                .await;
+                                                return;
+                                            }
+                                            let receipt = publish_agent_receipt(
+                                                &receipt_path,
+                                                &task_id,
+                                                generation,
+                                                &record.worktree_path,
+                                                "learn stage complete",
+                                            );
+                                            drop(agent_lock);
+                                            if learn_stage == LearnStage::Reviewing {
+                                                let remaining_ms = launch
+                                                    .remaining_task_timeout
+                                                    .saturating_sub(started_at.elapsed())
+                                                    .as_millis()
+                                                    as u64;
+                                                if remaining_ms == 0 {
+                                                    self.run_after_run_best_effort(
+                                                        &workflow, &manager, &record, &launch,
+                                                    )
+                                                    .await;
+                                                    self.emit_budget_exhausted(
+                                                        &event_tx,
+                                                        &launch,
+                                                        "task execution time allowance exhausted before learn verification"
+                                                            .to_owned(),
+                                                        receipt,
+                                                    )
+                                                    .await;
+                                                    return;
+                                                }
+
+                                                let verify_outcome = run_verification_suite(
+                                                    &self.supervisor_bin,
+                                                    &self.locks_dir,
+                                                    &self.receipts_dir,
+                                                    &task_id,
+                                                    generation,
+                                                    &record.worktree_path,
+                                                    &workflow.config.verification.commands,
+                                                    workflow.config.verification.timeout_seconds,
+                                                    Some(remaining_ms),
+                                                    Some(&mut cmd_rx),
+                                                )
+                                                .await;
+
+                                                match verify_outcome {
+                                                    VerificationRunOutcome::Stopped {
+                                                        was_canceled,
+                                                        was_shutdown,
+                                                        receipt: verify_receipt,
+                                                    } => {
+                                                        self.run_after_run_best_effort(
+                                                            &workflow, &manager, &record, &launch,
+                                                        )
+                                                        .await;
+                                                        self.emit_teardown(
+                                                            &event_tx,
+                                                            &launch,
+                                                            verify_receipt.or(receipt),
+                                                            was_canceled,
+                                                            was_shutdown,
+                                                        )
+                                                        .await;
+                                                    }
+                                                    VerificationRunOutcome::Error(reason) => {
+                                                        self.run_after_run_best_effort(
+                                                            &workflow, &manager, &record, &launch,
+                                                        )
+                                                        .await;
+                                                        self.emit_blocked(
+                                                            &event_tx, &launch, reason, true,
+                                                        )
+                                                        .await;
+                                                    }
+                                                    VerificationRunOutcome::Completed {
+                                                        results,
+                                                    } => {
+                                                        let all_passed =
+                                                            results.iter().all(|r| r.passed);
+                                                        let inspection = match manager
+                                                            .inspect_worktree(&record)
+                                                        {
+                                                            Ok(ins) => ins,
+                                                            Err(err) => {
+                                                                self.run_after_run_best_effort(
+                                                                    &workflow, &manager, &record,
+                                                                    &launch,
+                                                                )
+                                                                .await;
+                                                                self.emit_blocked(
+                                                                    &event_tx,
+                                                                    &launch,
+                                                                    format!(
+                                                                        "worktree inspection failed after learn verification: {err}"
+                                                                    ),
+                                                                    false,
+                                                                )
+                                                                .await;
+                                                                return;
+                                                            }
+                                                        };
+
+                                                        let review_record =
+                                                            ReviewRecord::from_inspection(
+                                                                task_id.as_str().to_owned(),
+                                                                launch.task.identifier.clone(),
+                                                                generation,
+                                                                all_passed,
+                                                                "learn_review",
+                                                                record.worktree_path.clone(),
+                                                                &inspection,
+                                                                results.clone(),
+                                                                Some(&final_result.summary),
+                                                            );
+                                                        let evidence_path = review_record
+                                                            .write_durable(&self.evidence_dir)
+                                                            .ok();
+
+                                                        self.run_after_run_best_effort(
+                                                            &workflow, &manager, &record, &launch,
+                                                        )
+                                                        .await;
+
+                                                        if all_passed {
+                                                            self.logger.write_event(
+                                                                Some(task_id.as_str()),
+                                                                Some(generation),
+                                                                Some(&session_id),
+                                                                None,
+                                                                "info",
+                                                                "verification_passed",
+                                                                &format!(
+                                                                    "learn review verification passed ({} commands); digest={}",
+                                                                    results.len(),
+                                                                    inspection.content_digest
+                                                                ),
+                                                            );
+                                                            let learning_summary = format!(
+                                                                "Learning summary for {}: reviewed human implementation attempt and passed verification ({} command(s); human attempt preserved intact: true)",
+                                                                launch.task.identifier,
+                                                                results.len()
+                                                            );
+                                                            let _ = event_tx
+                                                                .send(WorkerEventEnvelope {
+                                                                    tracker_id: tracker_id.clone(),
+                                                                    task_id: task_id.clone(),
+                                                                    generation,
+                                                                    event: WorkerEvent::LearnReviewReady {
+                                                                        review_feedback: final_result
+                                                                            .summary,
+                                                                        learning_summary,
+                                                                        human_attempt_preserved: true,
+                                                                        worktree_content_digest:
+                                                                            inspection.content_digest,
+                                                                        evidence_path,
+                                                                        teardown_receipt: receipt,
+                                                                    },
+                                                                })
+                                                                .await;
+                                                        } else {
+                                                            let failed = results
+                                                                .iter()
+                                                                .find(|r| !r.passed)
+                                                                .expect("at least one failed command");
+                                                            let feedback =
+                                                                format_verification_feedback(
+                                                                    failed,
+                                                                );
+                                                            self.logger.write_event(
+                                                                Some(task_id.as_str()),
+                                                                Some(generation),
+                                                                Some(&session_id),
+                                                                None,
+                                                                "warn",
+                                                                "verification_failed",
+                                                                &format!(
+                                                                    "learn verification command {:?} failed (exit={:?}, timed_out={})",
+                                                                    failed.argv,
+                                                                    failed.exit_status,
+                                                                    failed.timed_out
+                                                                ),
+                                                            );
+                                                            let _ = event_tx
+                                                                .send(WorkerEventEnvelope {
+                                                                    tracker_id: tracker_id.clone(),
+                                                                    task_id: task_id.clone(),
+                                                                    generation,
+                                                                    event: WorkerEvent::VerificationFailed {
+                                                                        command: failed
+                                                                            .argv
+                                                                            .clone(),
+                                                                        exit_status: failed
+                                                                            .exit_status,
+                                                                        feedback,
+                                                                    },
+                                                                })
+                                                                .await;
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                self.run_after_run_best_effort(
+                                                    &workflow, &manager, &record, &launch,
+                                                )
+                                                .await;
+                                                let grounded_files =
+                                                    collect_grounded_files(&record.worktree_path);
+                                                let hints = build_progressive_hints(
+                                                    &launch.task,
+                                                    &grounded_files,
+                                                );
+                                                let _ = event_tx
+                                                    .send(WorkerEventEnvelope {
+                                                        tracker_id: tracker_id.clone(),
+                                                        task_id: task_id.clone(),
+                                                        generation,
+                                                        event: WorkerEvent::LearnExplanationReady {
+                                                            explanation: final_result.summary,
+                                                            grounded_files,
+                                                            hints,
+                                                            teardown_receipt: receipt,
+                                                        },
+                                                    })
+                                                    .await;
+                                            }
+                                            return;
+                                        }
+
+                                        // Phase 3B / 3A safe-checkpoint enforcement: in Supervised mode (including
+                                        // when tightened mid-run), pause before consequential edit/verification unless
+                                        // an exact, non-obsolete ApprovalGrant for this revision exists.
+                                        if current_mode == ExecutionMode::Supervised
+                                            && workflow
+                                                .config
+                                                .interaction
+                                                .requires_approval_for(ConsequentialAction::Edit)
+                                        {
+                                            let has_valid_grant = !pending_mode_tightened
+                                                && launch.approval_grant.as_ref().is_some_and(|g| {
+                                                    g.approved_at_revision == launch.journal_revision
+                                                        && g.action == ConsequentialAction::Edit
+                                                });
+                                            if !has_valid_grant {
+                                                close_session_bounded(session).await;
+                                                let post_turn_digest = manager
+                                                    .inspect_worktree(&record)
+                                                    .ok()
+                                                    .map(|i| i.content_digest);
+                                                if is_read_only_stage
+                                                    && (pre_session_digest.is_none()
+                                                        || pre_session_digest != post_turn_digest)
+                                                {
+                                                    let _ = publish_agent_receipt(
+                                                        &receipt_path,
+                                                        &task_id,
+                                                        generation,
+                                                        &record.worktree_path,
+                                                        "read-only stage violated: worktree modified without authorization",
+                                                    );
+                                                    drop(agent_lock);
+                                                    self.run_after_run_best_effort(
+                                                        &workflow, &manager, &record, &launch,
+                                                    )
+                                                    .await;
+                                                    self.emit_blocked(
+                                                        &event_tx,
+                                                        &launch,
+                                                        "read-only stage violated: worktree was modified without authorization"
+                                                            .to_owned(),
+                                                        false,
+                                                    )
+                                                    .await;
+                                                    return;
+                                                }
+                                                let receipt = publish_agent_receipt(
+                                                    &receipt_path,
+                                                    &task_id,
+                                                    generation,
+                                                    &record.worktree_path,
+                                                    "paused for supervised plan approval",
+                                                );
+                                                drop(agent_lock);
+                                                self.run_after_run_best_effort(
+                                                    &workflow, &manager, &record, &launch,
+                                                )
+                                                .await;
+                                                let _ = event_tx
+                                                    .send(WorkerEventEnvelope {
+                                                        tracker_id: tracker_id.clone(),
+                                                        task_id: task_id.clone(),
+                                                        generation,
+                                                        event: WorkerEvent::ApprovalRequired {
+                                                            action: ConsequentialAction::Edit,
+                                                            summary: "Approve plan before applying edits"
+                                                                .to_owned(),
+                                                            detail: Some(final_result.summary.clone()),
+                                                            plan: Some(final_result.summary),
+                                                            teardown_receipt: receipt,
+                                                        },
+                                                    })
+                                                    .await;
+                                                return;
+                                            }
+                                        }
 
                                         match final_result.status {
                                             FinalResultStatus::Blocked => {
@@ -1953,8 +2436,87 @@ fn classify_stop_cmd(cmd: Option<WorkerCommand>) -> (bool, bool) {
     match cmd {
         Some(WorkerCommand::Cancel { .. }) => (true, false),
         Some(WorkerCommand::Shutdown { .. }) | None => (false, true),
-        Some(WorkerCommand::InterruptTurn { .. }) => (false, false),
+        Some(WorkerCommand::InterruptTurn { .. })
+        | Some(WorkerCommand::ApplyModeChange { .. })
+        | Some(WorkerCommand::DeliverSessionMessage { .. }) => (false, false),
     }
+}
+
+fn build_mode_guidance(
+    mode: ExecutionMode,
+    learn_stage: LearnStage,
+    approval_grant: Option<&symphony_core::ApprovalGrant>,
+    journal_revision: u64,
+) -> Option<String> {
+    match mode {
+        ExecutionMode::Auto => None,
+        ExecutionMode::Collaborate => Some(
+            "[SYMPHONY MODE: COLLABORATE] Work only inside your assigned task/subtask worktree."
+                .to_owned(),
+        ),
+        ExecutionMode::Supervised => {
+            let approved = approval_grant.is_some_and(|g| {
+                g.approved_at_revision == journal_revision && g.action == ConsequentialAction::Edit
+            });
+            if approved {
+                Some(
+                    "[SYMPHONY MODE: SUPERVISED:APPROVED] Operator approved the plan for this revision. Apply the approved changes cleanly."
+                        .to_owned(),
+                )
+            } else {
+                Some(
+                    "[SYMPHONY MODE: SUPERVISED:PLAN] Discover and investigate autonomously and return a concrete plan. Do NOT apply edits yet; pause for operator approval."
+                        .to_owned(),
+                )
+            }
+        }
+        ExecutionMode::Learn => match learn_stage {
+            LearnStage::Explaining | LearnStage::AwaitingHumanAttempt => Some(
+                "[SYMPHONY MODE: LEARN:EXPLAIN] Provide a codebase-grounded explanation and hints without modifying files or giving away the full solution."
+                    .to_owned(),
+            ),
+            LearnStage::Reviewing | LearnStage::Completed => Some(
+                "[SYMPHONY MODE: LEARN:REVIEW] Review the human's implementation attempt in the worktree read-only. Do NOT modify or overwrite their files."
+                    .to_owned(),
+            ),
+        },
+    }
+}
+
+fn collect_grounded_files(worktree_path: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    if let Ok(entries) = fs::read_dir(worktree_path) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == ".git" {
+                continue;
+            }
+            files.push(name);
+            if files.len() >= 12 {
+                break;
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+fn build_progressive_hints(task: &Task, grounded_files: &[String]) -> Vec<String> {
+    let file_hint = if grounded_files.is_empty() {
+        "Inspect the files in your assigned worktree before editing.".to_owned()
+    } else {
+        format!(
+            "Start by inspecting these files in your worktree: {}.",
+            grounded_files.join(", ")
+        )
+    };
+    vec![
+        file_hint,
+        format!(
+            "Focus on the smallest change that satisfies `{}` and run the verification command to check your attempt.",
+            task.title
+        ),
+    ]
 }
 
 fn issue_from_task(task: &Task) -> Issue {

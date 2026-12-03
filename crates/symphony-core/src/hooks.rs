@@ -285,6 +285,8 @@ pub async fn run_supervised_hook(
                     Some(WorkerCommand::Cancel { reason }) => (true, false, reason),
                     Some(WorkerCommand::Shutdown { reason }) => (false, true, reason),
                     Some(WorkerCommand::InterruptTurn { reason }) => (true, false, reason),
+                    Some(WorkerCommand::ApplyModeChange { .. })
+                    | Some(WorkerCommand::DeliverSessionMessage { .. }) => continue,
                     None => (false, true, "controller channel closed".to_owned()),
                 };
                 stop_requested = Some((was_canceled, was_shutdown, reason.clone()));

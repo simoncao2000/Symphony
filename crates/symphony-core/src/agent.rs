@@ -8,6 +8,9 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 
 use crate::domain::{Attempt, TaskId, TrackerId, WorkflowDigest};
+use crate::interaction::{
+    ApprovalGrant, ConsequentialAction, ExecutionMode, LearnState, TaskOwner,
+};
 use crate::policy::{AuthorizedExecution, Availability};
 use crate::tracker::{BoxFuture, Task};
 use crate::workflow::Workflow;
@@ -110,6 +113,8 @@ pub struct RunContext {
     pub base_commit: Option<String>,
     pub workflow_digest: WorkflowDigest,
     pub execution: AuthorizedExecution,
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 /// Prompt payload for a single turn inside an active session.
@@ -143,9 +148,25 @@ pub struct TeardownReceipt {
 /// Lossless control commands sent from the scheduler to an active attempt worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerCommand {
-    Cancel { reason: String },
-    Shutdown { reason: String },
-    InterruptTurn { reason: String },
+    Cancel {
+        reason: String,
+    },
+    Shutdown {
+        reason: String,
+    },
+    InterruptTurn {
+        reason: String,
+    },
+    /// Deliver a pending mode change to be applied at the worker's next safe checkpoint (Phase 3A).
+    ApplyModeChange {
+        new_mode: ExecutionMode,
+        more_restrictive: bool,
+    },
+    /// Deliver a live human message to an active Collaborate session if the adapter supports it (Phase 3C).
+    DeliverSessionMessage {
+        message_id: String,
+        text: String,
+    },
 }
 
 /// Generation-tagged lossless event envelope returned by an attempt worker.
@@ -205,6 +226,49 @@ pub enum WorkerEvent {
     },
     /// Worker reached a durable operator block (approval/input/blocked/ambiguous ownership).
     Blocked { reason: String, fenced: bool },
+    /// Worker applied a pending mode change at a safe checkpoint (Phase 3A).
+    ModeCheckpointApplied {
+        new_mode: ExecutionMode,
+        note: Option<String>,
+    },
+    /// Worker paused before a configured consequential action in `Supervised` mode (Phase 3B).
+    ApprovalRequired {
+        action: ConsequentialAction,
+        summary: String,
+        detail: Option<String>,
+        plan: Option<String>,
+        teardown_receipt: Option<TeardownReceipt>,
+    },
+    /// Worker surfaced an ambiguous requirement as a human input request (Phase 3B).
+    InputRequired {
+        summary: String,
+        detail: Option<String>,
+        teardown_receipt: Option<TeardownReceipt>,
+    },
+    /// Worker delivered a codebase-grounded Learn explanation & progressive hints and yielded
+    /// the worktree to the human for their implementation attempt (Phase 3D).
+    LearnExplanationReady {
+        explanation: String,
+        grounded_files: Vec<String>,
+        hints: Vec<String>,
+        teardown_receipt: Option<TeardownReceipt>,
+    },
+    /// Worker completed read-only review of the human's Learn attempt and produced a learning
+    /// summary while leaving the human's attempt intact (Phase 3D).
+    LearnReviewReady {
+        review_feedback: String,
+        learning_summary: String,
+        human_attempt_preserved: bool,
+        worktree_content_digest: String,
+        evidence_path: Option<PathBuf>,
+        teardown_receipt: Option<TeardownReceipt>,
+    },
+    /// Result of attempting to deliver a live session message in Collaborate mode (Phase 3C).
+    SessionMessageResult {
+        message_id: String,
+        delivered: bool,
+        detail: String,
+    },
     /// Worker exhausted a task-wide turn, execution-time, or advisory token allowance.
     BudgetExhausted {
         reason: String,
@@ -259,6 +323,16 @@ pub struct WorkerLaunch {
     pub session_max_turns: u32,
     pub inactivity_timeout: Duration,
     pub remaining_task_timeout: Duration,
+    /// Effective execution mode resolved for this attempt generation (Phase 3A).
+    pub effective_mode: ExecutionMode,
+    /// Explicit edit/execution owner at dispatch time (Phase 3A/3C).
+    pub owner: TaskOwner,
+    /// Journal revision at dispatch time (used to validate exact approval grants).
+    pub journal_revision: u64,
+    /// Optional valid approval grant bound to this task's approved request & revision (Phase 3B).
+    pub approval_grant: Option<ApprovalGrant>,
+    /// Optional persisted Learn state when dispatching in `Learn` mode (Phase 3D).
+    pub learn_state: Option<LearnState>,
 }
 
 /// Pluggable worker launcher used by the scheduler actor.
@@ -328,6 +402,22 @@ pub trait Session: Send {
     fn next_event<'a>(&'a mut self) -> BoxFuture<'a, Option<SessionEvent>>;
     fn interrupt<'a>(&'a mut self) -> BoxFuture<'a, Result<(), AgentError>>;
     fn close<'a>(self: Box<Self>) -> BoxFuture<'a, Result<(), AgentError>>;
+
+    /// Whether this adapter session supports live human-to-session messaging in Collaborate mode (Phase 3C).
+    /// Defaults to `false` so adapters never silently fake unsupported communication.
+    fn supports_messaging(&self) -> bool {
+        false
+    }
+
+    /// Sends a live human message to the active session when `supports_messaging()` is true.
+    fn send_message<'a>(&'a mut self, _text: String) -> BoxFuture<'a, Result<(), AgentError>> {
+        Box::pin(async {
+            Err(AgentError::Unsupported {
+                message: "active agent adapter does not support live session communication"
+                    .to_owned(),
+            })
+        })
+    }
 }
 
 /// Concrete agent adapter contract (implemented by `symphony-agents` in Milestone D).

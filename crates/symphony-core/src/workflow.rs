@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::domain::{Attempt, Issue, WorkflowDigest};
+use crate::interaction::{ConsequentialAction, ExecutionMode, InteractionConfig};
 use crate::policy::{
     AccountClass, ApprovalPolicy, ModelId, ProfileName, REQUIRED_PROFILE_NAME, ReasoningEffort,
 };
@@ -222,6 +223,8 @@ pub struct WorkflowConfig {
     pub agent: AgentLimitsConfig,
     pub codex: CodexConfig,
     pub verification: VerificationConfig,
+    #[serde(default)]
+    pub interaction: InteractionConfig,
 }
 
 /// Parsed, strictly validated Symphony workflow with its effective file byte digest.
@@ -353,6 +356,15 @@ struct RawWorkflowConfig {
     agent: RawAgentLimitsConfig,
     codex: RawCodexConfig,
     verification: RawVerificationConfig,
+    #[serde(default)]
+    interaction: RawInteractionConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawInteractionConfig {
+    mode: Option<ExecutionMode>,
+    consequential_actions: Option<Vec<ConsequentialAction>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -676,6 +688,17 @@ fn validate_raw_config(raw: RawWorkflowConfig) -> Result<WorkflowConfig, Workflo
         });
     }
 
+    let consequential_actions = raw
+        .interaction
+        .consequential_actions
+        .unwrap_or_else(ConsequentialAction::default_supervised_actions);
+    if consequential_actions.contains(&ConsequentialAction::Command) {
+        return Err(WorkflowError::InvalidField {
+            field: "interaction.consequential_actions".to_owned(),
+            reason: "`command` approval gate is unsupported while `codex.approval_policy` is pinned to `never`; supported actions are `edit` and `delete`".to_owned(),
+        });
+    }
+
     Ok(WorkflowConfig {
         tracker: TrackerConfig {
             kind: tracker_kind,
@@ -709,6 +732,10 @@ fn validate_raw_config(raw: RawWorkflowConfig) -> Result<WorkflowConfig, Workflo
         verification: VerificationConfig {
             commands: verification_commands,
             timeout_seconds: verification_timeout_seconds,
+        },
+        interaction: InteractionConfig {
+            mode: raw.interaction.mode,
+            consequential_actions,
         },
     })
 }

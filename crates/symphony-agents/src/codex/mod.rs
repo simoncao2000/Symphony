@@ -251,19 +251,28 @@ impl CodexAgent {
                     "fresh Codex authorization differs from the run context",
                 ));
             }
+            let mut thread_start_params = json!({
+                "cwd": policy.cwd, "ephemeral": true, "approvalPolicy": "never",
+                "model": authorized.model, "modelProvider": "openai",
+                "config": {"model_reasoning_effort": authorized.effort}
+            });
+            if context.read_only
+                && let Some(obj) = thread_start_params.as_object_mut()
+            {
+                obj.insert("sandbox".to_owned(), json!("read-only"));
+            }
             let reply: ThreadReply = decode(
-                stdio
-                    .call(
-                        "thread/start",
-                        json!({
-                            "cwd": policy.cwd, "ephemeral": true, "approvalPolicy": "never",
-                            "model": authorized.model, "modelProvider": "openai",
-                            "config": {"model_reasoning_effort": authorized.effort}
-                        }),
-                    )
-                    .await?,
+                stdio.call("thread/start", thread_start_params).await?,
                 "thread/start",
             )?;
+            let sandbox_ok = if context.read_only {
+                reply.sandbox.get("type").and_then(|v| v.as_str()) == Some("readOnly")
+                    && reply.sandbox.get("networkAccess") == Some(&json!(false))
+            } else {
+                reply.sandbox
+                    == json!({"type": "workspaceWrite", "writableRoots": [],
+                    "networkAccess": false, "excludeTmpdirEnvVar": true, "excludeSlashTmp": true})
+            };
             if reply.cwd != policy.cwd
                 || reply.thread.cwd != policy.cwd
                 || !reply.thread.ephemeral
@@ -271,9 +280,7 @@ impl CodexAgent {
                 || reply.model != authorized.model.as_str()
                 || reply.model_provider != "openai"
                 || reply.reasoning_effort != authorized.effort.as_str()
-                || reply.sandbox
-                    != json!({"type": "workspaceWrite", "writableRoots": [],
-                    "networkAccess": false, "excludeTmpdirEnvVar": true, "excludeSlashTmp": true})
+                || !sandbox_ok
             {
                 return Err(denied(
                     "thread/start did not confirm the authorized thread configuration",

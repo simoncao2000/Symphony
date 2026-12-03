@@ -1,6 +1,6 @@
-# Rust Symphony, Phase 1 and Phase 2
+# Rust Symphony, Phases 1 through 3
 
-**Status: Phase 1 accepted; Phase 2 implemented and fixture-verified.** The deliverable is a local CLI that can take an eligible task from a queue to a verified worktree ready for human review. One Rust service runs the scheduling loop. Its only agent is Codex App Server, using an authorized ChatGPT login. Phase 2 adds supervised workspace lifecycle hooks, validated live workflow reload, and conservative terminal workspace cleanup with restart recovery.
+**Status: Phase 1 and Phase 2 accepted; Phase 3 implemented and fixture-verified.** The deliverable is a local CLI that can take an eligible task from a queue to a verified worktree ready for human review. One Rust service runs the scheduling loop. Its only agent is Codex App Server, using an authorized ChatGPT login. Phase 2 adds supervised workspace lifecycle hooks, validated live workflow reload, and conservative terminal workspace cleanup with restart recovery. Phase 3 adds four human-interaction modes on the same engine, verified with scripted providers and deterministic fixtures. The live subscription-backed Codex check remains open.
 
 The repository's [specification](../SPEC.md) supplies the behavioral contract. Its [README](../README.md) describes the Elixir reference. Both match the corresponding files at upstream revision `be10a1b79df723d6d7612b5651c8522704dafb2e`. The [archived specification](UPSTREAM-SPEC.md), [license](upstream/LICENSE), and [notice](upstream/NOTICE) preserve that revision. The [compatibility record](COMPATIBILITY.md) distinguishes local observations from capabilities that need a live test.
 
@@ -122,18 +122,63 @@ Terminal worktree cleanup reconciles at startup, on each tick, and after `task d
 
 Dirty, unreviewed (`Canceled`, or `Done` without a digest or evidence), human-owned, interrupted, or ambiguously owned worktrees are retained with `cleanup_reason` in the journal and status. Cleanup records `running_before_remove` when that hook is configured, records `removing` before Git removal, and records `cleaned` after success. An interrupted transition becomes `cleanup_state = "interrupted"` on restart. Repeated reconciliation is idempotent and leaves interrupted or uncertain work preserved.
 
+## Human interaction on one engine (Phase 3)
+
+Phase 3 adds four operating modes without a second engine. `symphony-core` owns mode policy and transitions; the CLI owns the human commands. Scheduling, worktrees, cancellation, budgets, and verification stay common to every mode. The mode, approval, ownership, messaging, and Learn transitions below are exercised by scripted-provider and deterministic fixtures with `cargo test -p symphony-core --test phase3_interaction`. This is fixture-verified behavior, not a live provider check. The F2 live Codex check remains open.
+
+### Policy and transitions (3A)
+
+`WORKFLOW.md` accepts an optional `interaction` section with an optional project `mode` and a `consequential_actions` list drawn from `edit` and `delete`; the list defaults to both (`edit`, `delete`), enforced via the `read-only` Codex sandbox and before/after worktree content digests. Configuring `command` in `interaction.consequential_actions` is rejected fail-closed while `codex.approval_policy` is pinned to `never`. The effective mode resolves in `task > project > global > Auto` order and reports its `ModeSource`. The modes are `auto`, `supervised`, `collaborate`, and `learn`. `symphony mode show` prints the global, project, and effective mode with its source. `symphony mode set MODE [--global|--project]` persists a scope default; `task add --mode` and `task mode` persist a task override.
+
+The journal schema is version 3. It persists the effective mode, task override, pending mode, owner, pending interaction request, task revision, journal revision, and Learn state. A restart keeps them.
+
+`symphony task mode ID MODE` returns a receipt. A queued or otherwise non-live task changes immediately. A live task in `Preparing`, `Running`, or `Verifying` records `pending_mode` and reports `takes_effect: next_safe_checkpoint`; the worker applies it at its next safe checkpoint and the journal records `mode_checkpoint_applied`. Tightening to a more restrictive mode marks the pending request obsolete and invalidates unused approval grants, so an older approval cannot authorize an edit. The restrictiveness order is `Auto < Collaborate < Supervised < Learn`.
+
+Workflow reload treats a relaxed `interaction.mode` or the removal of a configured `consequential_actions` gate as permission expansion. It stays pending until the operator authorizes it, like the Phase 2 expansions. Narrowing changes publish without re-authorization.
+
+### Supervised (3B)
+
+The agent investigates and produces a plan autonomously inside a `read-only` sandbox with before/after worktree content-digest verification. Any unauthorized worktree modification during unapproved planning blocks the task instead of requesting approval. When `edit` is a configured consequential action and the worktree remained untouched, the worker closes the session, publishes a teardown receipt, and enters `AwaitingHuman` before applying edits. The journal stores an `Approval` request with the plan, summary, detail, task revision, and journal revision.
+
+`symphony task approve ID --request-id ID --revision N` records a proof-carrying `ApprovalGrant` for the exact request, action, and revision, then requeues the task. `task reject` moves it to `Blocked` with the reason. `task respond` answers an `Input` request and appends the answer to controller feedback before requeueing.
+
+Resolution is bound to the exact `(request_id, revision)` pair. A resolved, obsolete, superseded, or revision-mismatched replay is refused with an obsolete-request or stale-revision error and never authorizes an edit. `AwaitingHuman`, the pending request, and the receipt survive a restart. Ambiguous requirements surface as `Input` requests rather than invented answers.
+
+### Collaborate (3C)
+
+Ownership is explicit and durable: `agent` or `human`. `task add --owner` and `task owner` set or transfer it. A human-owned task enters `AwaitingHuman` and is excluded from agent admission. Ownership cannot transfer away from a live worker; a human-to-agent transfer requeues only when no interaction request and no pending Learn human turn exists.
+
+`symphony task decompose ID --subtask "TITLE[:agent|human[:WORKSPACE_KEY]]"` creates child tasks linked to the parent, tagged `collaborate`, in `Collaborate` mode. Each dispatched child gets its own Git worktree, so independent subtasks can run in parallel under the shared scheduler.
+
+The journal refuses conflicting edit ownership. A duplicate active workspace key, or a transfer while a worker is live, returns an ownership conflict rather than allowing two writers.
+
+`symphony task message ID --text TEXT` sends a live message only to an active worker whose adapter supports it. The Codex App Server session does not, so the command is refused with an explicit unsupported error; the host never fakes delivery. With no active session it is also refused.
+
+### Learn (3D)
+
+Learn produces a codebase-grounded explanation, grounded file list, and progressive hints before any solution. At the end of the explanation turn the worker closes the session, records the explanation in journal Learn state, and hands the worktree to the human: `AwaitingHuman`, `owner = human`, `LearnStage::AwaitingHumanAttempt`. This state survives restart.
+
+`symphony task learn hint` reveals the next hint only while the human turn is open; no solution is revealed, and the command refuses outside the human turn. The human edits the task worktree. `symphony task learn submit --notes TEXT` records the notes and, when the service can inspect the worktree, the attempt digest, then starts a read-only review (`read-only` sandbox plus before/after worktree content-digest guard; any unauthorized write blocks the task). After confirming the human's worktree was not modified, the worker runs the shared verification suite against the human's worktree, writes an independent review evidence record, and only records `verified_content_digest`, review feedback, and a short learning summary before entering `HumanReview` if verification passes; verification failure emits `VerificationFailed` without marking the task verified. The human's attempt is left intact. Cleanup also retains human-owned and unreviewed worktrees, so the attempt is not removed.
+
 ## Workflow, CLI, and evidence
 
-Read `./WORKFLOW.md` or the explicit workflow path. Parse YAML front matter and a strict Liquid body. The template receives `issue` and `attempt`, null on the first attempt. Refuse an unknown variable or filter, invalid limit, unsupported adapter or configuration key, empty verification command, or ambiguous repository base. Run autonomously. Phase 1 has no mode selector. Store the effective workflow digest with each attempt. Phase 2 watches the file and publishes only complete, valid candidates. An active attempt stays pinned to the snapshot authorized at dispatch. A change to the authorization boundary requires fresh operator authorization before dispatch; otherwise the last valid configuration stays active and `status` reports `last_reload_error` or `pending_reload_authorization`.
+Read `./WORKFLOW.md` or the explicit workflow path. Parse YAML front matter and a strict Liquid body. The template receives `issue` and `attempt`, null on the first attempt. Refuse an unknown variable or filter, invalid limit, unsupported adapter or configuration key, empty verification command, or ambiguous repository base. Run in the effective interaction mode; `Auto` is the default and preserves autonomous execution. Store the effective workflow digest with each attempt. Phase 2 watches the file and publishes only complete, valid candidates. An active attempt stays pinned to the snapshot authorized at dispatch. A change to the authorization boundary requires fresh operator authorization before dispatch; otherwise the last valid configuration stays active and `status` reports `last_reload_error` or `pending_reload_authorization`.
 
 The example workflow will name the local tracker, workspace root, explicit base ref, poll interval, concurrency, retry and execution limits, Codex model and effort, and required verification commands as argv arrays. Secrets stay outside the workflow. Agent suggestions cannot change verification commands, limits, or permissions.
 
-| Proposed CLI | Observable result |
+| CLI | Observable result |
 | --- | --- |
 | `symphony start [--workflow PATH]`, `symphony stop` | Foreground service; stop returns final teardown status or a bounded error. SIGINT and SIGTERM follow the same path. |
 | `symphony task add [--id KEY]`, `task list`, `task show ID`, `task priority ID N` | Create tasks with optional dependencies, inspect queue and eligibility, and reprioritize pending work. |
 | `symphony task cancel ID`, `task retry ID`, `task verify ID`, `task retry ID --changes TEXT`, `task done ID` | Cancel safely, recover a block, rerun checks without using Codex, request changes on a reviewed task, or accept a verified revision. For BudgetExhausted, retry requires a positive explicit extension of the exhausted resource via `--add-turns`, `--add-seconds`, or `--add-tokens` and the expected task revision. |
 | `symphony status`, `symphony logs ID` | Show active agents, task, attempt, last activity, retry deadline or block reason, usage coverage, worktree, and evidence location. Status also reports the workflow digest, reload outcome and errors, pending reload authorization, and the last cleanup report. Support `--json` on task reads and status. |
+| `symphony mode show [--json]`, `symphony mode set MODE [--global\|--project] [--json]` | Show global, project, and effective mode with its source, or persist a scope default. Works online, or offline under the project lock. |
+| `symphony task add ... [--mode MODE] [--owner agent\|human] [--parent ID] [--workspace-key KEY]` | Create a task with a per-task mode override, explicit owner, Collaborate parent link, and optional explicit edit workspace key. |
+| `symphony task mode ID MODE`, `symphony task owner ID OWNER` | Change a task's mode (immediate, or at the next safe checkpoint when live) or transfer edit ownership. Conflicting ownership is refused. |
+| `symphony task approve\|reject\|respond ID --request-id ID --revision N` | Resolve one pending Supervised request bound to the exact request and journal revision; replay of an obsolete request is refused. `approve`/`reject` add `--note`/`--reason`; `respond` takes `--answer`. |
+| `symphony task decompose ID --subtask "TITLE[:agent\|human[:KEY]]"...` | Create Collaborate subtasks with a parent link and independent worktrees. |
+| `symphony task message ID --text TEXT` | Deliver a live session message only when the active adapter supports it; otherwise refuse explicitly. Requires a live service. |
+| `symphony task learn hint ID`, `symphony task learn submit ID [--notes TEXT]` | Reveal the next progressive hint, or submit the human attempt for read-only review and a learning summary. |
 
 While the service runs, send mutations to its private socket. When stopped, a short-lived CLI handler can acquire the same project lock to add, reprioritize, or close an already verified task. It uses the same validation and SQLite transaction as the service. If the lock is held but the socket is unavailable, return a retryable service error. Execution controls require a live scheduler. Offline reads label the last committed snapshot.
 

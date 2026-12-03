@@ -64,6 +64,26 @@ Respect existing Pstack workflows and roles without inventing unsupported roles:
 - Keep existing Pstack workflow roles (`feature, refactoring`, `bug-fix`, `perf-issue`, `hillclimb`, `judgment and prose`, `arena runners`, `arena cross-judge pool`, `swarm workers`, `interrogate reviewers`) intact.
 - Do not edit `~/.config/t3-pstack/models.md` unless the user explicitly approves changes.
 
+## Skill Discovery and Pstack Compatibility
+
+Observed local skill and plugin locations on this host (do not repeat discovery unless the installation changes):
+
+- **T3 Pstack (`t3-pstack` 2.9.1, including `skills/poteto-mode/SKILL.md` and `.antigravity-plugin/plugin.json`)**:
+  - `~/.codex/plugins/cache/t3-pstack/t3-pstack/2.9.1/`
+  - `~/.claude/plugins/cache/t3-pstack/t3-pstack/2.9.1/`
+  - `~/.claude/plugins/marketplaces/t3-pstack/plugins/pstack/`
+  - Shared model sheet: `~/.config/t3-pstack/models.md` (legacy fallback `~/.codex/t3-pstack-models.md`)
+- **Legacy `pstack-claude` (0.9.162)**: `~/.claude/plugins/cache/pstack-claude/pstack/0.9.162/`
+- **Portable standalone engineering skills**: `~/.agents/skills/` (contains `principle-*`, `tdd`, `deslop`, `unslop`, `blast-radius`, `benchmark-checklist`, `technical-writing`, `create-verification-skill`, `maintain-verification-skill`, etc.); `~/.gemini/antigravity/skills/` symlinks a subset of these into `~/.agents/skills/`.
+- **Antigravity discovery locations**:
+  - Workspace-local (walking up from CWD to repo root): `.agents/` (or `.agent/`, `_agents/`, `_agent/`) containing `skills/*/SKILL.md`, `skills.json`, or `plugins.json`.
+  - Global machine-local: `~/.gemini/config/` (and under T3 Code's isolated Antigravity profile: `~/.t3/userdata/providers/antigravity/<profile-hash>/config/`).
+  - T3's Antigravity profile does **not** automatically scan `~/.codex/plugins/cache/` or `~/.claude/plugins/cache/`, and `config/plugins/` is absent by default, so `t3-pstack` / `poteto-mode` is not auto-discovered by Antigravity unless explicitly linked or registered via `plugins.json` (with operator authorization).
+- **Compatibility and portability**:
+  - Full `poteto-mode` is **not** standalone-portable: it requires the T3 Code MCP orchestration harness (`delegate_task`, `orchestrator_capabilities`, `task_status`, `task_cancel`, `t3_thread_send`, `t3_worktree_status`, `watch_pull_request`, `preview_*`, `device_*`), `~/.config/t3-pstack/models.md`, and the sibling Pstack plugin layout (`../<skill>/SKILL.md`, `playbooks/*.md`, `worker.md`, `agents/*.md`).
+  - Individual leaf skills in `~/.agents/skills/` (such as `principle-*`, `tdd`, `deslop`, `unslop`, `blast-radius`, `benchmark-checklist`, `technical-writing`, and verification skills) are portable standalone engineering skills usable in any harness.
+  - Never claim to have loaded or executed `poteto-mode` (or any other skill) unless its `SKILL.md` was actually read and its required runtime capabilities are present.
+
 ## Repository Rules
 
 - Preserve existing uncommitted edits; never run `git commit`, `git push`, `git stash`, `git reset`, or `git checkout` unless explicitly requested.
