@@ -168,6 +168,14 @@ pub struct WorktreeFileStatus {
     pub is_untracked: bool,
 }
 
+/// Result of preparing a detached Git worktree, distinguishing fresh creation
+/// (`created_now == true`, which gates `hooks.after_create`) from validated reuse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedWorktree {
+    pub record: WorktreeRecord,
+    pub created_now: bool,
+}
+
 /// Complete controller-side trusted Git inspection of a validated worktree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeInspection {
@@ -445,6 +453,19 @@ impl WorktreeManager {
         base_ref: &BaseRef,
         existing_record: Option<&WorktreeRecord>,
     ) -> Result<WorktreeRecord, WorktreeError> {
+        Ok(self
+            .prepare_worktree_with_status(task_id, base_ref, existing_record)?
+            .record)
+    }
+
+    /// Creates a new detached Git worktree or revalidates an existing one, also reporting
+    /// whether the worktree was newly created (`created_now = true`) for `hooks.after_create`.
+    pub fn prepare_worktree_with_status(
+        &self,
+        task_id: &TaskId,
+        base_ref: &BaseRef,
+        existing_record: Option<&WorktreeRecord>,
+    ) -> Result<PreparedWorktree, WorktreeError> {
         validate_task_key(task_id.as_str())?;
         verify_owner_only_dir(&self.workspace_root)?;
 
@@ -491,7 +512,10 @@ impl WorktreeManager {
                 });
             }
             self.revalidate_worktree(existing)?;
-            return Ok(existing.clone());
+            return Ok(PreparedWorktree {
+                record: existing.clone(),
+                created_now: false,
+            });
         }
 
         // First creation: refuse ANY pre-existing file, symlink, or unowned directory!
@@ -553,7 +577,10 @@ impl WorktreeManager {
         };
 
         self.revalidate_worktree(&record)?;
-        Ok(record)
+        Ok(PreparedWorktree {
+            record,
+            created_now: true,
+        })
     }
 
     /// Revalidates every filesystem and Git ownership invariant of a recorded worktree:
@@ -819,6 +846,31 @@ impl WorktreeManager {
             diff_patch,
             content_digest,
         })
+    }
+
+    /// Revalidates every ownership invariant and removes a positively owned detached
+    /// worktree via `git worktree remove --force`. Refuses to touch symlinks, unowned
+    /// paths, or mismatched Git admin pointers.
+    pub fn remove_worktree(&self, record: &WorktreeRecord) -> Result<(), WorktreeError> {
+        self.revalidate_worktree(record)?;
+
+        let git_dir_arg = format!("--git-dir={}", self.git_common_dir.display());
+        let target_str = record.worktree_path.to_string_lossy().into_owned();
+        run_git_capture(
+            &self.git_bin,
+            &[&git_dir_arg, "worktree", "remove", "--force", &target_str],
+            None,
+        )?;
+
+        if record.worktree_path.exists() {
+            return Err(WorktreeError::Io {
+                path: record.worktree_path.clone(),
+                source: std::io::Error::other(
+                    "worktree directory still exists after `git worktree remove --force`",
+                ),
+            });
+        }
+        Ok(())
     }
 }
 

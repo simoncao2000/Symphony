@@ -150,11 +150,62 @@ verification:
     let err = Workflow::parse_str(&with_mode).unwrap_err();
     assert!(err.to_string().contains("mode"), "unexpected error: {err}");
 
-    // Hooks are deferred in Phase 1 and must be rejected.
+    // Phase 2: valid hook configuration is accepted with defaults applied per field.
     let with_hooks = valid_workflow_with(
         Some(
             r#"hooks:
-  after_create: "echo hi"
+  after_create: "echo after-create"
+  before_run: "echo before-run"
+  after_run: "echo after-run"
+  before_remove: "echo before-remove"
+  timeout_ms: 15000
+tracker:
+  kind: local
+workspace:
+  root: /tmp/symphony-worktrees
+  base_ref: refs/heads/main
+codex:
+  model: gpt-6.2-sol
+  effort: high
+  profile: symphony-worktree
+verification:
+  commands:
+    - - cargo
+      - check
+"#,
+        ),
+        None,
+    );
+    let parsed_hooks = Workflow::parse_str(&with_hooks).expect("valid hooks must be accepted");
+    assert_eq!(
+        parsed_hooks.config.hooks.after_create.as_deref(),
+        Some("echo after-create")
+    );
+    assert_eq!(
+        parsed_hooks.config.hooks.before_run.as_deref(),
+        Some("echo before-run")
+    );
+    assert_eq!(
+        parsed_hooks.config.hooks.after_run.as_deref(),
+        Some("echo after-run")
+    );
+    assert_eq!(
+        parsed_hooks.config.hooks.before_remove.as_deref(),
+        Some("echo before-remove")
+    );
+    assert_eq!(parsed_hooks.config.hooks.timeout_ms, 15000);
+
+    // Default hook timeout is 60_000ms when `hooks` is omitted.
+    let without_hooks = Workflow::parse_str(&valid_workflow_with(None, None))
+        .expect("default workflow parses");
+    assert_eq!(without_hooks.config.hooks.timeout_ms, 60_000);
+    assert!(!without_hooks.config.hooks.has_any_hook());
+
+    // Unknown fields inside `hooks` must still be rejected.
+    let unknown_hook_field = valid_workflow_with(
+        Some(
+            r#"hooks:
+  bogus: "echo hi"
 tracker:
   kind: local
 workspace:
@@ -173,7 +224,116 @@ verification:
         None,
     );
     assert!(matches!(
-        Workflow::parse_str(&with_hooks),
+        Workflow::parse_str(&unknown_hook_field),
+        Err(WorkflowError::YamlParse(_))
+    ));
+
+    // Zero hook timeout must be rejected.
+    let zero_hook_timeout = valid_workflow_with(
+        Some(
+            r#"hooks:
+  timeout_ms: 0
+tracker:
+  kind: local
+workspace:
+  root: /tmp/symphony-worktrees
+  base_ref: refs/heads/main
+codex:
+  model: gpt-6.2-sol
+  effort: high
+  profile: symphony-worktree
+verification:
+  commands:
+    - - cargo
+      - check
+"#,
+        ),
+        None,
+    );
+    assert!(matches!(
+        Workflow::parse_str(&zero_hook_timeout),
+        Err(WorkflowError::InvalidField { ref field, .. }) if field == "hooks.timeout_ms"
+    ));
+
+    // Empty or whitespace-only hook scripts must be rejected.
+    for empty_script in ["\"\"", "\"   \""] {
+        let empty_hook = valid_workflow_with(
+            Some(&format!(
+                r#"hooks:
+  after_create: {empty_script}
+tracker:
+  kind: local
+workspace:
+  root: /tmp/symphony-worktrees
+  base_ref: refs/heads/main
+codex:
+  model: gpt-6.2-sol
+  effort: high
+  profile: symphony-worktree
+verification:
+  commands:
+    - - cargo
+      - check
+"#
+            )),
+            None,
+        );
+        assert!(matches!(
+            Workflow::parse_str(&empty_hook),
+            Err(WorkflowError::InvalidField { ref field, .. }) if field == "hooks.after_create"
+        ));
+    }
+
+    // NUL bytes inside a hook script must be rejected.
+    let nul_hook = valid_workflow_with(
+        Some(
+            r#"hooks:
+  after_create: "echo hi\0there"
+tracker:
+  kind: local
+workspace:
+  root: /tmp/symphony-worktrees
+  base_ref: refs/heads/main
+codex:
+  model: gpt-6.2-sol
+  effort: high
+  profile: symphony-worktree
+verification:
+  commands:
+    - - cargo
+      - check
+"#,
+        ),
+        None,
+    );
+    assert!(matches!(
+        Workflow::parse_str(&nul_hook),
+        Err(WorkflowError::InvalidField { ref field, .. }) if field == "hooks.after_create"
+    ));
+
+    // Unknown top-level fields must still be rejected.
+    let unknown_top_level = valid_workflow_with(
+        Some(
+            r#"bogus_top_level: true
+tracker:
+  kind: local
+workspace:
+  root: /tmp/symphony-worktrees
+  base_ref: refs/heads/main
+codex:
+  model: gpt-6.2-sol
+  effort: high
+  profile: symphony-worktree
+verification:
+  commands:
+    - - cargo
+      - check
+"#,
+        ),
+        None,
+    );
+    assert!(matches!(
+        Workflow::parse_str(&unknown_top_level),
         Err(WorkflowError::YamlParse(_))
     ));
 

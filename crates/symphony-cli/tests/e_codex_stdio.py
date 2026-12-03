@@ -241,6 +241,18 @@ while True:
             target.write_text(f"completed turn {global_turn}\n")
             complete_turn(thread_id, turn_id, "ready_for_review", f"wrote {target.name}", usage_total=120)
 
+        elif scenario == "gated_write_ready":
+            gate_flag = control_dir / f"gate-{global_turn}.enabled"
+            if gate_flag.exists():
+                (control_dir / f"in-turn-{global_turn}.marker").write_text(f"{thread_id}\n")
+                release_flag = control_dir / f"release-{global_turn}.marker"
+                deadline = time.time() + 20.0
+                while not release_flag.exists() and time.time() < deadline:
+                    time.sleep(0.02)
+            target = pathlib.Path(cwd) / f"deliverable-{global_turn}.txt"
+            target.write_text(f"completed turn {global_turn}\n")
+            complete_turn(thread_id, turn_id, "ready_for_review", f"wrote {target.name}", usage_total=120)
+
         elif scenario == "verify_fail_then_fix":
             has_feedback = "Controller feedback:" in input_text
             if not has_feedback:

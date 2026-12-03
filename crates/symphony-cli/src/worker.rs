@@ -11,13 +11,14 @@ use symphony_agents::{
     codex::{CodexAgent, record_usage},
 };
 use symphony_core::{
-    Agent, AgentError, BoxFuture, DEFAULT_TEARDOWN_GRACE_MS, FinalResultStatus, Issue,
-    IssueBlocker, Journal, JournalError, ProgressEvent, RunContext, Session, SessionEvent,
-    SupervisorEvent, SupervisorLaunchSpec, SupervisorProcess, Task, TeardownReceipt,
-    TeardownReceiptDocument, Tracker, TurnInput, TurnOutcome, VerificationCommand, WorkerCommand,
-    WorkerEvent, WorkerEventEnvelope, WorkerLaunch, WorkerSpawner, Workflow, WorktreeExecutionLock,
+    Agent, AgentError, BoxFuture, DEFAULT_TEARDOWN_GRACE_MS, FinalResultStatus,
+    HookExecutionOutcome, HookExecutionRequest, HookKind, Issue, IssueBlocker, Journal,
+    JournalError, ProgressEvent, RunContext, Session, SessionEvent, SupervisorEvent,
+    SupervisorLaunchSpec, SupervisorProcess, Task, TeardownReceipt, TeardownReceiptDocument,
+    Tracker, TurnInput, TurnOutcome, VerificationCommand, WorkerCommand, WorkerEvent,
+    WorkerEventEnvelope, WorkerLaunch, WorkerSpawner, Workflow, WorktreeExecutionLock,
     WorktreeManager, WorktreeRecord, lock_path_for_task, receipt_path_for_generation,
-    trusted_minimal_env, write_teardown_receipt_durable,
+    run_supervised_hook, trusted_minimal_env, write_teardown_receipt_durable,
 };
 use symphony_trackers::LocalTracker;
 use tokio::sync::mpsc;
@@ -131,6 +132,12 @@ impl AutonomousWorker {
             ),
         );
 
+        // Pin this attempt to the exact authorized workflow snapshot active at dispatch time (Phase 2B).
+        let workflow = launch
+            .workflow
+            .clone()
+            .unwrap_or_else(|| self.workflow.clone());
+
         // 1. Prepare or revalidate detached Git worktree and persist registration BEFORE launch.
         let existing_record = launch
             .worktree_identity
@@ -138,7 +145,7 @@ impl AutonomousWorker {
             .and_then(|raw| WorktreeRecord::from_identity_string(raw).ok());
 
         let manager =
-            match WorktreeManager::new(&self.repo_dir, &self.workflow.config.workspace.root) {
+            match WorktreeManager::new(&self.repo_dir, &workflow.config.workspace.root) {
                 Ok(m) => m,
                 Err(err) => {
                     let reason = format!("worktree manager init failed: {err}");
@@ -147,18 +154,20 @@ impl AutonomousWorker {
                 }
             };
 
-        let record = match manager.prepare_worktree(
+        let prepared = match manager.prepare_worktree_with_status(
             &task_id,
-            &self.workflow.config.workspace.base_ref,
+            &workflow.config.workspace.base_ref,
             existing_record.as_ref(),
         ) {
-            Ok(r) => r,
+            Ok(p) => p,
             Err(err) => {
                 let reason = format!("worktree preparation failed: {err}");
                 self.emit_blocked(&event_tx, &launch, reason, false).await;
                 return;
             }
         };
+        let created_now = prepared.created_now;
+        let record = prepared.record;
 
         let worktree_identity = match record.to_identity_string() {
             Ok(s) => s,
@@ -187,12 +196,228 @@ impl AutonomousWorker {
             return;
         }
 
-        // Check for immediate cancellation before acquiring execution lock / discovery.
+        // Check for immediate cancellation before hooks / discovery.
         if let Ok(cmd) = cmd_rx.try_recv() {
             let (was_canceled, was_shutdown) = classify_stop_cmd(Some(cmd));
             self.emit_teardown(&event_tx, &launch, None, was_canceled, was_shutdown)
                 .await;
             return;
+        }
+
+        // 1a. Workspace lifecycle hook: `after_create` (ONLY when newly created; fatal on failure/timeout).
+        if created_now
+            && let Some(script) = HookKind::AfterCreate.script(&workflow.config.hooks)
+        {
+            let hook_req = HookExecutionRequest::new(
+                self.supervisor_bin.clone(),
+                self.locks_dir.clone(),
+                self.receipts_dir.clone(),
+                tracker_id.clone(),
+                task_id.clone(),
+                Some(generation),
+                record.clone(),
+                HookKind::AfterCreate,
+                script.to_owned(),
+                workflow.config.hooks.timeout_ms,
+                workflow.config.codex.profile.clone(),
+                workflow.digest.clone(),
+            );
+            match run_supervised_hook(
+                &manager,
+                &self.journal,
+                hook_req,
+                Some(&mut cmd_rx),
+                Utc::now(),
+            )
+            .await
+            {
+                HookExecutionOutcome::Succeeded { .. } => {}
+                HookExecutionOutcome::Failed {
+                    exit_status,
+                    output,
+                    receipt,
+                    ..
+                } => {
+                    let msg = format!(
+                        "after_create hook failed (exit={exit_status:?}): {}",
+                        redact_and_bound(&output, 512)
+                    );
+                    self.emit_failed(
+                        &event_tx,
+                        &launch,
+                        AgentError::Transient { message: msg },
+                        receipt,
+                    )
+                    .await;
+                    return;
+                }
+                HookExecutionOutcome::TimedOut {
+                    duration_ms,
+                    receipt,
+                    ..
+                } => {
+                    let msg = format!(
+                        "after_create hook timed out after {duration_ms}ms (limit {}ms)",
+                        workflow.config.hooks.timeout_ms
+                    );
+                    self.emit_failed(
+                        &event_tx,
+                        &launch,
+                        AgentError::Transient { message: msg },
+                        receipt,
+                    )
+                    .await;
+                    return;
+                }
+                HookExecutionOutcome::Interrupted {
+                    was_canceled,
+                    was_shutdown,
+                    reason,
+                    receipt,
+                } => {
+                    if was_canceled {
+                        self.emit_teardown(&event_tx, &launch, receipt, was_canceled, was_shutdown)
+                            .await;
+                    } else {
+                        self.emit_blocked(
+                            &event_tx,
+                            &launch,
+                            format!(
+                                "interrupted hook `after_create` left uncertain side effects ({reason})"
+                            ),
+                            true,
+                        )
+                        .await;
+                    }
+                    return;
+                }
+                HookExecutionOutcome::LockContended { lock_path } => {
+                    self.emit_blocked(
+                        &event_tx,
+                        &launch,
+                        format!(
+                            "after_create hook execution lock contended at `{}`",
+                            lock_path.display()
+                        ),
+                        true,
+                    )
+                    .await;
+                    return;
+                }
+                HookExecutionOutcome::Error(err) => {
+                    self.emit_blocked(&event_tx, &launch, err, true).await;
+                    return;
+                }
+            }
+        }
+
+        // 1b. Workspace lifecycle hook: `before_run` (before each attempt; fatal on failure/timeout).
+        if let Some(script) = HookKind::BeforeRun.script(&workflow.config.hooks) {
+            let hook_req = HookExecutionRequest::new(
+                self.supervisor_bin.clone(),
+                self.locks_dir.clone(),
+                self.receipts_dir.clone(),
+                tracker_id.clone(),
+                task_id.clone(),
+                Some(generation),
+                record.clone(),
+                HookKind::BeforeRun,
+                script.to_owned(),
+                workflow.config.hooks.timeout_ms,
+                workflow.config.codex.profile.clone(),
+                workflow.digest.clone(),
+            );
+            match run_supervised_hook(
+                &manager,
+                &self.journal,
+                hook_req,
+                Some(&mut cmd_rx),
+                Utc::now(),
+            )
+            .await
+            {
+                HookExecutionOutcome::Succeeded { .. } => {}
+                HookExecutionOutcome::Failed {
+                    exit_status,
+                    output,
+                    receipt,
+                    ..
+                } => {
+                    self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+                        .await;
+                    let msg = format!(
+                        "before_run hook failed (exit={exit_status:?}): {}",
+                        redact_and_bound(&output, 512)
+                    );
+                    self.emit_failed(
+                        &event_tx,
+                        &launch,
+                        AgentError::Transient { message: msg },
+                        receipt,
+                    )
+                    .await;
+                    return;
+                }
+                HookExecutionOutcome::TimedOut {
+                    duration_ms,
+                    receipt,
+                    ..
+                } => {
+                    self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+                        .await;
+                    let msg = format!(
+                        "before_run hook timed out after {duration_ms}ms (limit {}ms)",
+                        workflow.config.hooks.timeout_ms
+                    );
+                    self.emit_failed(
+                        &event_tx,
+                        &launch,
+                        AgentError::Transient { message: msg },
+                        receipt,
+                    )
+                    .await;
+                    return;
+                }
+                HookExecutionOutcome::Interrupted {
+                    was_canceled,
+                    was_shutdown,
+                    reason,
+                    receipt,
+                } => {
+                    if was_canceled {
+                        self.emit_teardown(&event_tx, &launch, receipt, was_canceled, was_shutdown)
+                            .await;
+                    } else {
+                        self.emit_blocked(
+                            &event_tx,
+                            &launch,
+                            format!(
+                                "interrupted hook `before_run` left uncertain side effects ({reason})"
+                            ),
+                            true,
+                        )
+                        .await;
+                    }
+                    return;
+                }
+                HookExecutionOutcome::LockContended { lock_path } => {
+                    self.emit_blocked(
+                        &event_tx,
+                        &launch,
+                        format!(
+                            "before_run hook execution lock contended at `{}`",
+                            lock_path.display()
+                        ),
+                        true,
+                    )
+                    .await;
+                    return;
+                }
+                HookExecutionOutcome::Error(err) => {
+                    self.emit_blocked(&event_tx, &launch, err, true).await;
+                    return;
+                }
+            }
         }
 
         // 2. Acquire outside-the-worktree exclusive execution lock for the agent phase.
@@ -234,7 +459,7 @@ impl AutonomousWorker {
         };
 
         // 3. Build CodexAgent and run discovery + authorization.
-        let agent = match CodexAgent::new(self.workflow.config.clone(), self.auth_file.clone()) {
+        let agent = match CodexAgent::new(workflow.config.clone(), self.auth_file.clone()) {
             Ok(a) => a.with_worktree(manager.clone(), record.clone()),
             Err(err) => {
                 let receipt = publish_agent_receipt(
@@ -245,6 +470,8 @@ impl AutonomousWorker {
                     "codex agent init failed",
                 );
                 drop(agent_lock);
+                self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+                    .await;
                 self.emit_failed(&event_tx, &launch, err, receipt).await;
                 return;
             }
@@ -262,6 +489,8 @@ impl AutonomousWorker {
                     "stopped during discovery",
                 );
                 drop(agent_lock);
+                self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+                    .await;
                 self.emit_teardown(&event_tx, &launch, receipt, was_canceled, was_shutdown).await;
                 return;
             }
@@ -279,12 +508,14 @@ impl AutonomousWorker {
                     "discovery failed",
                 );
                 drop(agent_lock);
+                self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+                    .await;
                 self.emit_failed(&event_tx, &launch, err, receipt).await;
                 return;
             }
         };
 
-        let authorized = match authorize_discovery(&self.workflow.config, &availability) {
+        let authorized = match authorize_discovery(&workflow.config, &availability) {
             Ok(auth) => auth,
             Err(auth_err) => {
                 let receipt = publish_agent_receipt(
@@ -295,6 +526,8 @@ impl AutonomousWorker {
                     "authorization failed",
                 );
                 drop(agent_lock);
+                self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+                    .await;
                 self.emit_failed(
                     &event_tx,
                     &launch,
@@ -345,6 +578,8 @@ impl AutonomousWorker {
                     "stopped during session open",
                 );
                 drop(agent_lock);
+                self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+                    .await;
                 self.emit_teardown(&event_tx, &launch, receipt, was_canceled, was_shutdown).await;
                 return;
             }
@@ -362,6 +597,8 @@ impl AutonomousWorker {
                     "session open failed",
                 );
                 drop(agent_lock);
+                self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+                    .await;
                 self.emit_failed(&event_tx, &launch, err, receipt).await;
                 return;
             }
@@ -399,7 +636,7 @@ impl AutonomousWorker {
 
         // Render initial prompt strictly via Liquid (never log the rendered prompt!).
         let issue = issue_from_task(&launch.task);
-        let initial_prompt = match self.workflow.render_prompt(&issue, launch.attempt) {
+        let initial_prompt = match workflow.render_prompt(&issue, launch.attempt) {
             Ok(p) => p,
             Err(err) => {
                 close_session_bounded(session).await;
@@ -411,6 +648,8 @@ impl AutonomousWorker {
                     "prompt render failed",
                 );
                 drop(agent_lock);
+                self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+                    .await;
                 self.emit_failed(
                     &event_tx,
                     &launch,
@@ -455,6 +694,8 @@ impl AutonomousWorker {
                     "task turn allowance exhausted",
                 );
                 drop(agent_lock);
+                self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+                    .await;
                 self.emit_budget_exhausted(
                     &event_tx,
                     &launch,
@@ -475,6 +716,8 @@ impl AutonomousWorker {
                     "task execution time allowance exhausted",
                 );
                 drop(agent_lock);
+                self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+                    .await;
                 self.emit_budget_exhausted(
                     &event_tx,
                     &launch,
@@ -495,7 +738,7 @@ impl AutonomousWorker {
                     generation,
                     pending_turn_id,
                     Some(thread_id.clone()),
-                    self.workflow.config.agent.max_task_turns,
+                    workflow.config.agent.max_task_turns,
                     Utc::now(),
                 )
                 .await
@@ -511,6 +754,8 @@ impl AutonomousWorker {
                         &reason,
                     );
                     drop(agent_lock);
+                    self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+                        .await;
                     self.emit_budget_exhausted(&event_tx, &launch, reason, receipt)
                         .await;
                     return;
@@ -525,6 +770,8 @@ impl AutonomousWorker {
                         "reserve_turn failed",
                     );
                     drop(agent_lock);
+                    self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+                        .await;
                     self.emit_failed(
                         &event_tx,
                         &launch,
@@ -554,6 +801,8 @@ impl AutonomousWorker {
                         "stopped before turn start",
                     );
                     drop(agent_lock);
+                    self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+                        .await;
                     self.emit_teardown(&event_tx, &launch, receipt, was_canceled, was_shutdown).await;
                     return;
                 }
@@ -572,6 +821,8 @@ impl AutonomousWorker {
                         "turn/start failed",
                     );
                     drop(agent_lock);
+                    self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+                        .await;
                     self.emit_failed(&event_tx, &launch, err, receipt).await;
                     return;
                 }
@@ -634,6 +885,8 @@ impl AutonomousWorker {
                             if was_canceled { "operator canceled" } else { "service shutdown" },
                         );
                         drop(agent_lock);
+                        self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+                            .await;
                         self.logger.write_event(
                             Some(task_id.as_str()),
                             Some(generation),
@@ -660,6 +913,8 @@ impl AutonomousWorker {
                             "task execution time allowance exhausted",
                         );
                         drop(agent_lock);
+                        self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+                            .await;
                         self.emit_budget_exhausted(
                             &event_tx,
                             &launch,
@@ -680,6 +935,8 @@ impl AutonomousWorker {
                             "inactivity timeout exceeded (stall)",
                         );
                         drop(agent_lock);
+                        self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+                            .await;
                         self.logger.write_event(
                             Some(task_id.as_str()),
                             Some(generation),
@@ -711,6 +968,8 @@ impl AutonomousWorker {
                                 "session closed unexpectedly",
                             );
                             drop(agent_lock);
+                            self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+                                .await;
                             self.emit_failed(
                                 &event_tx,
                                 &launch,
@@ -781,6 +1040,8 @@ impl AutonomousWorker {
                                         &reason,
                                     );
                                     drop(agent_lock);
+                                    self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+                                        .await;
                                     self.emit_budget_exhausted(&event_tx, &launch, reason, receipt).await;
                                     return;
                                 }
@@ -819,6 +1080,8 @@ impl AutonomousWorker {
                                     &clean,
                                 );
                                 drop(agent_lock);
+                                self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+                                    .await;
                                 self.emit_blocked(&event_tx, &launch, clean, false).await;
                                 return;
                             }
@@ -832,6 +1095,8 @@ impl AutonomousWorker {
                                     "transport failed",
                                 );
                                 drop(agent_lock);
+                                self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+                                    .await;
                                 self.emit_failed(&event_tx, &launch, redact_agent_error(error), receipt).await;
                                 return;
                             }
@@ -876,6 +1141,8 @@ impl AutonomousWorker {
                                                     "agent reported blocked",
                                                 );
                                                 drop(agent_lock);
+                                                self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+                                                    .await;
                                                 return;
                                             }
                                             FinalResultStatus::ReadyForReview => {
@@ -889,7 +1156,7 @@ impl AutonomousWorker {
                                                     close_session_bounded(session).await;
                                                     let reason = format!(
                                                         "task turn allowance exhausted ({} turns)",
-                                                        self.workflow.config.agent.max_task_turns
+                                                        workflow.config.agent.max_task_turns
                                                     );
                                                     let receipt = publish_agent_receipt(
                                                         &receipt_path,
@@ -899,6 +1166,8 @@ impl AutonomousWorker {
                                                         &reason,
                                                     );
                                                     drop(agent_lock);
+                                                    self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+                                                        .await;
                                                     self.emit_budget_exhausted(&event_tx, &launch, reason, receipt).await;
                                                     return;
                                                 }
@@ -915,6 +1184,8 @@ impl AutonomousWorker {
                                                         "session turn limit reached; scheduling 1s recheck",
                                                     );
                                                     drop(agent_lock);
+                                                    self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+                                                        .await;
                                                     let _ = event_tx
                                                         .send(WorkerEventEnvelope {
                                                             tracker_id: tracker_id.clone(),
@@ -944,6 +1215,8 @@ impl AutonomousWorker {
                                                             "task no longer eligible for continuation",
                                                         );
                                                         drop(agent_lock);
+                                                        self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+                                                            .await;
                                                         self.emit_teardown(&event_tx, &launch, receipt, false, false).await;
                                                         return;
                                                     }
@@ -972,6 +1245,8 @@ impl AutonomousWorker {
                                             "turn failed",
                                         );
                                         drop(agent_lock);
+                                        self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+                                            .await;
                                         self.emit_failed(&event_tx, &launch, redact_agent_error(error), receipt).await;
                                         return;
                                     }
@@ -985,6 +1260,8 @@ impl AutonomousWorker {
                                             &reason,
                                         );
                                         drop(agent_lock);
+                                        self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+                                            .await;
                                         self.emit_teardown(&event_tx, &launch, receipt, false, false).await;
                                         return;
                                     }
@@ -997,7 +1274,8 @@ impl AutonomousWorker {
         }
 
         // 6. ReadyForReview: close agent session, confirm process stopped, release agent lock,
-        // then enter `Verifying` and run configured verification commands under `symphony __worker-supervisor`.
+        // run `after_run` hook best-effort (per §9.4), then enter `Verifying` and run configured
+        // verification commands under `symphony __worker-supervisor`.
         close_session_bounded(session).await;
         let agent_receipt = publish_agent_receipt(
             &receipt_path,
@@ -1007,6 +1285,9 @@ impl AutonomousWorker {
             "agent ready_for_review teardown complete",
         );
         drop(agent_lock);
+
+        self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+            .await;
 
         // Check if cancellation arrived right before verification.
         if let Ok(cmd) = cmd_rx.try_recv() {
@@ -1056,8 +1337,8 @@ impl AutonomousWorker {
             &task_id,
             generation,
             &record.worktree_path,
-            &self.workflow.config.verification.commands,
-            self.workflow.config.verification.timeout_seconds,
+            &workflow.config.verification.commands,
+            workflow.config.verification.timeout_seconds,
             Some(remaining_ms),
             Some(&mut cmd_rx),
         )
@@ -1161,6 +1442,100 @@ impl AutonomousWorker {
             }
             VerificationRunOutcome::Error(reason) => {
                 self.emit_blocked(&event_tx, &launch, reason, true).await;
+            }
+        }
+    }
+
+    async fn run_after_run_best_effort(
+        &self,
+        workflow: &Workflow,
+        manager: &WorktreeManager,
+        record: &WorktreeRecord,
+        launch: &WorkerLaunch,
+    ) {
+        let Some(script) = HookKind::AfterRun.script(&workflow.config.hooks) else {
+            return;
+        };
+        let hook_req = HookExecutionRequest::new(
+            self.supervisor_bin.clone(),
+            self.locks_dir.clone(),
+            self.receipts_dir.clone(),
+            launch.tracker_id.clone(),
+            launch.task_id.clone(),
+            Some(launch.generation),
+            record.clone(),
+            HookKind::AfterRun,
+            script.to_owned(),
+            workflow.config.hooks.timeout_ms,
+            workflow.config.codex.profile.clone(),
+            workflow.digest.clone(),
+        );
+        match run_supervised_hook(manager, &self.journal, hook_req, None, Utc::now()).await {
+            HookExecutionOutcome::Succeeded { duration_ms, .. } => {
+                self.logger.write_event(
+                    Some(launch.task_id.as_str()),
+                    Some(launch.generation),
+                    None,
+                    None,
+                    "info",
+                    "hook_after_run_succeeded",
+                    &format!("after_run hook succeeded in {duration_ms}ms"),
+                );
+            }
+            HookExecutionOutcome::Failed { exit_status, .. } => {
+                self.logger.write_event(
+                    Some(launch.task_id.as_str()),
+                    Some(launch.generation),
+                    None,
+                    None,
+                    "warn",
+                    "hook_after_run_failed",
+                    &format!("after_run hook failed (exit={exit_status:?}); logged and ignored per policy"),
+                );
+            }
+            HookExecutionOutcome::TimedOut { duration_ms, .. } => {
+                self.logger.write_event(
+                    Some(launch.task_id.as_str()),
+                    Some(launch.generation),
+                    None,
+                    None,
+                    "warn",
+                    "hook_after_run_timed_out",
+                    &format!("after_run hook timed out after {duration_ms}ms; logged and ignored per policy"),
+                );
+            }
+            HookExecutionOutcome::Interrupted { reason, .. } => {
+                self.logger.write_event(
+                    Some(launch.task_id.as_str()),
+                    Some(launch.generation),
+                    None,
+                    None,
+                    "warn",
+                    "hook_after_run_interrupted",
+                    &format!("after_run hook interrupted: {reason}"),
+                );
+            }
+            HookExecutionOutcome::LockContended { lock_path } => {
+                self.logger.write_event(
+                    Some(launch.task_id.as_str()),
+                    Some(launch.generation),
+                    None,
+                    None,
+                    "warn",
+                    "hook_after_run_lock_contended",
+                    &format!("after_run hook skipped due to lock contention at `{}`", lock_path.display()),
+                );
+            }
+            HookExecutionOutcome::Error(err) => {
+                self.logger.write_event(
+                    Some(launch.task_id.as_str()),
+                    Some(launch.generation),
+                    None,
+                    None,
+                    "warn",
+                    "hook_after_run_error",
+                    &format!("after_run hook error ({err}); logged and ignored per policy"),
+                );
             }
         }
     }

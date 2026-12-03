@@ -1042,18 +1042,21 @@ pub async fn reconcile_startup_from_disk(
     let mut fencing_reasons = HashMap::new();
 
     for rec in records {
-        if !matches!(
+        let in_flight_cleanup = matches!(
+            rec.cleanup_state.as_deref(),
+            Some("running_before_remove" | "removing")
+        );
+        let in_flight_execution = matches!(
             rec.state,
             JournalState::Preparing
                 | JournalState::Running
                 | JournalState::Verifying
                 | JournalState::Canceling
                 | JournalState::Recovering
-        ) {
+        );
+        if !in_flight_execution && !in_flight_cleanup {
             continue;
         }
-
-        let gen_id = rec.claimed_generation.unwrap_or(rec.current_generation);
 
         let lock_path = match lock_path_for_task(&paths.locks_dir, &rec.task_id) {
             Ok(p) => p,
@@ -1082,6 +1085,12 @@ pub async fn reconcile_startup_from_disk(
                 continue;
             }
         }
+
+        if !in_flight_execution {
+            continue;
+        }
+
+        let gen_id = rec.claimed_generation.unwrap_or(rec.current_generation);
 
         // Execution lock is free. Verify whether a valid receipt exists on disk for the
         // exact expected `(task_id, generation, worktree_path)`.

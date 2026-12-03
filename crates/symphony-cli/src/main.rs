@@ -273,6 +273,10 @@ struct PreflightReport {
     profile: String,
     approval_policy: String,
     verification_commands: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    configured_hooks: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hooks_timeout_ms: Option<u64>,
     rendered_first_attempt_bytes: usize,
     rendered_retry_attempt_bytes: usize,
     note: &'static str,
@@ -356,6 +360,25 @@ fn run_preflight(workflow_path: PathBuf, json: bool) -> Result<()> {
     let retry_attempt = Attempt::retry(1).expect("1 is non-zero");
     let retry_prompt = workflow.render_prompt(&example_issue, retry_attempt)?;
 
+    let mut configured_hooks = Vec::new();
+    if workflow.config.hooks.after_create.is_some() {
+        configured_hooks.push("after_create");
+    }
+    if workflow.config.hooks.before_run.is_some() {
+        configured_hooks.push("before_run");
+    }
+    if workflow.config.hooks.after_run.is_some() {
+        configured_hooks.push("after_run");
+    }
+    if workflow.config.hooks.before_remove.is_some() {
+        configured_hooks.push("before_remove");
+    }
+    let hooks_timeout_ms = if configured_hooks.is_empty() {
+        None
+    } else {
+        Some(workflow.config.hooks.timeout_ms)
+    };
+
     let report = PreflightReport {
         status: "config_ok",
         mode: "configuration-only",
@@ -373,6 +396,8 @@ fn run_preflight(workflow_path: PathBuf, json: bool) -> Result<()> {
         profile: workflow.config.codex.profile.to_string(),
         approval_policy: workflow.config.codex.approval_policy.to_string(),
         verification_commands: workflow.config.verification.commands.len(),
+        configured_hooks,
+        hooks_timeout_ms,
         rendered_first_attempt_bytes: first_prompt.len(),
         rendered_retry_attempt_bytes: retry_prompt.len(),
         note: "Configuration-only preflight passed. Actual dispatch is disabled; live provider discovery and host confinement checks were not executed.",
@@ -396,6 +421,15 @@ fn run_preflight(workflow_path: PathBuf, json: bool) -> Result<()> {
             report.approval_policy
         );
         println!("  verification.commands: {}", report.verification_commands);
+        if !report.configured_hooks.is_empty() {
+            println!(
+                "  hooks: {} (timeout_ms={})",
+                report.configured_hooks.join(", "),
+                report
+                    .hooks_timeout_ms
+                    .unwrap_or(workflow.config.hooks.timeout_ms)
+            );
+        }
         println!(
             "  prompt render: first={} bytes, retry(1)={} bytes",
             report.rendered_first_attempt_bytes, report.rendered_retry_attempt_bytes
@@ -693,6 +727,23 @@ async fn run_status(paths: &ProjectPaths, json: bool) -> Result<()> {
         if let Some(err) = &view.last_candidate_error {
             println!("  last_candidate_error: {err}");
         }
+        if let Some(last_reload) = view.last_reload_at {
+            println!("  last_reload_at: {}", last_reload.to_rfc3339());
+        }
+        if let Some(err) = &view.last_reload_error {
+            println!("  last_reload_error: {err}");
+        }
+        if let Some(pending) = &view.pending_reload_authorization {
+            println!("  pending_reload_authorization: {pending}");
+        }
+        if let Some(cleanup) = &view.last_cleanup {
+            println!(
+                "  last_cleanup: removed={} retained={} interrupted={}",
+                cleanup.removed.len(),
+                cleanup.retained.len(),
+                cleanup.interrupted.len()
+            );
+        }
         if let Some(ps) = &view.provider_status {
             println!("  provider ({}): {:?}", ps.provider, ps.health);
             if let Some(reset) = ps.rate_limit_reset_at {
@@ -973,6 +1024,22 @@ fn print_task_view(view: &TaskView, json: bool) -> Result<()> {
             }
             if let Some(ev) = &j.evidence_path {
                 println!("  evidence: {}", ev.display());
+            }
+            if let Some(hook) = &j.active_hook {
+                if let Some(hook_gen) = j.active_hook_generation {
+                    println!("  active_hook: {hook} (gen={hook_gen})");
+                } else {
+                    println!("  active_hook: {hook}");
+                }
+            }
+            if let Some(hook) = &j.interrupted_hook {
+                println!("  interrupted_hook: {hook}");
+            }
+            if let Some(state) = &j.cleanup_state {
+                println!("  cleanup_state: {state}");
+            }
+            if let Some(reason) = &j.cleanup_reason {
+                println!("  cleanup_reason: {reason}");
             }
             if j.usage.has_unknown_usage && j.usage.known_total_tokens == 0 {
                 println!(

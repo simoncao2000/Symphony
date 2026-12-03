@@ -15,7 +15,7 @@ use crate::domain::{Attempt, TaskId, TrackerId, WorkflowDigest};
 use crate::tracker::{LocalTrackerTxHook, TrackerError};
 
 const JOURNAL_SCHEMA_COMPONENT: &str = "journal";
-const JOURNAL_SCHEMA_VERSION: i64 = 1;
+const JOURNAL_SCHEMA_VERSION: i64 = 2;
 const MAX_EVENTS_PER_TASK: i64 = 500;
 
 /// Full durable lifecycle states owned by the Symphony runtime journal.
@@ -186,6 +186,16 @@ pub struct JournalTaskRecord {
     pub usage: UsageCoverage,
     pub last_activity_at: Option<DateTime<Utc>>,
     pub updated_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_hook: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_hook_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted_hook: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_reason: Option<String>,
 }
 
 /// Durable history row for one monotonic attempt generation.
@@ -263,6 +273,12 @@ pub struct ServiceMetaRecord {
     pub last_poll_at: Option<DateTime<Utc>>,
     pub last_candidate_error: Option<String>,
     pub last_refresh_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reload_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reload_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_reload_authorization: Option<String>,
     pub updated_at: Option<DateTime<Utc>>,
 }
 
@@ -318,6 +334,10 @@ pub struct ReconciliationReport {
     pub fenced_blocked: Vec<TaskId>,
     #[serde(default)]
     pub locked_recovering: Vec<TaskId>,
+    #[serde(default)]
+    pub interrupted_hooks: Vec<TaskId>,
+    #[serde(default)]
+    pub interrupted_cleanups: Vec<TaskId>,
 }
 
 /// Parameters for seeding a task into a specific durable journal state in tests/fixtures.
@@ -367,6 +387,9 @@ impl Journal {
             |tx, current| {
                 if current < 1 {
                     tx.execute_batch(JOURNAL_SCHEMA_V1)?;
+                }
+                if current < 2 {
+                    tx.execute_batch(JOURNAL_SCHEMA_V2)?;
                 }
                 Ok(())
             },
@@ -3012,6 +3035,58 @@ impl Journal {
                 let mut report = ReconciliationReport::default();
 
                 for rec in records {
+                    // Check for in-flight cleanup interrupted by an abrupt restart (even on terminal tasks).
+                    if matches!(
+                        rec.cleanup_state.as_deref(),
+                        Some("running_before_remove" | "removing")
+                    ) && !locked_tasks.contains(&rec.task_id)
+                    {
+                        let prev_stage = rec
+                            .cleanup_state
+                            .as_deref()
+                            .unwrap_or("unknown");
+                        let reason = format!(
+                            "interrupted cleanup ({prev_stage}) on restart; preserving worktree for operator inspection"
+                        );
+                        let interrupted_hook = if prev_stage == "running_before_remove"
+                            || rec.active_hook.as_deref() == Some("before_remove")
+                        {
+                            Some("before_remove".to_owned())
+                        } else {
+                            rec.interrupted_hook.clone()
+                        };
+                        tx.execute(
+                            "UPDATE journal_tasks
+                             SET cleanup_state = 'interrupted',
+                                 cleanup_reason = ?3,
+                                 active_hook = NULL,
+                                 active_hook_generation = NULL,
+                                 interrupted_hook = COALESCE(?4, interrupted_hook),
+                                 updated_at = ?5
+                             WHERE tracker_id = ?1 AND task_id = ?2",
+                            params![
+                                tracker_str,
+                                rec.task_id.as_str(),
+                                reason,
+                                interrupted_hook,
+                                now_str
+                            ],
+                        )?;
+                        insert_event_tx(
+                            &tx,
+                            &tracker_str,
+                            rec.task_id.as_str(),
+                            None,
+                            None,
+                            None,
+                            "warn",
+                            "startup_interrupted_cleanup",
+                            &reason,
+                            now,
+                        )?;
+                        report.interrupted_cleanups.push(rec.task_id.clone());
+                    }
+
                     if !matches!(
                         rec.state,
                         JournalState::Preparing
@@ -3072,6 +3147,100 @@ impl Journal {
                         )
                         .optional()?
                         .is_some_and(|v| v != 0);
+
+                    // If a workspace lifecycle hook was in-flight when the controller died,
+                    // NEVER silently replay it on restart — record the interrupted hook and
+                    // fence the task (or finalize Canceled while preserving the worktree).
+                    if let Some(hook_name) = rec.active_hook.clone() {
+                        let hook_reason = format!(
+                            "interrupted hook `{hook_name}` on restart left uncertain side effects; operator inspection required before retry"
+                        );
+                        if was_canceling && receipt_valid {
+                            if let Some(hook) = tx_hook.as_deref() {
+                                hook.mark_canceled_in_tx(&tx, &rec.task_id, now)?;
+                            }
+                            close_generation_tx(
+                                &tx,
+                                &tracker_str,
+                                rec.task_id.as_str(),
+                                gen_id,
+                                JournalState::Canceled,
+                                &hook_reason,
+                                None,
+                                &now_str,
+                            )?;
+                            tx.execute(
+                                "UPDATE journal_tasks
+                                 SET state = 'Canceled',
+                                     claimed_generation = NULL,
+                                     active_hook = NULL,
+                                     active_hook_generation = NULL,
+                                     interrupted_hook = ?3,
+                                     updated_at = ?4
+                                 WHERE tracker_id = ?1 AND task_id = ?2",
+                                params![tracker_str, rec.task_id.as_str(), hook_name, now_str],
+                            )?;
+                            insert_event_tx(
+                                &tx,
+                                &tracker_str,
+                                rec.task_id.as_str(),
+                                Some(gen_id),
+                                None,
+                                None,
+                                "warn",
+                                "startup_interrupted_hook",
+                                &hook_reason,
+                                now,
+                            )?;
+                            report.finalized_canceled.push(rec.task_id.clone());
+                            report.interrupted_hooks.push(rec.task_id);
+                        } else {
+                            close_generation_tx(
+                                &tx,
+                                &tracker_str,
+                                rec.task_id.as_str(),
+                                gen_id,
+                                JournalState::Blocked,
+                                &hook_reason,
+                                None,
+                                &now_str,
+                            )?;
+                            tx.execute(
+                                "UPDATE journal_tasks
+                                 SET state = 'Blocked',
+                                     claimed_generation = NULL,
+                                     fenced = 1,
+                                     block_reason = ?3,
+                                     active_hook = NULL,
+                                     active_hook_generation = NULL,
+                                     interrupted_hook = ?4,
+                                     updated_at = ?5
+                                 WHERE tracker_id = ?1 AND task_id = ?2",
+                                params![
+                                    tracker_str,
+                                    rec.task_id.as_str(),
+                                    hook_reason,
+                                    hook_name,
+                                    now_str
+                                ],
+                            )?;
+                            insert_event_tx(
+                                &tx,
+                                &tracker_str,
+                                rec.task_id.as_str(),
+                                Some(gen_id),
+                                None,
+                                None,
+                                "error",
+                                "startup_interrupted_hook",
+                                &hook_reason,
+                                now,
+                            )?;
+                            report.fenced_blocked.push(rec.task_id.clone());
+                            report.interrupted_hooks.push(rec.task_id);
+                        }
+                        continue;
+                    }
 
                     if receipt_valid {
                         if was_canceling {
@@ -3274,26 +3443,227 @@ impl Journal {
             .interact_blocking(move |conn| load_provider_status(conn, &provider))
     }
 
-    /// Updates durable service metadata (workflow digest, last poll time, last errors).
+    /// Durably records that a workspace lifecycle hook has started execution.
+    /// Must be called BEFORE spawning the hook supervisor so an abrupt crash leaves
+    /// an unambiguous in-flight hook marker for startup recovery.
+    pub async fn record_hook_started(
+        &self,
+        tracker_id: &TrackerId,
+        task_id: &TaskId,
+        generation: Option<u64>,
+        hook_name: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), JournalError> {
+        let tracker_str = tracker_id.as_str().to_owned();
+        let task_str = task_id.as_str().to_owned();
+        let hook_name = hook_name.to_owned();
+        self.db
+            .interact(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let now_str = now.to_rfc3339();
+                tx.execute(
+                    "UPDATE journal_tasks
+                     SET active_hook = ?3,
+                         active_hook_generation = ?4,
+                         updated_at = ?5
+                     WHERE tracker_id = ?1 AND task_id = ?2",
+                    params![
+                        tracker_str,
+                        task_str,
+                        hook_name,
+                        generation.map(|g| g as i64),
+                        now_str
+                    ],
+                )?;
+                insert_event_tx(
+                    &tx,
+                    &tracker_str,
+                    &task_str,
+                    generation,
+                    None,
+                    None,
+                    "info",
+                    "hook_started",
+                    &format!("starting workspace hook `{hook_name}`"),
+                    now,
+                )?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Durably records that a workspace lifecycle hook finished (succeeded, failed, or timed out).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_hook_finished(
+        &self,
+        tracker_id: &TrackerId,
+        task_id: &TaskId,
+        generation: Option<u64>,
+        hook_name: &str,
+        event_kind: &str,
+        level: &str,
+        message: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), JournalError> {
+        let tracker_str = tracker_id.as_str().to_owned();
+        let task_str = task_id.as_str().to_owned();
+        let event_kind = event_kind.to_owned();
+        let level = level.to_owned();
+        let message = message.to_owned();
+        let hook_name = hook_name.to_owned();
+        self.db
+            .interact(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let now_str = now.to_rfc3339();
+                tx.execute(
+                    "UPDATE journal_tasks
+                     SET active_hook = CASE WHEN active_hook = ?3 THEN NULL ELSE active_hook END,
+                         active_hook_generation = CASE WHEN active_hook = ?3 THEN NULL ELSE active_hook_generation END,
+                         updated_at = ?4
+                     WHERE tracker_id = ?1 AND task_id = ?2",
+                    params![tracker_str, task_str, hook_name, now_str],
+                )?;
+                insert_event_tx(
+                    &tx,
+                    &tracker_str,
+                    &task_str,
+                    generation,
+                    None,
+                    None,
+                    &level,
+                    &event_kind,
+                    &message,
+                    now,
+                )?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Durably records that a workspace lifecycle hook was interrupted before completion
+    /// (by cancellation, service shutdown, or crash), preventing silent replay.
+    pub async fn record_hook_interrupted(
+        &self,
+        tracker_id: &TrackerId,
+        task_id: &TaskId,
+        generation: Option<u64>,
+        hook_name: &str,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), JournalError> {
+        let tracker_str = tracker_id.as_str().to_owned();
+        let task_str = task_id.as_str().to_owned();
+        let hook_name = hook_name.to_owned();
+        let reason = reason.to_owned();
+        self.db
+            .interact(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let now_str = now.to_rfc3339();
+                tx.execute(
+                    "UPDATE journal_tasks
+                     SET active_hook = NULL,
+                         active_hook_generation = NULL,
+                         interrupted_hook = ?3,
+                         updated_at = ?4
+                     WHERE tracker_id = ?1 AND task_id = ?2",
+                    params![tracker_str, task_str, hook_name, now_str],
+                )?;
+                insert_event_tx(
+                    &tx,
+                    &tracker_str,
+                    &task_str,
+                    generation,
+                    None,
+                    None,
+                    "warn",
+                    "hook_interrupted",
+                    &format!("workspace hook `{hook_name}` interrupted: {reason}"),
+                    now,
+                )?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Durably records worktree cleanup progress or retention reason for a task.
+    pub async fn record_cleanup_state(
+        &self,
+        tracker_id: &TrackerId,
+        task_id: &TaskId,
+        cleanup_state: &str,
+        cleanup_reason: Option<String>,
+        event_kind: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<(), JournalError> {
+        let tracker_str = tracker_id.as_str().to_owned();
+        let task_str = task_id.as_str().to_owned();
+        let cleanup_state = cleanup_state.to_owned();
+        let event_kind = event_kind.map(str::to_owned);
+        self.db
+            .interact(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let now_str = now.to_rfc3339();
+                tx.execute(
+                    "UPDATE journal_tasks
+                     SET cleanup_state = ?3,
+                         cleanup_reason = ?4,
+                         updated_at = ?5
+                     WHERE tracker_id = ?1 AND task_id = ?2",
+                    params![tracker_str, task_str, cleanup_state, cleanup_reason, now_str],
+                )?;
+                if let Some(kind) = event_kind {
+                    let msg = cleanup_reason
+                        .as_deref()
+                        .unwrap_or(&cleanup_state);
+                    insert_event_tx(
+                        &tx,
+                        &tracker_str,
+                        &task_str,
+                        None,
+                        None,
+                        None,
+                        "info",
+                        &kind,
+                        msg,
+                        now,
+                    )?;
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Updates durable service metadata (workflow digest, last poll time, reload status, last errors).
     pub async fn update_service_meta(&self, meta: ServiceMetaRecord) -> Result<(), JournalError> {
         self.db
             .interact(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 tx.execute(
                     "INSERT INTO journal_service_meta (
-                        id, workflow_digest, last_poll_at, last_candidate_error, last_refresh_error, updated_at
-                    ) VALUES (1, ?1, ?2, ?3, ?4, ?5)
+                        id, workflow_digest, last_poll_at, last_candidate_error, last_refresh_error,
+                        last_reload_at, last_reload_error, pending_reload_authorization, updated_at
+                    ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                     ON CONFLICT(id) DO UPDATE SET
                         workflow_digest = excluded.workflow_digest,
                         last_poll_at = excluded.last_poll_at,
                         last_candidate_error = excluded.last_candidate_error,
                         last_refresh_error = excluded.last_refresh_error,
+                        last_reload_at = excluded.last_reload_at,
+                        last_reload_error = excluded.last_reload_error,
+                        pending_reload_authorization = excluded.pending_reload_authorization,
                         updated_at = excluded.updated_at",
                     params![
                         meta.workflow_digest,
                         meta.last_poll_at.map(|ts| ts.to_rfc3339()),
                         meta.last_candidate_error,
                         meta.last_refresh_error,
+                        meta.last_reload_at.map(|ts| ts.to_rfc3339()),
+                        meta.last_reload_error,
+                        meta.pending_reload_authorization,
                         meta.updated_at.map(|ts| ts.to_rfc3339()),
                     ],
                 )?;
@@ -3579,7 +3949,8 @@ fn load_task_record(
                     retry_reason, retry_is_recheck, block_reason, fenced, controller_feedback,
                     verified_content_digest, evidence_path, session_id, thread_id, turn_id,
                     known_input_tokens, known_output_tokens, known_total_tokens,
-                    has_unknown_usage, usage_reset_anomaly, last_activity_at, updated_at
+                    has_unknown_usage, usage_reset_anomaly, last_activity_at, updated_at,
+                    active_hook, active_hook_generation, interrupted_hook, cleanup_state, cleanup_reason
              FROM journal_tasks
              WHERE tracker_id = ?1 AND task_id = ?2",
             params![tracker_id, task_id],
@@ -3605,7 +3976,8 @@ fn load_all_task_records(
                 retry_reason, retry_is_recheck, block_reason, fenced, controller_feedback,
                 verified_content_digest, evidence_path, session_id, thread_id, turn_id,
                 known_input_tokens, known_output_tokens, known_total_tokens,
-                has_unknown_usage, usage_reset_anomaly, last_activity_at, updated_at
+                has_unknown_usage, usage_reset_anomaly, last_activity_at, updated_at,
+                active_hook, active_hook_generation, interrupted_hook, cleanup_state, cleanup_reason
          FROM journal_tasks
          WHERE tracker_id = ?1
          ORDER BY task_id ASC",
@@ -3698,18 +4070,23 @@ fn load_provider_status(
 fn load_service_meta(conn: &mut rusqlite::Connection) -> Result<ServiceMetaRecord, JournalError> {
     let row = conn
         .query_row(
-            "SELECT workflow_digest, last_poll_at, last_candidate_error, last_refresh_error, updated_at
+            "SELECT workflow_digest, last_poll_at, last_candidate_error, last_refresh_error,
+                    last_reload_at, last_reload_error, pending_reload_authorization, updated_at
              FROM journal_service_meta
              WHERE id = 1",
             [],
             |row| {
                 let last_poll: Option<String> = row.get(1)?;
-                let updated: Option<String> = row.get(4)?;
+                let last_reload: Option<String> = row.get(4)?;
+                let updated: Option<String> = row.get(7)?;
                 Ok(ServiceMetaRecord {
                     workflow_digest: row.get(0)?,
                     last_poll_at: last_poll.as_deref().map(parse_rfc3339),
                     last_candidate_error: row.get(2)?,
                     last_refresh_error: row.get(3)?,
+                    last_reload_at: last_reload.as_deref().map(parse_rfc3339),
+                    last_reload_error: row.get(5)?,
+                    pending_reload_authorization: row.get(6)?,
                     updated_at: updated.as_deref().map(parse_rfc3339),
                 })
             },
@@ -3792,6 +4169,11 @@ fn parse_task_row(
         },
         last_activity_at: last_activity_s.as_deref().map(parse_rfc3339),
         updated_at: parse_rfc3339(&updated_s),
+        active_hook: row.get(37)?,
+        active_hook_generation: row.get::<_, Option<i64>>(38)?.map(|v| v as u64),
+        interrupted_hook: row.get(39)?,
+        cleanup_state: row.get(40)?,
+        cleanup_reason: row.get(41)?,
     }))
 }
 
@@ -3969,4 +4351,16 @@ CREATE TABLE IF NOT EXISTS journal_service_meta (
     last_refresh_error TEXT,
     updated_at TEXT
 );
+"#;
+
+const JOURNAL_SCHEMA_V2: &str = r#"
+ALTER TABLE journal_tasks ADD COLUMN active_hook TEXT;
+ALTER TABLE journal_tasks ADD COLUMN active_hook_generation INTEGER;
+ALTER TABLE journal_tasks ADD COLUMN interrupted_hook TEXT;
+ALTER TABLE journal_tasks ADD COLUMN cleanup_state TEXT;
+ALTER TABLE journal_tasks ADD COLUMN cleanup_reason TEXT;
+
+ALTER TABLE journal_service_meta ADD COLUMN last_reload_at TEXT;
+ALTER TABLE journal_service_meta ADD COLUMN last_reload_error TEXT;
+ALTER TABLE journal_service_meta ADD COLUMN pending_reload_authorization TEXT;
 "#;

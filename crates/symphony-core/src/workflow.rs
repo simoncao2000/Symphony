@@ -19,6 +19,9 @@ pub const MAX_WORKFLOW_BYTES: usize = 256 * 1024;
 /// Maximum YAML front matter size in bytes (64 KiB).
 pub const MAX_FRONT_MATTER_BYTES: usize = 64 * 1024;
 
+/// Default timeout for workspace lifecycle hooks in milliseconds (60 seconds).
+pub const DEFAULT_HOOK_TIMEOUT_MS: u64 = 60_000;
+
 #[derive(Debug, Error)]
 pub enum WorkflowError {
     #[error("failed to read workflow file `{path}`: {source}")]
@@ -181,9 +184,40 @@ pub struct VerificationConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HooksConfig {
+    pub after_create: Option<String>,
+    pub before_run: Option<String>,
+    pub after_run: Option<String>,
+    pub before_remove: Option<String>,
+    pub timeout_ms: u64,
+}
+
+impl Default for HooksConfig {
+    fn default() -> Self {
+        Self {
+            after_create: None,
+            before_run: None,
+            after_run: None,
+            before_remove: None,
+            timeout_ms: DEFAULT_HOOK_TIMEOUT_MS,
+        }
+    }
+}
+
+impl HooksConfig {
+    pub fn has_any_hook(&self) -> bool {
+        self.after_create.is_some()
+            || self.before_run.is_some()
+            || self.after_run.is_some()
+            || self.before_remove.is_some()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowConfig {
     pub tracker: TrackerConfig,
     pub workspace: WorkspaceConfig,
+    pub hooks: HooksConfig,
     pub polling: PollingConfig,
     pub agent: AgentLimitsConfig,
     pub codex: CodexConfig,
@@ -312,11 +346,23 @@ struct RawWorkflowConfig {
     tracker: RawTrackerConfig,
     workspace: RawWorkspaceConfig,
     #[serde(default)]
+    hooks: RawHooksConfig,
+    #[serde(default)]
     polling: RawPollingConfig,
     #[serde(default)]
     agent: RawAgentLimitsConfig,
     codex: RawCodexConfig,
     verification: RawVerificationConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawHooksConfig {
+    after_create: Option<String>,
+    before_run: Option<String>,
+    after_run: Option<String>,
+    before_remove: Option<String>,
+    timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -414,6 +460,8 @@ fn validate_raw_config(raw: RawWorkflowConfig) -> Result<WorkflowConfig, Workflo
     }
 
     let base_ref = BaseRef::parse(&raw.workspace.base_ref)?;
+
+    let hooks = validate_raw_hooks(raw.hooks)?;
 
     let interval_seconds = raw.polling.interval_seconds.unwrap_or(30);
     if interval_seconds == 0 {
@@ -637,6 +685,7 @@ fn validate_raw_config(raw: RawWorkflowConfig) -> Result<WorkflowConfig, Workflo
             root: PathBuf::from(root_raw),
             base_ref,
         },
+        hooks,
         polling: PollingConfig { interval_seconds },
         agent: AgentLimitsConfig {
             max_concurrent_agents,
@@ -662,6 +711,50 @@ fn validate_raw_config(raw: RawWorkflowConfig) -> Result<WorkflowConfig, Workflo
             timeout_seconds: verification_timeout_seconds,
         },
     })
+}
+
+fn validate_raw_hooks(raw: RawHooksConfig) -> Result<HooksConfig, WorkflowError> {
+    let timeout_ms = raw.timeout_ms.unwrap_or(DEFAULT_HOOK_TIMEOUT_MS);
+    if timeout_ms == 0 {
+        return Err(WorkflowError::InvalidField {
+            field: "hooks.timeout_ms".to_owned(),
+            reason: "must be at least 1 millisecond".to_owned(),
+        });
+    }
+    let after_create = validate_hook_script("hooks.after_create", raw.after_create)?;
+    let before_run = validate_hook_script("hooks.before_run", raw.before_run)?;
+    let after_run = validate_hook_script("hooks.after_run", raw.after_run)?;
+    let before_remove = validate_hook_script("hooks.before_remove", raw.before_remove)?;
+
+    Ok(HooksConfig {
+        after_create,
+        before_run,
+        after_run,
+        before_remove,
+        timeout_ms,
+    })
+}
+
+fn validate_hook_script(
+    field: &str,
+    script: Option<String>,
+) -> Result<Option<String>, WorkflowError> {
+    let Some(raw) = script else {
+        return Ok(None);
+    };
+    if raw.contains('\0') {
+        return Err(WorkflowError::InvalidField {
+            field: field.to_owned(),
+            reason: "hook script must contain no NUL bytes".to_owned(),
+        });
+    }
+    if raw.trim().is_empty() {
+        return Err(WorkflowError::InvalidField {
+            field: field.to_owned(),
+            reason: "hook script must not be empty or whitespace-only".to_owned(),
+        });
+    }
+    Ok(Some(raw))
 }
 
 fn contains_env_var_reference(value: &str) -> bool {
