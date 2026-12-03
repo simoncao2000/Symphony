@@ -8,13 +8,14 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
-use symphony_agents::phase1_required_profile;
+use symphony_agents::{authorize_discovery, codex::CodexAgent, phase1_required_profile};
 use symphony_core::{
-    AgentError, BaseRef, BoxFuture, DEFAULT_TEARDOWN_GRACE_MS, Journal, OperatorRetryRequest,
-    ProgressEvent, ProjectDb, RecoveryPaths, Scheduler, SchedulerHandle, SupervisorEvent,
-    SupervisorLaunchSpec, SupervisorProcess, TeardownReceipt, Tracker, WorkerCommand, WorkerEvent,
-    WorkerEventEnvelope, WorkerLaunch, WorkerSpawner, Workflow, WorktreeManager, WorktreeRecord,
-    lock_path_for_task, receipt_path_for_generation,
+    Agent, AgentError, BaseRef, BoxFuture, CleanupContext, DEFAULT_TEARDOWN_GRACE_MS, Journal,
+    OperatorRetryRequest, ProgressEvent, ProjectDb, RecoveryPaths, ReloadAuthorizer, ReloadOutcome,
+    Scheduler, SchedulerHandle, SupervisorEvent, SupervisorLaunchSpec, SupervisorProcess,
+    TeardownReceipt, Tracker, WorkerCommand, WorkerEvent, WorkerEventEnvelope, WorkerLaunch,
+    WorkerSpawner, Workflow, WorkflowConfig, WorkflowFileFingerprint, WorktreeManager,
+    WorktreeRecord, lock_path_for_task, receipt_path_for_generation,
 };
 use symphony_trackers::{LocalTracker, phase1_tracker_kind};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -717,12 +718,64 @@ impl WorkerSpawner for ScriptedServiceWorker {
     }
 }
 
+/// Re-authorizes permission-expanding workflow reloads in autonomous mode by running
+/// `CodexAgent::discover` + `authorize_discovery` (and validating `workspace.root` when changed).
+/// Fails closed on any error.
+struct CodexReloadAuthorizer {
+    repo_dir: PathBuf,
+    auth_file: Option<PathBuf>,
+}
+
+impl ReloadAuthorizer for CodexReloadAuthorizer {
+    fn authorize_reload<'a>(
+        &'a self,
+        old: &'a WorkflowConfig,
+        new: &'a WorkflowConfig,
+        _expansion_reasons: &'a [String],
+    ) -> BoxFuture<'a, std::result::Result<(), String>> {
+        Box::pin(async move {
+            if new.tracker.kind != phase1_tracker_kind() {
+                return Err(format!(
+                    "tracker kind `{}` is not supported by symphony-trackers",
+                    new.tracker.kind
+                ));
+            }
+            if old.workspace.root != new.workspace.root {
+                WorktreeManager::new(&self.repo_dir, &new.workspace.root).map_err(|err| {
+                    format!(
+                        "workspace.root `{}` validation failed during reload authorization: {err}",
+                        new.workspace.root.display()
+                    )
+                })?;
+            }
+            let agent = CodexAgent::new(new.clone(), self.auth_file.clone()).map_err(|err| {
+                format!("codex agent init failed during reload authorization: {err}")
+            })?;
+            let availability = agent.discover().await.map_err(|err| {
+                format!("codex discovery failed during reload authorization: {err}")
+            })?;
+            authorize_discovery(new, &availability)
+                .map_err(|err| format!("codex reload authorization rejected: {err}"))?;
+            Ok(())
+        })
+    }
+}
+
 #[derive(Clone)]
 struct ServiceContext {
-    workflow: Arc<Workflow>,
+    workflow: Arc<std::sync::RwLock<Arc<Workflow>>>,
     supervisor_bin: PathBuf,
     is_autonomous: bool,
     logger: Arc<RotatingLogWriter>,
+}
+
+impl ServiceContext {
+    fn current_workflow(&self) -> Arc<Workflow> {
+        self.workflow
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
 }
 
 /// Runs the foreground Symphony service:
@@ -804,12 +857,20 @@ pub async fn run_service(
 
     // 5. Start scheduler actor with disk-lock + durable-receipt startup recovery.
     let recovery_paths = RecoveryPaths::new(paths.locks_dir.clone(), paths.receipts_dir.clone());
+    let pause_before_remove_ms = std::env::var("SYMPHONY_CLEANUP_PAUSE_BEFORE_REMOVE_MS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0);
+    let auth_file = std::env::var_os("SYMPHONY_CODEX_AUTH_FILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+
     let (handle, scheduler_task) = match worker_mode {
         None => {
             let repo_dir = resolve_service_repo_dir(&workflow_path)?;
             let spawner = Arc::new(AutonomousWorker::new(
                 workflow.clone(),
-                repo_dir,
+                repo_dir.clone(),
                 supervisor_bin.clone(),
                 paths.locks_dir.clone(),
                 paths.receipts_dir.clone(),
@@ -825,7 +886,26 @@ pub async fn run_service(
                 journal.clone(),
                 spawner,
             );
-            let scheduler = scheduler.with_recovery_paths(recovery_paths);
+            let reload_authorizer = Arc::new(CodexReloadAuthorizer {
+                repo_dir: repo_dir.clone(),
+                auth_file,
+            });
+            let cleanup_ctx = CleanupContext {
+                repo_dir,
+                workspace_root: workflow.config.workspace.root.clone(),
+                locks_dir: paths.locks_dir.clone(),
+                receipts_dir: paths.receipts_dir.clone(),
+                supervisor_bin: supervisor_bin.clone(),
+                profile: workflow.config.codex.profile.clone(),
+                workflow_digest: workflow.digest.clone(),
+                hooks: workflow.config.hooks.clone(),
+                pause_before_remove_ms,
+            };
+            let scheduler = scheduler
+                .with_recovery_paths(recovery_paths)
+                .with_workflow(workflow.clone())
+                .with_reload_authorizer(reload_authorizer)
+                .with_cleanup_context(cleanup_ctx);
             (handle, tokio::spawn(scheduler.run()))
         }
         Some(TestWorkerMode::SupervisedFixture) => {
@@ -841,6 +921,7 @@ pub async fn run_service(
                 serde_json::from_str(&raw).with_context(|| {
                     format!("failed to parse fixture spec `{}`", spec_path.display())
                 })?;
+            let fixture_repo_dir = fixture_spec.repo_dir.clone();
             let spawner = Arc::new(SupervisedFixtureWorker::new(
                 fixture_spec,
                 supervisor_bin.clone(),
@@ -857,7 +938,22 @@ pub async fn run_service(
                 journal.clone(),
                 spawner,
             );
-            let scheduler = scheduler.with_recovery_paths(recovery_paths);
+            let mut scheduler = scheduler
+                .with_recovery_paths(recovery_paths)
+                .with_workflow(workflow.clone());
+            if let Some(repo_dir) = fixture_repo_dir {
+                scheduler = scheduler.with_cleanup_context(CleanupContext {
+                    repo_dir,
+                    workspace_root: workflow.config.workspace.root.clone(),
+                    locks_dir: paths.locks_dir.clone(),
+                    receipts_dir: paths.receipts_dir.clone(),
+                    supervisor_bin: supervisor_bin.clone(),
+                    profile: workflow.config.codex.profile.clone(),
+                    workflow_digest: workflow.digest.clone(),
+                    hooks: workflow.config.hooks.clone(),
+                    pause_before_remove_ms,
+                });
+            }
             (handle, tokio::spawn(scheduler.run()))
         }
         Some(mode) => {
@@ -869,17 +965,28 @@ pub async fn run_service(
                 journal.clone(),
                 spawner,
             );
-            let scheduler = scheduler.with_recovery_paths(recovery_paths);
+            let scheduler = scheduler
+                .with_recovery_paths(recovery_paths)
+                .with_workflow(workflow.clone());
             (handle, tokio::spawn(scheduler.run()))
         }
     };
 
+    let shared_workflow = Arc::new(std::sync::RwLock::new(workflow.clone()));
     let svc_ctx = ServiceContext {
-        workflow: workflow.clone(),
+        workflow: shared_workflow.clone(),
         supervisor_bin,
         is_autonomous: worker_mode.is_none(),
         logger: logger.clone(),
     };
+
+    // 6. Spawn background workflow watcher polling file fingerprint every 150ms.
+    let watcher_task = spawn_workflow_watcher(
+        workflow_path.clone(),
+        handle.clone(),
+        shared_workflow,
+        logger.clone(),
+    );
 
     logger.write_event(
         None,
@@ -973,6 +1080,9 @@ pub async fn run_service(
         &format!("symphony service shutting down: {shutdown_reason}"),
     );
 
+    // Abort background workflow watcher cleanly before shutting down scheduler.
+    watcher_task.abort();
+
     // Ensure scheduler shuts down cleanly if triggered by signal rather than IPC Stop.
     let _ = handle.shutdown(shutdown_reason).await;
     let _ = scheduler_task.await;
@@ -980,6 +1090,140 @@ pub async fn run_service(
     // Remove control socket before releasing lock; NEVER unlink `project.lock`.
     let _ = fs::remove_file(&paths.socket_path);
     Ok(())
+}
+
+#[derive(PartialEq, Eq)]
+enum WatcherProbeState {
+    Present(WorkflowFileFingerprint),
+    Error(String),
+}
+
+fn spawn_workflow_watcher(
+    workflow_path: PathBuf,
+    handle: SchedulerHandle,
+    shared_workflow: Arc<std::sync::RwLock<Arc<Workflow>>>,
+    logger: Arc<RotatingLogWriter>,
+) -> tokio::task::JoinHandle<()> {
+    let initial_state = match WorkflowFileFingerprint::probe(&workflow_path) {
+        Ok(fp) => WatcherProbeState::Present(fp),
+        Err(err) => WatcherProbeState::Error(format!(
+            "failed to probe workflow `{}`: {err}",
+            workflow_path.display()
+        )),
+    };
+
+    tokio::spawn(async move {
+        let mut last_state = initial_state;
+        let mut interval = tokio::time::interval(Duration::from_millis(150));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consume the immediate first tick so polling begins after 150ms.
+        interval.tick().await;
+
+        loop {
+            interval.tick().await;
+            let current_state = match WorkflowFileFingerprint::probe(&workflow_path) {
+                Ok(fp) => WatcherProbeState::Present(fp),
+                Err(err) => WatcherProbeState::Error(format!(
+                    "failed to probe workflow `{}`: {err}",
+                    workflow_path.display()
+                )),
+            };
+
+            if current_state == last_state {
+                continue;
+            }
+            last_state = current_state;
+
+            let (candidate, candidate_copy) = match &last_state {
+                WatcherProbeState::Error(err_msg) => (Err(err_msg.clone()), None),
+                WatcherProbeState::Present(_) => match Workflow::load(&workflow_path) {
+                    Ok(loaded) => {
+                        if loaded.config.tracker.kind != phase1_tracker_kind() {
+                            let msg = format!(
+                                "tracker kind `{}` is not supported by symphony-trackers",
+                                loaded.config.tracker.kind
+                            );
+                            (Err(msg), None)
+                        } else {
+                            let copy = Arc::new(loaded.clone());
+                            (Ok(loaded), Some(copy))
+                        }
+                    }
+                    Err(err) => (
+                        Err(format!(
+                            "failed to load workflow `{}`: {err}",
+                            workflow_path.display()
+                        )),
+                        None,
+                    ),
+                },
+            };
+
+            match handle.reload_workflow(candidate).await {
+                Ok(ReloadOutcome::Published {
+                    old_digest,
+                    new_digest,
+                    reauthorized,
+                }) => {
+                    if let Some(wf) = candidate_copy {
+                        *shared_workflow.write().unwrap_or_else(|e| e.into_inner()) = wf;
+                    }
+                    logger.write_event(
+                        None,
+                        None,
+                        None,
+                        None,
+                        "info",
+                        "workflow_reloaded",
+                        &format!(
+                            "reloaded workflow (old_digest={old_digest}, new_digest={new_digest}, reauthorized={reauthorized})"
+                        ),
+                    );
+                }
+                Ok(ReloadOutcome::Unchanged) => {}
+                Ok(ReloadOutcome::RejectedInvalid {
+                    active_digest,
+                    error,
+                }) => {
+                    logger.write_event(
+                        None,
+                        None,
+                        None,
+                        None,
+                        "warn",
+                        "workflow_reload_rejected_invalid",
+                        &format!(
+                            "workflow reload rejected (keeping active_digest={active_digest}): {}",
+                            redact_secrets(&error)
+                        ),
+                    );
+                }
+                Ok(ReloadOutcome::RejectedUnauthorized {
+                    active_digest,
+                    reasons,
+                    error,
+                }) => {
+                    logger.write_event(
+                        None,
+                        None,
+                        None,
+                        None,
+                        "warn",
+                        "workflow_reload_rejected_unauthorized",
+                        &format!(
+                            "workflow reload requires authorization (keeping active_digest={active_digest}, reasons=[{}]): {}",
+                            reasons.join("; "),
+                            redact_secrets(&error)
+                        ),
+                    );
+                }
+                Err(_) => {
+                    // Scheduler has stopped.
+                    break;
+                }
+            }
+        }
+    })
 }
 
 fn resolve_service_repo_dir(workflow_path: &Path) -> Result<PathBuf> {
@@ -1365,6 +1609,7 @@ async fn run_operator_verify(
         "running configured verification commands without starting Codex",
     );
 
+    let workflow = svc_ctx.current_workflow();
     let outcome = run_verification_suite(
         &svc_ctx.supervisor_bin,
         &paths.locks_dir,
@@ -1372,8 +1617,8 @@ async fn run_operator_verify(
         task_id,
         jrec.current_generation,
         &record.worktree_path,
-        &svc_ctx.workflow.config.verification.commands,
-        svc_ctx.workflow.config.verification.timeout_seconds,
+        &workflow.config.verification.commands,
+        workflow.config.verification.timeout_seconds,
         None,
         None,
     )

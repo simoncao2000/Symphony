@@ -5,12 +5,15 @@
 //! for Symphony Phase 1.
 
 pub mod agent;
+pub mod cleanup;
 pub mod clock;
 pub mod db;
 pub mod domain;
+pub mod hooks;
 pub mod journal;
 pub mod policy;
 pub mod prompt;
+pub mod reload;
 pub mod scheduler;
 pub mod supervisor;
 pub mod tracker;
@@ -22,9 +25,13 @@ pub use agent::{
     SessionEvent, TeardownReceipt, ThreadUsage, TurnInput, TurnOutcome, UsageCoverage,
     UsageSnapshot, WorkerCommand, WorkerEvent, WorkerEventEnvelope, WorkerLaunch, WorkerSpawner,
 };
+pub use cleanup::{CleanupAction, CleanupContext, CleanupReport, reconcile_terminal_worktrees};
 pub use clock::{Clock, SystemClock, TokioAnchoredClock};
 pub use db::{DbError, ProjectDb};
 pub use domain::{Attempt, Issue, IssueBlocker, TaskId, TrackerId, WorkflowDigest};
+pub use hooks::{
+    HookExecutionOutcome, HookExecutionRequest, HookKind, hook_receipt_path, run_supervised_hook,
+};
 pub use journal::{
     CancelOutcome, ClaimReceipt, ClaimRequest, GenerationRecord, Journal, JournalError,
     JournalEventRecord, JournalState, JournalTaskRecord, OperatorRetryRequest, ProviderHealth,
@@ -37,6 +44,10 @@ pub use policy::{
     ProfileObservation, REQUIRED_PROFILE_NAME, ReasoningEffort, authorize_discovery,
 };
 pub use prompt::{MAX_PROMPT_TEMPLATE_BYTES, PromptError, PromptTemplate};
+pub use reload::{
+    FailClosedReloadAuthorizer, PermissionChange, ReloadAuthorizer, ReloadOutcome,
+    WorkflowFileFingerprint, check_permission_expansion,
+};
 pub use scheduler::{
     ActiveWorkerSummary, Scheduler, SchedulerControl, SchedulerHandle, SchedulerStatus,
     ShutdownReport, admissible_journal_reservation, compare_candidate_rank, has_required_labels,
@@ -53,12 +64,13 @@ pub use tracker::{
     TrackerState,
 };
 pub use workflow::{
-    AgentLimitsConfig, BaseRef, CodexConfig, MAX_FRONT_MATTER_BYTES, MAX_WORKFLOW_BYTES,
-    PollingConfig, TrackerConfig, TrackerKind, VerificationCommand, VerificationConfig, Workflow,
-    WorkflowConfig, WorkflowError, WorkspaceConfig,
+    AgentLimitsConfig, BaseRef, CodexConfig, DEFAULT_HOOK_TIMEOUT_MS, HooksConfig,
+    MAX_FRONT_MATTER_BYTES, MAX_WORKFLOW_BYTES, PollingConfig, TrackerConfig, TrackerKind,
+    VerificationCommand, VerificationConfig, Workflow, WorkflowConfig, WorkflowError,
+    WorkspaceConfig,
 };
 pub use worktree::{
-    WorktreeConfinementConfig, WorktreeError, WorktreeFileStatus, WorktreeInspection,
-    WorktreeManager, WorktreeRecord, build_confined_sandbox_command, trusted_minimal_env,
-    validate_task_key,
+    PreparedWorktree, WorktreeConfinementConfig, WorktreeError, WorktreeFileStatus,
+    WorktreeInspection, WorktreeManager, WorktreeRecord, build_confined_sandbox_command,
+    trusted_minimal_env, validate_task_key,
 };

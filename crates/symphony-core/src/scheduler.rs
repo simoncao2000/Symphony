@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,15 +13,20 @@ use crate::agent::{
     AgentError, FinalResultStatus, ProgressEvent, TurnOutcome, WorkerCommand, WorkerEvent,
     WorkerEventEnvelope, WorkerLaunch, WorkerSpawner,
 };
+use crate::cleanup::{CleanupContext, CleanupReport, reconcile_terminal_worktrees};
 use crate::clock::{Clock, SystemClock};
 use crate::domain::{TaskId, TrackerId, WorkflowDigest};
 use crate::journal::{
     CancelOutcome, Journal, JournalError, JournalState, JournalTaskRecord, OperatorRetryRequest,
     ProviderHealth, ProviderStatus, ReconciliationReport, ServiceMetaRecord,
 };
+use crate::reload::{
+    FailClosedReloadAuthorizer, PermissionChange, ReloadAuthorizer, ReloadOutcome,
+    check_permission_expansion,
+};
 use crate::supervisor::{RecoveryPaths, reconcile_startup_from_disk};
 use crate::tracker::{Task, Tracker, TrackerState};
-use crate::workflow::WorkflowConfig;
+use crate::workflow::{Workflow, WorkflowConfig};
 
 const DEFAULT_PROVIDER_NAME: &str = "codex";
 const UNKNOWN_RATE_LIMIT_RECHECK_SECS: i64 = 60;
@@ -116,11 +121,19 @@ pub struct SchedulerStatus {
     pub last_poll_at: Option<DateTime<Utc>>,
     pub last_candidate_error: Option<String>,
     pub last_refresh_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reload_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reload_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_reload_authorization: Option<String>,
     pub provider_status: Option<ProviderStatus>,
     pub active_workers: Vec<ActiveWorkerSummary>,
     pub max_concurrent_agents: u32,
     pub max_concurrent_agents_by_state: BTreeMap<String, u32>,
     pub reconciliation: ReconciliationReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_cleanup: Option<CleanupReport>,
     pub recent_stop_reasons: BTreeMap<String, String>,
 }
 
@@ -133,6 +146,7 @@ pub struct ShutdownReport {
 }
 
 /// Control messages delivered to the scheduler actor from CLI / tests.
+#[allow(clippy::large_enum_variant)]
 pub enum SchedulerControl {
     TriggerTick {
         reply: oneshot::Sender<()>,
@@ -158,6 +172,13 @@ pub enum SchedulerControl {
         task_id: TaskId,
         expected_revision: Option<u64>,
         reply: oneshot::Sender<Result<(JournalTaskRecord, u64), JournalError>>,
+    },
+    ReloadWorkflow {
+        candidate: Result<Workflow, String>,
+        reply: oneshot::Sender<ReloadOutcome>,
+    },
+    ReconcileCleanup {
+        reply: oneshot::Sender<CleanupReport>,
     },
     Shutdown {
         reason: String,
@@ -267,6 +288,27 @@ impl SchedulerHandle {
         })?
     }
 
+    pub async fn reload_workflow(
+        &self,
+        candidate: Result<Workflow, String>,
+    ) -> Result<ReloadOutcome, String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(SchedulerControl::ReloadWorkflow { candidate, reply })
+            .await
+            .map_err(|_| "scheduler stopped".to_owned())?;
+        rx.await.map_err(|_| "scheduler dropped reply".to_owned())
+    }
+
+    pub async fn reconcile_cleanup(&self) -> Result<CleanupReport, String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(SchedulerControl::ReconcileCleanup { reply })
+            .await
+            .map_err(|_| "scheduler stopped".to_owned())?;
+        rx.await.map_err(|_| "scheduler dropped reply".to_owned())
+    }
+
     pub async fn shutdown(&self, reason: String) -> Result<ShutdownReport, String> {
         let (reply, rx) = oneshot::channel();
         self.tx
@@ -322,6 +364,9 @@ struct ActiveWorker {
 pub struct Scheduler<T: Tracker, W: WorkerSpawner, C: Clock = SystemClock> {
     config: WorkflowConfig,
     workflow_digest: WorkflowDigest,
+    active_workflow: Option<Arc<Workflow>>,
+    reload_authorizer: Arc<dyn ReloadAuthorizer>,
+    cleanup_context: Option<CleanupContext>,
     tracker: Arc<T>,
     journal: Journal,
     spawner: Arc<W>,
@@ -337,7 +382,11 @@ pub struct Scheduler<T: Tracker, W: WorkerSpawner, C: Clock = SystemClock> {
     last_poll_at: Option<DateTime<Utc>>,
     last_candidate_error: Option<String>,
     last_refresh_error: Option<String>,
+    last_reload_at: Option<DateTime<Utc>>,
+    last_reload_error: Option<String>,
+    pending_reload_authorization: Option<String>,
     reconciliation: ReconciliationReport,
+    last_cleanup: Option<CleanupReport>,
     recent_stop_reasons: BTreeMap<String, String>,
     recovery_paths: Option<RecoveryPaths>,
 }
@@ -377,6 +426,9 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
         let scheduler = Self {
             config,
             workflow_digest,
+            active_workflow: None,
+            reload_authorizer: Arc::new(FailClosedReloadAuthorizer),
+            cleanup_context: None,
             tracker,
             journal,
             spawner,
@@ -392,7 +444,11 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
             last_poll_at: None,
             last_candidate_error: None,
             last_refresh_error: None,
+            last_reload_at: None,
+            last_reload_error: None,
+            pending_reload_authorization: None,
             reconciliation: ReconciliationReport::default(),
+            last_cleanup: None,
             recent_stop_reasons: BTreeMap::new(),
             recovery_paths: None,
         };
@@ -405,6 +461,27 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
     /// receipt verification before reconciling interrupted generations.
     pub fn with_recovery_paths(mut self, paths: RecoveryPaths) -> Self {
         self.recovery_paths = Some(paths);
+        self
+    }
+
+    /// Pins the initial authorized `Workflow` snapshot so dispatched `WorkerLaunch`es
+    /// carry their exact snapshot across future reloads.
+    pub fn with_workflow(mut self, workflow: Arc<Workflow>) -> Self {
+        self.config = workflow.config.clone();
+        self.workflow_digest = workflow.digest.clone();
+        self.active_workflow = Some(workflow);
+        self
+    }
+
+    /// Configures the authorizer consulted whenever a workflow reload expands permissions.
+    pub fn with_reload_authorizer(mut self, authorizer: Arc<dyn ReloadAuthorizer>) -> Self {
+        self.reload_authorizer = authorizer;
+        self
+    }
+
+    /// Enables terminal worktree cleanup reconciliation at startup and on state change.
+    pub fn with_cleanup_context(mut self, ctx: CleanupContext) -> Self {
+        self.cleanup_context = Some(ctx);
         self
     }
 
@@ -430,11 +507,14 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                 .await?
         };
 
+        // Reconcile terminal worktrees at startup after crash/lock recovery.
+        self.run_cleanup_reconciliation().await;
+
         // Immediate first poll on startup (SPEC §Scheduling and persistence).
         self.run_tick().await;
 
-        let poll_interval = Duration::from_secs(self.config.polling.interval_seconds);
-        let mut next_poll_at = self.clock.now_instant() + poll_interval;
+        let mut next_poll_at =
+            self.clock.now_instant() + Duration::from_secs(self.config.polling.interval_seconds);
 
         loop {
             let next_wakeup_at = self.compute_next_wakeup().await;
@@ -487,6 +567,7 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                 }
 
                 () = &mut poll_sleep => {
+                    let poll_interval = Duration::from_secs(self.config.polling.interval_seconds);
                     next_poll_at = self.clock.now_instant() + poll_interval;
                     if !self.shutting_down {
                         self.run_tick().await;
@@ -582,7 +663,14 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
         // Step 3: Fetch candidates (`by_states([Open])`) and admit eligible tasks.
         self.fetch_and_dispatch_candidates().await;
 
+        // Step 4: Reconcile any newly terminal worktrees.
+        self.run_cleanup_reconciliation().await;
+
         // Persist service metadata snapshot for offline status reads.
+        self.persist_service_meta().await;
+    }
+
+    async fn persist_service_meta(&self) {
         let _ = self
             .journal
             .update_service_meta(ServiceMetaRecord {
@@ -590,9 +678,109 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                 last_poll_at: self.last_poll_at,
                 last_candidate_error: self.last_candidate_error.clone(),
                 last_refresh_error: self.last_refresh_error.clone(),
+                last_reload_at: self.last_reload_at,
+                last_reload_error: self.last_reload_error.clone(),
+                pending_reload_authorization: self.pending_reload_authorization.clone(),
                 updated_at: Some(self.clock.now_utc()),
             })
             .await;
+    }
+
+    async fn run_cleanup_reconciliation(&mut self) -> CleanupReport {
+        let Some(ctx) = self.cleanup_context.clone() else {
+            return CleanupReport::default();
+        };
+        let active_ids: HashSet<TaskId> = self.active_workers.keys().cloned().collect();
+        let report = reconcile_terminal_worktrees(
+            &self.journal,
+            self.tracker_id(),
+            &active_ids,
+            &ctx,
+            None,
+            self.clock.now_utc(),
+        )
+        .await;
+        self.last_cleanup = Some(report.clone());
+        report
+    }
+
+    async fn handle_reload(&mut self, candidate: Result<Workflow, String>) -> ReloadOutcome {
+        let now_utc = self.clock.now_utc();
+        let candidate = match candidate {
+            Ok(wf) => wf,
+            Err(error) => {
+                warn!(error = %error, "workflow reload rejected (invalid candidate); keeping last valid configuration");
+                self.last_reload_error = Some(error.clone());
+                self.persist_service_meta().await;
+                return ReloadOutcome::RejectedInvalid {
+                    active_digest: self.workflow_digest.clone(),
+                    error,
+                };
+            }
+        };
+
+        if candidate.digest == self.workflow_digest {
+            self.last_reload_error = None;
+            self.pending_reload_authorization = None;
+            self.persist_service_meta().await;
+            return ReloadOutcome::Unchanged;
+        }
+
+        let reauthorized = match check_permission_expansion(&self.config, &candidate.config) {
+            PermissionChange::UnchangedOrNarrowed => false,
+            PermissionChange::Expanded { reasons } => {
+                match self
+                    .reload_authorizer
+                    .authorize_reload(&self.config, &candidate.config, &reasons)
+                    .await
+                {
+                    Ok(()) => true,
+                    Err(error) => {
+                        warn!(
+                            reasons = ?reasons,
+                            error = %error,
+                            "workflow reload expands permissions and failed authorization; keeping last valid configuration"
+                        );
+                        self.last_reload_error = Some(error.clone());
+                        self.pending_reload_authorization = Some(reasons.join("; "));
+                        self.persist_service_meta().await;
+                        return ReloadOutcome::RejectedUnauthorized {
+                            active_digest: self.workflow_digest.clone(),
+                            reasons,
+                            error,
+                        };
+                    }
+                }
+            }
+        };
+
+        let old_digest = self.workflow_digest.clone();
+        let new_digest = candidate.digest.clone();
+        self.config = candidate.config.clone();
+        self.workflow_digest = new_digest.clone();
+        if let Some(ctx) = self.cleanup_context.as_mut() {
+            ctx.workspace_root = candidate.config.workspace.root.clone();
+            ctx.profile = candidate.config.codex.profile.clone();
+            ctx.workflow_digest = new_digest.clone();
+            ctx.hooks = candidate.config.hooks.clone();
+        }
+        self.active_workflow = Some(Arc::new(candidate));
+        self.last_reload_at = Some(now_utc);
+        self.last_reload_error = None;
+        self.pending_reload_authorization = None;
+        self.persist_service_meta().await;
+
+        info!(
+            old_digest = %old_digest,
+            new_digest = %new_digest,
+            reauthorized,
+            "published reloaded workflow snapshot"
+        );
+        ReloadOutcome::Published {
+            old_digest,
+            new_digest,
+            reauthorized,
+        }
     }
 
     async fn process_deadlines(&mut self, now_inst: Instant) {
@@ -878,6 +1066,7 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                 generation: receipt.generation,
                 attempt: receipt.attempt,
                 workflow_digest: self.workflow_digest.clone(),
+                workflow: self.active_workflow.clone(),
                 base_commit: receipt.record.base_commit.clone(),
                 worktree_path: receipt.record.worktree_path.clone(),
                 worktree_identity: receipt.record.worktree_identity.clone(),
@@ -1667,6 +1856,8 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                 if matches!(res, Ok(CancelOutcome::Canceling { .. })) {
                     self.signal_worker_stop(&task_id, StopIntent::OperatorCancel { reason })
                         .await;
+                } else if matches!(res, Ok(CancelOutcome::CanceledNow)) {
+                    self.run_cleanup_reconciliation().await;
                 }
                 let _ = reply.send(res);
             }
@@ -1709,7 +1900,21 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                         now_utc,
                     )
                     .await;
+                if res.is_ok() {
+                    self.run_cleanup_reconciliation().await;
+                }
                 let _ = reply.send(res);
+            }
+            SchedulerControl::ReloadWorkflow { candidate, reply } => {
+                let outcome = self.handle_reload(candidate).await;
+                if matches!(outcome, ReloadOutcome::Published { .. }) && !self.shutting_down {
+                    self.run_tick().await;
+                }
+                let _ = reply.send(outcome);
+            }
+            SchedulerControl::ReconcileCleanup { reply } => {
+                let report = self.run_cleanup_reconciliation().await;
+                let _ = reply.send(report);
             }
             SchedulerControl::Shutdown { .. } => {}
         }
@@ -1787,6 +1992,9 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
             last_poll_at: self.last_poll_at,
             last_candidate_error: self.last_candidate_error.clone(),
             last_refresh_error: self.last_refresh_error.clone(),
+            last_reload_at: self.last_reload_at,
+            last_reload_error: self.last_reload_error.clone(),
+            pending_reload_authorization: self.pending_reload_authorization.clone(),
             provider_status,
             active_workers,
             max_concurrent_agents: self.config.agent.max_concurrent_agents,
@@ -1796,6 +2004,7 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                 .max_concurrent_agents_by_state
                 .clone(),
             reconciliation: self.reconciliation.clone(),
+            last_cleanup: self.last_cleanup.clone(),
             recent_stop_reasons: self.recent_stop_reasons.clone(),
         }
     }

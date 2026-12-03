@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -9,6 +10,7 @@ use tokio::sync::mpsc;
 use crate::domain::{Attempt, TaskId, TrackerId, WorkflowDigest};
 use crate::policy::{AuthorizedExecution, Availability};
 use crate::tracker::{BoxFuture, Task};
+use crate::workflow::Workflow;
 
 /// Categorized agent/provider error boundary consumed by the scheduler.
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
@@ -246,6 +248,9 @@ pub struct WorkerLaunch {
     pub generation: u64,
     pub attempt: Attempt,
     pub workflow_digest: WorkflowDigest,
+    /// Pinned authorized workflow snapshot for this attempt generation (Phase 2B).
+    /// Active attempts continue running against this snapshot even after a newer workflow reloads.
+    pub workflow: Option<Arc<Workflow>>,
     pub base_commit: Option<String>,
     pub worktree_path: Option<PathBuf>,
     pub worktree_identity: Option<String>,

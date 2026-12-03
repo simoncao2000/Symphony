@@ -1,8 +1,8 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use symphony_core::{
-    ActiveWorkerSummary, JournalEventRecord, JournalState, JournalTaskRecord, ProviderStatus,
-    ReconciliationReport, SchedulerStatus, ServiceMetaRecord, Task,
+    ActiveWorkerSummary, CleanupReport, JournalEventRecord, JournalState, JournalTaskRecord,
+    ProviderStatus, ReconciliationReport, SchedulerStatus, ServiceMetaRecord, Task,
 };
 
 use crate::evidence::ReviewRecord;
@@ -61,10 +61,18 @@ pub struct StatusView {
     pub last_poll_at: Option<DateTime<Utc>>,
     pub last_candidate_error: Option<String>,
     pub last_refresh_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reload_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reload_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_reload_authorization: Option<String>,
     pub provider_status: Option<ProviderStatus>,
     pub active_workers: Vec<ActiveWorkerSummary>,
     pub max_concurrent_agents: Option<u32>,
     pub reconciliation: Option<ReconciliationReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_cleanup: Option<CleanupReport>,
     pub counts: TaskSummaryCounts,
     pub recent_stop_reasons: std::collections::BTreeMap<String, String>,
 }
@@ -93,6 +101,9 @@ impl TaskView {
             }
             if let Some(fb) = j.controller_feedback.as_mut() {
                 *fb = redact_secrets(fb);
+            }
+            if let Some(reason) = j.cleanup_reason.as_mut() {
+                *reason = redact_secrets(reason);
             }
         }
         let review = journal
@@ -169,10 +180,16 @@ pub fn build_live_status_view(
         last_poll_at: scheduler.last_poll_at,
         last_candidate_error: scheduler.last_candidate_error,
         last_refresh_error: scheduler.last_refresh_error,
+        last_reload_at: scheduler.last_reload_at,
+        last_reload_error: scheduler
+            .last_reload_error
+            .map(|err| redact_secrets(&err)),
+        pending_reload_authorization: scheduler.pending_reload_authorization,
         provider_status: scheduler.provider_status,
         active_workers: scheduler.active_workers,
         max_concurrent_agents: Some(scheduler.max_concurrent_agents),
         reconciliation: Some(scheduler.reconciliation),
+        last_cleanup: scheduler.last_cleanup,
         counts: summarize_counts(views),
         recent_stop_reasons: scheduler.recent_stop_reasons,
     }
@@ -195,10 +212,14 @@ pub fn build_offline_status_view(
         last_poll_at: meta.last_poll_at,
         last_candidate_error: meta.last_candidate_error,
         last_refresh_error: meta.last_refresh_error,
+        last_reload_at: meta.last_reload_at,
+        last_reload_error: meta.last_reload_error.map(|err| redact_secrets(&err)),
+        pending_reload_authorization: meta.pending_reload_authorization,
         provider_status,
         active_workers: Vec::new(),
         max_concurrent_agents: None,
         reconciliation: None,
+        last_cleanup: None,
         counts: summarize_counts(views),
         recent_stop_reasons: std::collections::BTreeMap::new(),
     }
