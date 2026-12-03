@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/symphony-core",
+    "crates/symphony-trackers",
+    "crates/symphony-agents",
+    "crates/symphony-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.dependencies]
+symphony-core = { path = "crates/symphony-core" }
+symphony-trackers = { path = "crates/symphony-trackers" }
+symphony-agents = { path = "crates/symphony-agents" }
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+liquid = "0.26"
+nix = { version = "0.29", default-features = false, features = ["signal"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize"] }
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "signal", "io-util", "process"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["v4"] }

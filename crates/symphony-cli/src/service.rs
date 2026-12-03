@@ -1,0 +1,1571 @@
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use chrono::Utc;
+use clap::ValueEnum;
+use serde::{Deserialize, Serialize};
+use symphony_agents::phase1_required_profile;
+use symphony_core::{
+    AgentError, BaseRef, BoxFuture, DEFAULT_TEARDOWN_GRACE_MS, Journal, OperatorRetryRequest,
+    ProgressEvent, ProjectDb, RecoveryPaths, Scheduler, SchedulerHandle, SupervisorEvent,
+    SupervisorLaunchSpec, SupervisorProcess, TeardownReceipt, Tracker, WorkerCommand, WorkerEvent,
+    WorkerEventEnvelope, WorkerLaunch, WorkerSpawner, Workflow, WorktreeManager, WorktreeRecord,
+    lock_path_for_task, receipt_path_for_generation,
+};
+use symphony_trackers::{LocalTracker, phase1_tracker_kind};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::mpsc;
+use tracing::{error, info, warn};
+
+use crate::evidence::ReviewRecord;
+use crate::ipc::{IpcRequest, IpcResponse};
+use crate::logging::{MAX_FEEDBACK_BYTES, RotatingLogWriter, redact_and_bound, redact_secrets};
+use crate::project::{ProjectLock, ProjectPaths};
+use crate::views::{
+    LogsView, SNAPSHOT_MODE_LIVE, TaskAddView, TaskListView, TaskView, build_live_status_view,
+};
+use crate::worker::{
+    AutonomousWorker, VerificationRunOutcome, format_verification_feedback,
+    revalidate_worktree_digest, run_verification_suite,
+};
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
+/// In-process / fixture worker behavior for Milestone B & C testing (launches zero Codex turns).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TestWorkerMode {
+    /// Holds claimed generations in `Running` until canceled or stopped.
+    Hold,
+    /// Completes immediately into `HumanReview` with a deterministic test digest.
+    CompleteReview,
+    /// Emits a `Transient` failure immediately (exercises failure backoff).
+    FailTransient,
+    /// Launches real `symphony __worker-supervisor` child processes from `--fixture-spec`.
+    SupervisedFixture,
+}
+
+/// Fixture specification for `TestWorkerMode::SupervisedFixture` (Milestone C integration).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SupervisedFixtureSpec {
+    pub repo_dir: Option<PathBuf>,
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default = "default_fixture_grace_ms")]
+    pub grace_period_ms: u64,
+    #[serde(default)]
+    pub pause_before_spawn_ms: Option<u64>,
+    #[serde(default)]
+    pub pause_before_session_ms: Option<u64>,
+    #[serde(default)]
+    pub pause_after_turn_before_commit_ms: Option<u64>,
+    #[serde(default)]
+    pub pause_after_reap_before_receipt_ms: Option<u64>,
+    #[serde(default)]
+    pub telemetry_file: Option<PathBuf>,
+}
+
+const fn default_fixture_grace_ms() -> u64 {
+    DEFAULT_TEARDOWN_GRACE_MS
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FixtureTelemetry {
+    stage: String,
+    task_id: String,
+    generation: u64,
+    worktree_path: PathBuf,
+    supervisor_pid: Option<u32>,
+    child_pid: Option<u32>,
+    pgid: Option<u32>,
+    receipt_path: Option<PathBuf>,
+}
+
+fn write_fixture_telemetry(path: &Path, telemetry: &FixtureTelemetry) {
+    if let Ok(bytes) = serde_json::to_vec_pretty(telemetry) {
+        let tmp = path.with_extension("tmp");
+        if fs::write(&tmp, &bytes).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
+    }
+}
+
+/// Real worktree + `symphony __worker-supervisor` worker used by Milestone C service tests.
+#[derive(Debug, Clone)]
+pub struct SupervisedFixtureWorker {
+    spec: SupervisedFixtureSpec,
+    supervisor_bin: PathBuf,
+    workspace_root: PathBuf,
+    base_ref: BaseRef,
+    locks_dir: PathBuf,
+    receipts_dir: PathBuf,
+    journal: Journal,
+}
+
+impl SupervisedFixtureWorker {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        spec: SupervisedFixtureSpec,
+        supervisor_bin: PathBuf,
+        workspace_root: PathBuf,
+        base_ref: BaseRef,
+        locks_dir: PathBuf,
+        receipts_dir: PathBuf,
+        journal: Journal,
+    ) -> Self {
+        Self {
+            spec,
+            supervisor_bin,
+            workspace_root,
+            base_ref,
+            locks_dir,
+            receipts_dir,
+            journal,
+        }
+    }
+}
+
+impl WorkerSpawner for SupervisedFixtureWorker {
+    fn spawn<'a>(
+        &'a self,
+        launch: WorkerLaunch,
+        mut cmd_rx: mpsc::Receiver<WorkerCommand>,
+        event_tx: mpsc::Sender<WorkerEventEnvelope>,
+        _progress_tx: mpsc::Sender<ProgressEvent>,
+    ) -> BoxFuture<'a, Result<(), AgentError>> {
+        let spec = self.spec.clone();
+        let supervisor_bin = self.supervisor_bin.clone();
+        let workspace_root = self.workspace_root.clone();
+        let base_ref = self.base_ref.clone();
+        let locks_dir = self.locks_dir.clone();
+        let receipts_dir = self.receipts_dir.clone();
+        let journal = self.journal.clone();
+
+        Box::pin(async move {
+            tokio::spawn(async move {
+                let emit_telemetry = |stage: &str,
+                                      wt: &Path,
+                                      sup_pid: Option<u32>,
+                                      child_pid: Option<u32>,
+                                      pgid: Option<u32>,
+                                      rcpt: Option<PathBuf>| {
+                    if let Some(tf) = &spec.telemetry_file {
+                        write_fixture_telemetry(
+                            tf,
+                            &FixtureTelemetry {
+                                stage: stage.to_owned(),
+                                task_id: launch.task_id.as_str().to_owned(),
+                                generation: launch.generation,
+                                worktree_path: wt.to_path_buf(),
+                                supervisor_pid: sup_pid,
+                                child_pid,
+                                pgid,
+                                receipt_path: rcpt,
+                            },
+                        );
+                    }
+                };
+
+                // 1. Prepare or reuse real detached Git worktree (if repo_dir provided).
+                let (worktree_path, base_commit, worktree_identity) =
+                    if let Some(repo_dir) = &spec.repo_dir {
+                        let existing_rec = launch
+                            .worktree_identity
+                            .as_deref()
+                            .and_then(|raw| WorktreeRecord::from_identity_string(raw).ok());
+                        let mgr = match WorktreeManager::new(repo_dir, &workspace_root) {
+                            Ok(m) => m,
+                            Err(err) => {
+                                let _ = event_tx
+                                    .send(WorkerEventEnvelope {
+                                        tracker_id: launch.tracker_id,
+                                        task_id: launch.task_id,
+                                        generation: launch.generation,
+                                        event: WorkerEvent::Blocked {
+                                            reason: format!("worktree manager init failed: {err}"),
+                                            fenced: false,
+                                        },
+                                    })
+                                    .await;
+                                return;
+                            }
+                        };
+                        let rec = match mgr.prepare_worktree(
+                            &launch.task_id,
+                            &base_ref,
+                            existing_rec.as_ref(),
+                        ) {
+                            Ok(r) => r,
+                            Err(err) => {
+                                let _ = event_tx
+                                    .send(WorkerEventEnvelope {
+                                        tracker_id: launch.tracker_id,
+                                        task_id: launch.task_id,
+                                        generation: launch.generation,
+                                        event: WorkerEvent::Blocked {
+                                            reason: format!("worktree prepare failed: {err}"),
+                                            fenced: false,
+                                        },
+                                    })
+                                    .await;
+                                return;
+                            }
+                        };
+                        let id_str = rec.to_identity_string().unwrap_or_default();
+                        // Persist path, pinned base commit, and Git worktree registration BEFORE launch.
+                        let _ = journal
+                            .record_worktree_registration(
+                                &launch.tracker_id,
+                                &launch.task_id,
+                                launch.generation,
+                                rec.base_commit.clone(),
+                                rec.worktree_path.clone(),
+                                id_str.clone(),
+                                Utc::now(),
+                            )
+                            .await;
+                        (rec.worktree_path, Some(rec.base_commit), Some(id_str))
+                    } else {
+                        let wt = launch
+                            .worktree_path
+                            .clone()
+                            .unwrap_or_else(|| workspace_root.join(launch.task_id.as_str()));
+                        let _ = fs::create_dir_all(&wt);
+                        (
+                            wt,
+                            launch.base_commit.clone(),
+                            launch.worktree_identity.clone(),
+                        )
+                    };
+
+                emit_telemetry("preparing", &worktree_path, None, None, None, None);
+
+                // Optional pre-spawn pause (supports C2 Preparing cancellation & C3 pre-spawn crash).
+                if let Some(pause_ms) = spec.pause_before_spawn_ms {
+                    let sleep = tokio::time::sleep(Duration::from_millis(pause_ms));
+                    tokio::pin!(sleep);
+                    tokio::select! {
+                        cmd = cmd_rx.recv() => {
+                            let (was_canceled, was_shutdown) = classify_stop_cmd(cmd);
+                            let _ = event_tx
+                                .send(WorkerEventEnvelope {
+                                    tracker_id: launch.tracker_id,
+                                    task_id: launch.task_id,
+                                    generation: launch.generation,
+                                    event: WorkerEvent::TeardownComplete {
+                                        receipt: None,
+                                        was_canceled,
+                                        was_shutdown,
+                                    },
+                                })
+                                .await;
+                            return;
+                        }
+                        () = &mut sleep => {}
+                    }
+                }
+
+                // Transition to Running.
+                let _ = event_tx
+                    .send(WorkerEventEnvelope {
+                        tracker_id: launch.tracker_id.clone(),
+                        task_id: launch.task_id.clone(),
+                        generation: launch.generation,
+                        event: WorkerEvent::Prepared {
+                            base_commit,
+                            worktree_path: Some(worktree_path.clone()),
+                            worktree_identity,
+                        },
+                    })
+                    .await;
+
+                // 2. Spawn real `symphony __worker-supervisor`.
+                let Ok(lock_path) = lock_path_for_task(&locks_dir, &launch.task_id) else {
+                    return;
+                };
+                let Ok(receipt_path) =
+                    receipt_path_for_generation(&receipts_dir, &launch.task_id, launch.generation)
+                else {
+                    return;
+                };
+
+                let mut env = spec.env.clone();
+                env.entry("PATH".to_owned())
+                    .or_insert_with(|| "/usr/bin:/bin".to_owned());
+                env.insert(
+                    "SYMPHONY_TASK_ID".to_owned(),
+                    launch.task_id.as_str().to_owned(),
+                );
+                env.insert(
+                    "SYMPHONY_GENERATION".to_owned(),
+                    launch.generation.to_string(),
+                );
+
+                let sup_spec = SupervisorLaunchSpec {
+                    task_id: launch.task_id.clone(),
+                    generation: launch.generation,
+                    worktree_path: worktree_path.clone(),
+                    lock_path,
+                    receipt_path: receipt_path.clone(),
+                    program: spec.program.clone(),
+                    args: spec.args.clone(),
+                    env,
+                    clear_env: true,
+                    grace_period_ms: spec.grace_period_ms,
+                    timeout_ms: None,
+                    pause_after_reap_before_receipt_ms: spec.pause_after_reap_before_receipt_ms,
+                };
+
+                let mut supervisor =
+                    match SupervisorProcess::spawn(&supervisor_bin, &sup_spec).await {
+                        Ok(s) => s,
+                        Err(err) => {
+                            let _ = event_tx
+                                .send(WorkerEventEnvelope {
+                                    tracker_id: launch.tracker_id,
+                                    task_id: launch.task_id,
+                                    generation: launch.generation,
+                                    event: WorkerEvent::Failed {
+                                        error: AgentError::Transient {
+                                            message: format!("failed to spawn supervisor: {err}"),
+                                        },
+                                        teardown_receipt: None,
+                                    },
+                                })
+                                .await;
+                            return;
+                        }
+                    };
+
+                let mut sup_pid = supervisor.pid();
+                let mut child_pid = None;
+                let mut pgid = None;
+                let mut stop_requested: Option<(bool, bool)> = None;
+                let mut final_receipt: Option<TeardownReceipt> = None;
+                let mut session_sent = false;
+                let mut spawn_pause_deadline: Option<tokio::time::Instant> = None;
+
+                loop {
+                    let current_pause_deadline = spawn_pause_deadline;
+                    let pause_fut = async move {
+                        match current_pause_deadline {
+                            Some(dl) => tokio::time::sleep_until(dl).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    };
+                    tokio::pin!(pause_fut);
+
+                    tokio::select! {
+                        cmd = cmd_rx.recv(), if stop_requested.is_none() => {
+                            let (was_canceled, was_shutdown) = classify_stop_cmd(cmd);
+                            stop_requested = Some((was_canceled, was_shutdown));
+                            let reason = if was_canceled { "operator cancel" } else { "service shutdown" };
+                            let _ = supervisor.send_cancel(reason).await;
+                        }
+                        () = &mut pause_fut, if spawn_pause_deadline.is_some() && !session_sent => {
+                            spawn_pause_deadline = None;
+                            session_sent = true;
+                            let _ = event_tx
+                                .send(WorkerEventEnvelope {
+                                    tracker_id: launch.tracker_id.clone(),
+                                    task_id: launch.task_id.clone(),
+                                    generation: launch.generation,
+                                    event: WorkerEvent::SessionOpened {
+                                        session_id: format!("sup-session-g{}", launch.generation),
+                                        thread_id: Some(format!("sup-thread-g{}", launch.generation)),
+                                    },
+                                })
+                                .await;
+                            emit_telemetry("session_opened", &worktree_path, sup_pid, child_pid, pgid, None);
+                        }
+                        ev = supervisor.next_event() => {
+                            match ev {
+                                Ok(Some(SupervisorEvent::LockAcquired { supervisor_pid })) => {
+                                    sup_pid = Some(supervisor_pid);
+                                }
+                                Ok(Some(SupervisorEvent::LockContended { lock_path })) => {
+                                    let _ = supervisor.wait().await;
+                                    let _ = event_tx
+                                        .send(WorkerEventEnvelope {
+                                            tracker_id: launch.tracker_id,
+                                            task_id: launch.task_id,
+                                            generation: launch.generation,
+                                            event: WorkerEvent::Blocked {
+                                                reason: format!(
+                                                    "execution lock contended at `{}`",
+                                                    lock_path.display()
+                                                ),
+                                                fenced: true,
+                                            },
+                                        })
+                                        .await;
+                                    return;
+                                }
+                                Ok(Some(SupervisorEvent::ChildSpawned {
+                                    supervisor_pid,
+                                    child_pid: cpid,
+                                    pgid: cpgid,
+                                })) => {
+                                    sup_pid = Some(supervisor_pid);
+                                    child_pid = Some(cpid);
+                                    pgid = Some(cpgid);
+                                    emit_telemetry("spawned", &worktree_path, sup_pid, child_pid, pgid, None);
+                                    if let Some(ms) = spec.pause_before_session_ms {
+                                        spawn_pause_deadline =
+                                            Some(tokio::time::Instant::now() + Duration::from_millis(ms));
+                                    } else {
+                                        session_sent = true;
+                                        let _ = event_tx
+                                            .send(WorkerEventEnvelope {
+                                                tracker_id: launch.tracker_id.clone(),
+                                                task_id: launch.task_id.clone(),
+                                                generation: launch.generation,
+                                                event: WorkerEvent::SessionOpened {
+                                                    session_id: format!("sup-session-g{}", launch.generation),
+                                                    thread_id: Some(format!("sup-thread-g{}", launch.generation)),
+                                                },
+                                            })
+                                            .await;
+                                        emit_telemetry("session_opened", &worktree_path, sup_pid, child_pid, pgid, None);
+                                    }
+                                }
+                                Ok(Some(SupervisorEvent::ChildReaped { .. })) => {
+                                    emit_telemetry("child_reaped", &worktree_path, sup_pid, child_pid, pgid, None);
+                                }
+                                Ok(Some(SupervisorEvent::TeardownComplete { receipt })) => {
+                                    emit_telemetry(
+                                        "teardown_complete",
+                                        &worktree_path,
+                                        sup_pid,
+                                        child_pid,
+                                        pgid,
+                                        Some(receipt.receipt_path.clone()),
+                                    );
+                                    final_receipt = Some(receipt);
+                                    break;
+                                }
+                                Ok(Some(SupervisorEvent::TeardownUnconfirmed { reason })) => {
+                                    let _ = supervisor.wait().await;
+                                    let _ = event_tx
+                                        .send(WorkerEventEnvelope {
+                                            tracker_id: launch.tracker_id,
+                                            task_id: launch.task_id,
+                                            generation: launch.generation,
+                                            event: WorkerEvent::Blocked {
+                                                reason,
+                                                fenced: true,
+                                            },
+                                        })
+                                        .await;
+                                    return;
+                                }
+                                Ok(Some(SupervisorEvent::ChildStdout { .. } | SupervisorEvent::ChildStderr { .. })) => {}
+                                Ok(Some(SupervisorEvent::Error { message })) => {
+                                    let _ = supervisor.wait().await;
+                                    let _ = event_tx
+                                        .send(WorkerEventEnvelope {
+                                            tracker_id: launch.tracker_id,
+                                            task_id: launch.task_id,
+                                            generation: launch.generation,
+                                            event: WorkerEvent::Failed {
+                                                error: AgentError::Transient { message },
+                                                teardown_receipt: None,
+                                            },
+                                        })
+                                        .await;
+                                    return;
+                                }
+                                Ok(None) | Err(_) => {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Reap supervisor process itself so zero zombies leak.
+                let _ = supervisor.wait().await;
+
+                if let Some((was_canceled, was_shutdown)) = stop_requested {
+                    let _ = event_tx
+                        .send(WorkerEventEnvelope {
+                            tracker_id: launch.tracker_id,
+                            task_id: launch.task_id,
+                            generation: launch.generation,
+                            event: WorkerEvent::TeardownComplete {
+                                receipt: final_receipt,
+                                was_canceled,
+                                was_shutdown,
+                            },
+                        })
+                        .await;
+                } else if let Some(receipt) = final_receipt {
+                    if let Some(pause_ms) = spec.pause_after_turn_before_commit_ms {
+                        emit_telemetry(
+                            "turn_completed_before_commit",
+                            &worktree_path,
+                            sup_pid,
+                            child_pid,
+                            pgid,
+                            Some(receipt.receipt_path.clone()),
+                        );
+                        tokio::time::sleep(Duration::from_millis(pause_ms)).await;
+                    }
+                    let _ = event_tx
+                        .send(WorkerEventEnvelope {
+                            tracker_id: launch.tracker_id.clone(),
+                            task_id: launch.task_id.clone(),
+                            generation: launch.generation,
+                            event: WorkerEvent::ReadyForVerification {
+                                summary: "supervised fixture completed".to_owned(),
+                                teardown_receipt: Some(receipt),
+                            },
+                        })
+                        .await;
+                    let _ = event_tx
+                        .send(WorkerEventEnvelope {
+                            tracker_id: launch.tracker_id,
+                            task_id: launch.task_id.clone(),
+                            generation: launch.generation,
+                            event: WorkerEvent::VerificationPassed {
+                                worktree_content_digest: format!(
+                                    "supervised-verified-{}-g{}",
+                                    launch.task_id, launch.generation
+                                ),
+                                evidence_path: None,
+                                summary: "supervised fixture passed".to_owned(),
+                            },
+                        })
+                        .await;
+                } else {
+                    // Supervisor died abruptly without TeardownComplete -> fence!
+                    let _ = event_tx
+                        .send(WorkerEventEnvelope {
+                            tracker_id: launch.tracker_id,
+                            task_id: launch.task_id,
+                            generation: launch.generation,
+                            event: WorkerEvent::Blocked {
+                                reason: "supervisor exited without confirmed teardown receipt"
+                                    .to_owned(),
+                                fenced: true,
+                            },
+                        })
+                        .await;
+                }
+            });
+            Ok(())
+        })
+    }
+}
+
+fn classify_stop_cmd(cmd: Option<WorkerCommand>) -> (bool, bool) {
+    match cmd {
+        Some(WorkerCommand::Cancel { .. }) => (true, false),
+        Some(WorkerCommand::Shutdown { .. }) | None => (false, true),
+        Some(WorkerCommand::InterruptTurn { .. }) => (false, false),
+    }
+}
+
+/// Safe in-process test-only `WorkerSpawner` (launches zero external Codex processes).
+#[derive(Debug, Clone)]
+pub struct ScriptedServiceWorker {
+    mode: TestWorkerMode,
+    receipts_dir: PathBuf,
+}
+
+impl ScriptedServiceWorker {
+    pub fn new(mode: TestWorkerMode, receipts_dir: PathBuf) -> Self {
+        Self { mode, receipts_dir }
+    }
+}
+
+impl WorkerSpawner for ScriptedServiceWorker {
+    fn spawn<'a>(
+        &'a self,
+        launch: WorkerLaunch,
+        mut cmd_rx: mpsc::Receiver<WorkerCommand>,
+        event_tx: mpsc::Sender<WorkerEventEnvelope>,
+        _progress_tx: mpsc::Sender<ProgressEvent>,
+    ) -> BoxFuture<'a, Result<(), AgentError>> {
+        let mode = self.mode;
+        let receipts_dir = self.receipts_dir.clone();
+        Box::pin(async move {
+            tokio::spawn(async move {
+                let worktree_path = launch.worktree_path.clone().unwrap_or_else(|| {
+                    receipts_dir
+                        .parent()
+                        .unwrap_or(&receipts_dir)
+                        .join("worktrees")
+                        .join(launch.task_id.as_str())
+                });
+
+                let _ = event_tx
+                    .send(WorkerEventEnvelope {
+                        tracker_id: launch.tracker_id.clone(),
+                        task_id: launch.task_id.clone(),
+                        generation: launch.generation,
+                        event: WorkerEvent::Prepared {
+                            base_commit: launch.base_commit.clone(),
+                            worktree_path: Some(worktree_path.clone()),
+                            worktree_identity: Some(format!(
+                                "test-worker:{}:g{}",
+                                launch.task_id, launch.generation
+                            )),
+                        },
+                    })
+                    .await;
+
+                match mode {
+                    TestWorkerMode::Hold => {
+                        let cmd = cmd_rx.recv().await;
+                        let (was_canceled, was_shutdown) = match cmd {
+                            Some(WorkerCommand::Cancel { .. }) => (true, false),
+                            Some(WorkerCommand::Shutdown { .. }) | None => (false, true),
+                            Some(WorkerCommand::InterruptTurn { .. }) => (false, false),
+                        };
+                        let receipt = TeardownReceipt {
+                            task_id: launch.task_id.clone(),
+                            generation: launch.generation,
+                            worktree_path,
+                            confirmed_at: Utc::now(),
+                            exit_status: Some(0),
+                            signal: None,
+                            group_disappeared: true,
+                            receipt_path: receipts_dir
+                                .join(format!("{}-g{}.json", launch.task_id, launch.generation)),
+                            receipt_sha256: None,
+                        };
+                        let _ = event_tx
+                            .send(WorkerEventEnvelope {
+                                tracker_id: launch.tracker_id,
+                                task_id: launch.task_id,
+                                generation: launch.generation,
+                                event: WorkerEvent::TeardownComplete {
+                                    receipt: Some(receipt),
+                                    was_canceled,
+                                    was_shutdown,
+                                },
+                            })
+                            .await;
+                    }
+                    TestWorkerMode::CompleteReview => {
+                        let receipt = TeardownReceipt {
+                            task_id: launch.task_id.clone(),
+                            generation: launch.generation,
+                            worktree_path: worktree_path.clone(),
+                            confirmed_at: Utc::now(),
+                            exit_status: Some(0),
+                            signal: None,
+                            group_disappeared: true,
+                            receipt_path: receipts_dir
+                                .join(format!("{}-g{}.json", launch.task_id, launch.generation)),
+                            receipt_sha256: None,
+                        };
+                        let _ = event_tx
+                            .send(WorkerEventEnvelope {
+                                tracker_id: launch.tracker_id.clone(),
+                                task_id: launch.task_id.clone(),
+                                generation: launch.generation,
+                                event: WorkerEvent::ReadyForVerification {
+                                    summary: "test worker ready for verification".to_owned(),
+                                    teardown_receipt: Some(receipt),
+                                },
+                            })
+                            .await;
+                        let _ = event_tx
+                            .send(WorkerEventEnvelope {
+                                tracker_id: launch.tracker_id,
+                                task_id: launch.task_id.clone(),
+                                generation: launch.generation,
+                                event: WorkerEvent::VerificationPassed {
+                                    worktree_content_digest: format!(
+                                        "test-verified-{}-g{}",
+                                        launch.task_id, launch.generation
+                                    ),
+                                    evidence_path: None,
+                                    summary: "test worker verification passed".to_owned(),
+                                },
+                            })
+                            .await;
+                    }
+                    TestWorkerMode::FailTransient | TestWorkerMode::SupervisedFixture => {
+                        let _ = event_tx
+                            .send(WorkerEventEnvelope {
+                                tracker_id: launch.tracker_id,
+                                task_id: launch.task_id,
+                                generation: launch.generation,
+                                event: WorkerEvent::Failed {
+                                    error: AgentError::Transient {
+                                        message: "scripted transient test failure".to_owned(),
+                                    },
+                                    teardown_receipt: None,
+                                },
+                            })
+                            .await;
+                    }
+                }
+            });
+            Ok(())
+        })
+    }
+}
+
+#[derive(Clone)]
+struct ServiceContext {
+    workflow: Arc<Workflow>,
+    supervisor_bin: PathBuf,
+    is_autonomous: bool,
+    logger: Arc<RotatingLogWriter>,
+}
+
+/// Runs the foreground Symphony service:
+/// 1. Acquires the exclusive OS project lock BEFORE binding socket or dispatching work.
+/// 2. Validates the startup workflow snapshot.
+/// 3. Opens the shared SQLite DB, journal, and local tracker.
+/// 4. Binds the private Unix control socket (`0o600`).
+/// 5. Runs the deterministic scheduler loop, socket RPC handler, and SIGINT/SIGTERM handler.
+pub async fn run_service(
+    paths: ProjectPaths,
+    workflow_path: PathBuf,
+    worker_mode: Option<TestWorkerMode>,
+    fixture_spec_path: Option<PathBuf>,
+) -> Result<()> {
+    paths.ensure_dirs()?;
+
+    // 1. Acquire exclusive OS project lock BEFORE binding socket or launching any worker.
+    let Some(_project_lock) = ProjectLock::try_acquire(&paths.lock_path)? else {
+        bail!(
+            "another symphony service already holds the project lock `{}`; refusing to start competing scheduler",
+            paths.lock_path.display()
+        );
+    };
+
+    // 2. Validate workflow snapshot before dispatch.
+    let workflow = Arc::new(
+        Workflow::load(&workflow_path)
+            .with_context(|| format!("failed to load workflow `{}`", workflow_path.display()))?,
+    );
+    anyhow::ensure!(
+        workflow.config.tracker.kind == phase1_tracker_kind(),
+        "tracker kind `{}` is not supported by symphony-trackers",
+        workflow.config.tracker.kind
+    );
+    anyhow::ensure!(
+        workflow.config.codex.profile.as_str() == phase1_required_profile(),
+        "codex profile `{}` does not match required profile `{}`",
+        workflow.config.codex.profile,
+        phase1_required_profile()
+    );
+
+    // 3. Open shared SQLite DB, journal, and local tracker.
+    let db = ProjectDb::open(&paths.db_path).with_context(|| {
+        format!(
+            "failed to open project database `{}`",
+            paths.db_path.display()
+        )
+    })?;
+    let journal = Journal::new(db.clone()).context("failed to initialize runtime journal")?;
+    let tracker = Arc::new(LocalTracker::new(db).context("failed to initialize local tracker")?);
+    let logger = Arc::new(RotatingLogWriter::new(
+        paths.project_id.clone(),
+        paths.logs_dir.clone(),
+    ));
+    let supervisor_bin = std::env::current_exe()
+        .context("failed to resolve current symphony executable for supervisor")?;
+
+    // 4. Only the lock holder may remove a stale socket and bind the private control socket.
+    if paths.socket_path.exists() {
+        let _ = fs::remove_file(&paths.socket_path);
+    }
+    let listener = UnixListener::bind(&paths.socket_path).with_context(|| {
+        format!(
+            "failed to bind private control socket `{}`",
+            paths.socket_path.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        fs::set_permissions(&paths.socket_path, fs::Permissions::from_mode(0o600)).with_context(
+            || {
+                format!(
+                    "failed to set 0o600 permissions on `{}`",
+                    paths.socket_path.display()
+                )
+            },
+        )?;
+    }
+
+    // 5. Start scheduler actor with disk-lock + durable-receipt startup recovery.
+    let recovery_paths = RecoveryPaths::new(paths.locks_dir.clone(), paths.receipts_dir.clone());
+    let (handle, scheduler_task) = match worker_mode {
+        None => {
+            let repo_dir = resolve_service_repo_dir(&workflow_path)?;
+            let spawner = Arc::new(AutonomousWorker::new(
+                workflow.clone(),
+                repo_dir,
+                supervisor_bin.clone(),
+                paths.locks_dir.clone(),
+                paths.receipts_dir.clone(),
+                paths.evidence_dir.clone(),
+                tracker.clone(),
+                journal.clone(),
+                logger.clone(),
+            ));
+            let (scheduler, handle) = Scheduler::new(
+                workflow.config.clone(),
+                workflow.digest.clone(),
+                tracker.clone(),
+                journal.clone(),
+                spawner,
+            );
+            let scheduler = scheduler.with_recovery_paths(recovery_paths);
+            (handle, tokio::spawn(scheduler.run()))
+        }
+        Some(TestWorkerMode::SupervisedFixture) => {
+            let spec_path = fixture_spec_path.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "--fixture-spec <PATH> is required when --test-worker=supervised-fixture"
+                )
+            })?;
+            let raw = fs::read_to_string(&spec_path).with_context(|| {
+                format!("failed to read fixture spec `{}`", spec_path.display())
+            })?;
+            let fixture_spec: SupervisedFixtureSpec =
+                serde_json::from_str(&raw).with_context(|| {
+                    format!("failed to parse fixture spec `{}`", spec_path.display())
+                })?;
+            let spawner = Arc::new(SupervisedFixtureWorker::new(
+                fixture_spec,
+                supervisor_bin.clone(),
+                workflow.config.workspace.root.clone(),
+                workflow.config.workspace.base_ref.clone(),
+                paths.locks_dir.clone(),
+                paths.receipts_dir.clone(),
+                journal.clone(),
+            ));
+            let (scheduler, handle) = Scheduler::new(
+                workflow.config.clone(),
+                workflow.digest.clone(),
+                tracker.clone(),
+                journal.clone(),
+                spawner,
+            );
+            let scheduler = scheduler.with_recovery_paths(recovery_paths);
+            (handle, tokio::spawn(scheduler.run()))
+        }
+        Some(mode) => {
+            let spawner = Arc::new(ScriptedServiceWorker::new(mode, paths.receipts_dir.clone()));
+            let (scheduler, handle) = Scheduler::new(
+                workflow.config.clone(),
+                workflow.digest.clone(),
+                tracker.clone(),
+                journal.clone(),
+                spawner,
+            );
+            let scheduler = scheduler.with_recovery_paths(recovery_paths);
+            (handle, tokio::spawn(scheduler.run()))
+        }
+    };
+
+    let svc_ctx = ServiceContext {
+        workflow: workflow.clone(),
+        supervisor_bin,
+        is_autonomous: worker_mode.is_none(),
+        logger: logger.clone(),
+    };
+
+    logger.write_event(
+        None,
+        None,
+        None,
+        None,
+        "info",
+        "service_started",
+        &format!(
+            "symphony service started (autonomous={}, workflow_digest={})",
+            svc_ctx.is_autonomous, workflow.digest
+        ),
+    );
+
+    info!(
+        project_id = %paths.project_id,
+        state_dir = %paths.state_dir.display(),
+        socket = %paths.socket_path.display(),
+        workflow_digest = %workflow.digest,
+        "symphony service started"
+    );
+
+    let (stop_tx, mut stop_rx) = mpsc::channel::<String>(4);
+
+    // Handle SIGINT and SIGTERM through the exact same graceful shutdown path as `stop`.
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("failed to install SIGTERM handler")?;
+
+    let shutdown_reason = loop {
+        tokio::select! {
+            accept_res = listener.accept() => {
+                match accept_res {
+                    Ok((stream, _addr)) => {
+                        let tracker = tracker.clone();
+                        let journal = journal.clone();
+                        let handle = handle.clone();
+                        let paths = paths.clone();
+                        let svc_ctx = svc_ctx.clone();
+                        let stop_tx = stop_tx.clone();
+                        tokio::spawn(async move {
+                            if let Err(err) = handle_ipc_connection(
+                                stream,
+                                paths,
+                                tracker,
+                                journal,
+                                handle,
+                                svc_ctx,
+                                stop_tx,
+                            )
+                            .await
+                            {
+                                warn!(error = %err, "IPC connection handler error");
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        error!(error = %err, "Unix socket accept failed");
+                    }
+                }
+            }
+            Some(reason) = stop_rx.recv() => {
+                break reason;
+            }
+            _ = tokio::signal::ctrl_c() => {
+                break "SIGINT".to_owned();
+            }
+            _ = async {
+                #[cfg(unix)]
+                {
+                    let _ = sigterm.recv().await;
+                }
+                #[cfg(not(unix))]
+                {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                break "SIGTERM".to_owned();
+            }
+        }
+    };
+
+    info!(reason = %shutdown_reason, "symphony service shutting down");
+    logger.write_event(
+        None,
+        None,
+        None,
+        None,
+        "info",
+        "service_stopping",
+        &format!("symphony service shutting down: {shutdown_reason}"),
+    );
+
+    // Ensure scheduler shuts down cleanly if triggered by signal rather than IPC Stop.
+    let _ = handle.shutdown(shutdown_reason).await;
+    let _ = scheduler_task.await;
+
+    // Remove control socket before releasing lock; NEVER unlink `project.lock`.
+    let _ = fs::remove_file(&paths.socket_path);
+    Ok(())
+}
+
+fn resolve_service_repo_dir(workflow_path: &Path) -> Result<PathBuf> {
+    let cwd = std::env::current_dir().context("failed to read current working directory")?;
+    if is_git_dir_candidate(&cwd) {
+        return Ok(cwd);
+    }
+    if let Some(parent) = workflow_path.parent()
+        && !parent.as_os_str().is_empty()
+        && is_git_dir_candidate(parent)
+    {
+        return Ok(parent.to_path_buf());
+    }
+    Ok(cwd)
+}
+
+fn is_git_dir_candidate(dir: &Path) -> bool {
+    std::process::Command::new("/usr/bin/git")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-C",
+        ])
+        .arg(dir)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+async fn handle_ipc_connection(
+    stream: UnixStream,
+    paths: ProjectPaths,
+    tracker: Arc<LocalTracker>,
+    journal: Journal,
+    handle: SchedulerHandle,
+    svc_ctx: ServiceContext,
+    stop_tx: mpsc::Sender<String>,
+) -> Result<()> {
+    let (reader, mut writer) = stream.into_split();
+    let mut line = String::new();
+    let mut buf_reader = BufReader::new(reader);
+    let n = buf_reader.read_line(&mut line).await?;
+    if n == 0 {
+        return Ok(());
+    }
+
+    let req: IpcRequest = match serde_json::from_str(&line) {
+        Ok(r) => r,
+        Err(err) => {
+            let resp = IpcResponse::err("invalid_request", false, err.to_string());
+            write_response(&mut writer, &resp).await?;
+            return Ok(());
+        }
+    };
+
+    let (resp, trigger_stop) =
+        dispatch_ipc(req, &paths, &tracker, &journal, &handle, &svc_ctx).await;
+    write_response(&mut writer, &resp).await?;
+    if let Some(reason) = trigger_stop {
+        let _ = stop_tx.send(reason).await;
+    }
+    Ok(())
+}
+
+async fn write_response(
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    resp: &IpcResponse,
+) -> Result<()> {
+    let mut encoded = serde_json::to_string(resp)?;
+    encoded.push('\n');
+    writer.write_all(encoded.as_bytes()).await?;
+    writer.shutdown().await?;
+    Ok(())
+}
+
+async fn dispatch_ipc(
+    req: IpcRequest,
+    paths: &ProjectPaths,
+    tracker: &Arc<LocalTracker>,
+    journal: &Journal,
+    handle: &SchedulerHandle,
+    svc_ctx: &ServiceContext,
+) -> (IpcResponse, Option<String>) {
+    match req {
+        IpcRequest::Status => match handle.status().await {
+            Ok(sched_status) => {
+                let views = build_task_views_live(tracker, journal, None).await;
+                match views {
+                    Ok(views) => {
+                        let status = build_live_status_view(
+                            paths.project_id.clone(),
+                            paths.state_dir.to_string_lossy().into_owned(),
+                            sched_status,
+                            &views,
+                        );
+                        (IpcResponse::ok(&status), None)
+                    }
+                    Err(err) => (IpcResponse::err("read_error", false, err), None),
+                }
+            }
+            Err(err) => (IpcResponse::err("scheduler_error", true, err), None),
+        },
+        IpcRequest::Stop { reason } => match handle.shutdown(reason.clone()).await {
+            Ok(report) => (IpcResponse::ok(&report), Some(reason)),
+            Err(err) => (IpcResponse::err("shutdown_error", false, err), Some(reason)),
+        },
+        IpcRequest::TaskAdd { input } => match tracker.add_task(input).await {
+            Ok(outcome) => {
+                let _ = handle.trigger_tick().await;
+                let view = TaskAddView {
+                    service_running: true,
+                    replayed: outcome.replayed,
+                    task: outcome.task,
+                };
+                (IpcResponse::ok(&view), None)
+            }
+            Err(err) => (tracker_err_to_ipc(err), None),
+        },
+        IpcRequest::TaskList { state } => {
+            match build_task_views_live(tracker, journal, state).await {
+                Ok(tasks) => {
+                    let view = TaskListView {
+                        service_running: true,
+                        snapshot_mode: SNAPSHOT_MODE_LIVE.to_owned(),
+                        tasks,
+                    };
+                    (IpcResponse::ok(&view), None)
+                }
+                Err(err) => (IpcResponse::err("read_error", false, err), None),
+            }
+        }
+        IpcRequest::TaskShow { reference } => match tracker.get_task(&reference).await {
+            Ok(task) => {
+                let jrec = journal
+                    .get_task(tracker.tracker_id(), &task.id)
+                    .await
+                    .ok()
+                    .flatten();
+                let view = TaskView::from_parts(true, task, jrec);
+                (IpcResponse::ok(&view), None)
+            }
+            Err(err) => (tracker_err_to_ipc(err), None),
+        },
+        IpcRequest::TaskPriority {
+            reference,
+            priority,
+            expected_revision,
+        } => match tracker
+            .set_priority(&reference, priority, expected_revision)
+            .await
+        {
+            Ok(task) => {
+                let _ = handle.trigger_tick().await;
+                let jrec = journal
+                    .get_task(tracker.tracker_id(), &task.id)
+                    .await
+                    .ok()
+                    .flatten();
+                let view = TaskView::from_parts(true, task, jrec);
+                (IpcResponse::ok(&view), None)
+            }
+            Err(err) => (tracker_err_to_ipc(err), None),
+        },
+        IpcRequest::TaskCancel { reference, reason } => {
+            match tracker.resolve_task_id(&reference).await {
+                Ok(task_id) => match handle.cancel_task(task_id.clone(), reason).await {
+                    Ok(_outcome) => match tracker.get_task(task_id.as_str()).await {
+                        Ok(task) => {
+                            let jrec = journal
+                                .get_task(tracker.tracker_id(), &task.id)
+                                .await
+                                .ok()
+                                .flatten();
+                            let view = TaskView::from_parts(true, task, jrec);
+                            (IpcResponse::ok(&view), None)
+                        }
+                        Err(err) => (tracker_err_to_ipc(err), None),
+                    },
+                    Err(err) => (journal_err_to_ipc(err), None),
+                },
+                Err(err) => (tracker_err_to_ipc(err), None),
+            }
+        }
+        IpcRequest::TaskRetry {
+            reference,
+            changes,
+            add_turns,
+            add_seconds,
+            add_tokens,
+            expected_revision,
+        } => match tracker.resolve_task_id(&reference).await {
+            Ok(task_id) => {
+                let req = OperatorRetryRequest {
+                    changes: changes.map(|c| redact_and_bound(&c, MAX_FEEDBACK_BYTES)),
+                    add_turns,
+                    add_seconds,
+                    add_tokens,
+                    expected_revision,
+                    teardown_proof_verified: false,
+                };
+                match handle.retry_task(task_id.clone(), req).await {
+                    Ok((jrec, _new_rev)) => {
+                        let _ = handle.trigger_tick().await;
+                        match tracker.get_task(task_id.as_str()).await {
+                            Ok(task) => {
+                                let view = TaskView::from_parts(true, task, Some(jrec));
+                                (IpcResponse::ok(&view), None)
+                            }
+                            Err(err) => (tracker_err_to_ipc(err), None),
+                        }
+                    }
+                    Err(err) => (journal_err_to_ipc(err), None),
+                }
+            }
+            Err(err) => (tracker_err_to_ipc(err), None),
+        },
+        IpcRequest::TaskVerify { reference } => match tracker.resolve_task_id(&reference).await {
+            Ok(task_id) => match handle.verify_task(task_id.clone()).await {
+                Ok(jrec) => {
+                    if !svc_ctx.is_autonomous {
+                        return match tracker.get_task(task_id.as_str()).await {
+                            Ok(task) => {
+                                let view = TaskView::from_parts(true, task, Some(jrec));
+                                (IpcResponse::ok(&view), None)
+                            }
+                            Err(err) => (tracker_err_to_ipc(err), None),
+                        };
+                    }
+                    let verify_resp =
+                        run_operator_verify(paths, tracker, journal, svc_ctx, &task_id, &jrec)
+                            .await;
+                    (verify_resp, None)
+                }
+                Err(err) => (journal_err_to_ipc(err), None),
+            },
+            Err(err) => (tracker_err_to_ipc(err), None),
+        },
+        IpcRequest::TaskDone {
+            reference,
+            expected_revision,
+        } => match tracker.resolve_task_id(&reference).await {
+            Ok(task_id) => {
+                // Revalidate worktree content_digest against the latest passing verification record.
+                if let Ok(Some(jrec)) = journal.get_task(tracker.tracker_id(), &task_id).await
+                    && let (Some(identity), Some(expected_digest)) = (
+                        jrec.worktree_identity.as_deref(),
+                        jrec.verified_content_digest.as_deref(),
+                    )
+                    && WorktreeRecord::from_identity_string(identity).is_ok()
+                    && let Err(err) = revalidate_worktree_digest(identity, expected_digest)
+                {
+                    return (
+                        IpcResponse::err("worktree_changed", false, err.to_string()),
+                        None,
+                    );
+                }
+                match handle.mark_done(task_id.clone(), expected_revision).await {
+                    Ok((jrec, _rev)) => {
+                        let _ = handle.trigger_tick().await;
+                        match tracker.get_task(task_id.as_str()).await {
+                            Ok(task) => {
+                                let view = TaskView::from_parts(true, task, Some(jrec));
+                                (IpcResponse::ok(&view), None)
+                            }
+                            Err(err) => (tracker_err_to_ipc(err), None),
+                        }
+                    }
+                    Err(err) => (journal_err_to_ipc(err), None),
+                }
+            }
+            Err(err) => (tracker_err_to_ipc(err), None),
+        },
+        IpcRequest::Logs { reference, limit } => match tracker.get_task(&reference).await {
+            Ok(task) => match journal
+                .list_events(tracker.tracker_id(), &task.id, limit)
+                .await
+            {
+                Ok(mut events) => {
+                    for ev in &mut events {
+                        ev.message = redact_secrets(&ev.message);
+                    }
+                    let view = LogsView {
+                        service_running: true,
+                        snapshot_mode: SNAPSHOT_MODE_LIVE.to_owned(),
+                        task_id: task.id.as_str().to_owned(),
+                        identifier: task.identifier,
+                        events,
+                    };
+                    (IpcResponse::ok(&view), None)
+                }
+                Err(err) => (journal_err_to_ipc(err), None),
+            },
+            Err(err) => (tracker_err_to_ipc(err), None),
+        },
+    }
+}
+
+async fn run_operator_verify(
+    paths: &ProjectPaths,
+    tracker: &Arc<LocalTracker>,
+    journal: &Journal,
+    svc_ctx: &ServiceContext,
+    task_id: &symphony_core::TaskId,
+    jrec: &symphony_core::JournalTaskRecord,
+) -> IpcResponse {
+    let start = std::time::Instant::now();
+    let task = match tracker.get_task(task_id.as_str()).await {
+        Ok(t) => t,
+        Err(err) => return tracker_err_to_ipc(err),
+    };
+    let Some(identity) = jrec.worktree_identity.as_deref() else {
+        let reason = "cannot verify task without a registered worktree".to_owned();
+        let _ = journal
+            .complete_operator_verify_failed(
+                tracker.tracker_id(),
+                task_id,
+                None,
+                reason.clone(),
+                start.elapsed().as_millis() as u64,
+                Utc::now(),
+            )
+            .await;
+        return IpcResponse::err("verification_error", false, reason);
+    };
+    let record = match WorktreeRecord::from_identity_string(identity) {
+        Ok(r) => r,
+        Err(err) => {
+            let reason = format!("invalid registered worktree identity: {err}");
+            let _ = journal
+                .complete_operator_verify_failed(
+                    tracker.tracker_id(),
+                    task_id,
+                    None,
+                    reason.clone(),
+                    start.elapsed().as_millis() as u64,
+                    Utc::now(),
+                )
+                .await;
+            return IpcResponse::err("verification_error", false, reason);
+        }
+    };
+    let manager = match WorktreeManager::new(&record.git_common_dir, &record.workspace_root) {
+        Ok(m) => m,
+        Err(err) => {
+            let reason = format!("worktree manager init failed: {err}");
+            let _ = journal
+                .complete_operator_verify_failed(
+                    tracker.tracker_id(),
+                    task_id,
+                    None,
+                    reason.clone(),
+                    start.elapsed().as_millis() as u64,
+                    Utc::now(),
+                )
+                .await;
+            return IpcResponse::err("verification_error", false, reason);
+        }
+    };
+    if let Err(err) = manager.revalidate_worktree(&record) {
+        let reason = format!("worktree revalidation failed: {err}");
+        let _ = journal
+            .complete_operator_verify_failed(
+                tracker.tracker_id(),
+                task_id,
+                None,
+                reason.clone(),
+                start.elapsed().as_millis() as u64,
+                Utc::now(),
+            )
+            .await;
+        return IpcResponse::err("verification_error", false, reason);
+    }
+
+    svc_ctx.logger.write_event(
+        Some(task_id.as_str()),
+        Some(jrec.current_generation),
+        None,
+        None,
+        "info",
+        "operator_verify_started",
+        "running configured verification commands without starting Codex",
+    );
+
+    let outcome = run_verification_suite(
+        &svc_ctx.supervisor_bin,
+        &paths.locks_dir,
+        &paths.receipts_dir,
+        task_id,
+        jrec.current_generation,
+        &record.worktree_path,
+        &svc_ctx.workflow.config.verification.commands,
+        svc_ctx.workflow.config.verification.timeout_seconds,
+        None,
+        None,
+    )
+    .await;
+
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+    let results = match outcome {
+        VerificationRunOutcome::Completed { results } => results,
+        VerificationRunOutcome::Stopped { .. } => {
+            let reason = "operator verification interrupted".to_owned();
+            let _ = journal
+                .complete_operator_verify_failed(
+                    tracker.tracker_id(),
+                    task_id,
+                    None,
+                    reason.clone(),
+                    elapsed_ms,
+                    Utc::now(),
+                )
+                .await;
+            return IpcResponse::err("verification_interrupted", true, reason);
+        }
+        VerificationRunOutcome::Error(reason) => {
+            let _ = journal
+                .complete_operator_verify_failed(
+                    tracker.tracker_id(),
+                    task_id,
+                    None,
+                    reason.clone(),
+                    elapsed_ms,
+                    Utc::now(),
+                )
+                .await;
+            return IpcResponse::err("verification_error", false, reason);
+        }
+    };
+
+    let all_passed = results.iter().all(|r| r.passed);
+    let inspection = match manager.inspect_worktree(&record) {
+        Ok(ins) => ins,
+        Err(err) => {
+            let reason = format!("worktree inspection failed: {err}");
+            let _ = journal
+                .complete_operator_verify_failed(
+                    tracker.tracker_id(),
+                    task_id,
+                    None,
+                    reason.clone(),
+                    elapsed_ms,
+                    Utc::now(),
+                )
+                .await;
+            return IpcResponse::err("verification_error", false, reason);
+        }
+    };
+
+    let review_record = ReviewRecord::from_inspection(
+        task_id.as_str().to_owned(),
+        task.identifier.clone(),
+        jrec.current_generation,
+        all_passed,
+        "operator_verify",
+        record.worktree_path.clone(),
+        &inspection,
+        results.clone(),
+        None,
+    );
+    let evidence_path = review_record.write_durable(&paths.evidence_dir).ok();
+
+    let updated_jrec = if all_passed {
+        svc_ctx.logger.write_event(
+            Some(task_id.as_str()),
+            Some(jrec.current_generation),
+            None,
+            None,
+            "info",
+            "operator_verify_passed",
+            &format!(
+                "operator verification passed; fresh digest={}",
+                inspection.content_digest
+            ),
+        );
+        journal
+            .complete_operator_verify_passed(
+                tracker.tracker_id(),
+                task_id,
+                inspection.content_digest,
+                evidence_path,
+                "operator verification passed".to_owned(),
+                elapsed_ms,
+                Utc::now(),
+            )
+            .await
+    } else {
+        let failed = results
+            .iter()
+            .find(|r| !r.passed)
+            .expect("at least one failed command");
+        let feedback = format_verification_feedback(failed);
+        svc_ctx.logger.write_event(
+            Some(task_id.as_str()),
+            Some(jrec.current_generation),
+            None,
+            None,
+            "warn",
+            "operator_verify_failed",
+            &format!(
+                "operator verification failed ({:?}, exit={:?})",
+                failed.argv, failed.exit_status
+            ),
+        );
+        journal
+            .complete_operator_verify_failed(
+                tracker.tracker_id(),
+                task_id,
+                evidence_path,
+                feedback,
+                elapsed_ms,
+                Utc::now(),
+            )
+            .await
+    };
+
+    match updated_jrec {
+        Ok(rec) => {
+            let view = TaskView::from_parts(true, task, Some(rec));
+            IpcResponse::ok(&view)
+        }
+        Err(err) => journal_err_to_ipc(err),
+    }
+}
+
+async fn build_task_views_live(
+    tracker: &Arc<LocalTracker>,
+    journal: &Journal,
+    state_filter: Option<symphony_core::TrackerState>,
+) -> std::result::Result<Vec<TaskView>, String> {
+    let tasks = match state_filter {
+        Some(st) => tracker.by_states(&[st]).await,
+        None => tracker.list_all().await,
+    }
+    .map_err(|e| e.to_string())?;
+    let jrows = journal
+        .list_tasks(tracker.tracker_id())
+        .await
+        .map_err(|e| e.to_string())?;
+    let jmap: HashMap<_, _> = jrows.into_iter().map(|r| (r.task_id.clone(), r)).collect();
+    Ok(tasks
+        .into_iter()
+        .map(|task| {
+            let jrec = jmap.get(&task.id).cloned();
+            TaskView::from_parts(true, task, jrec)
+        })
+        .collect())
+}
+
+fn tracker_err_to_ipc(err: symphony_core::TrackerError) -> IpcResponse {
+    use symphony_core::TrackerError;
+    let code = match &err {
+        TrackerError::NotFound { .. } => "not_found",
+        TrackerError::IdempotencyConflict { .. } => "idempotency_conflict",
+        TrackerError::InvalidPriority { .. } => "invalid_priority",
+        TrackerError::MissingDependency { .. } => "missing_dependency",
+        TrackerError::DependencyCycle { .. } => "dependency_cycle",
+        TrackerError::InvalidTransition { .. } => "invalid_transition",
+        TrackerError::StaleRevision { .. } => "stale_revision",
+        TrackerError::InvalidInput { .. } => "invalid_input",
+        TrackerError::NotDispatchable { .. } => "not_dispatchable",
+        TrackerError::Unavailable { .. } => "unavailable",
+        TrackerError::Db(_) => "db_error",
+    };
+    IpcResponse::err(
+        code,
+        matches!(err, TrackerError::Unavailable { .. }),
+        err.to_string(),
+    )
+}
+
+fn journal_err_to_ipc(err: symphony_core::JournalError) -> IpcResponse {
+    use symphony_core::JournalError;
+    let code = match &err {
+        JournalError::NotAdmissible { .. } => "not_admissible",
+        JournalError::AlreadyClaimed { .. } => "already_claimed",
+        JournalError::Fenced { .. } => "fenced",
+        JournalError::StaleGeneration { .. } => "stale_generation",
+        JournalError::BudgetExhausted { .. } => "budget_exhausted",
+        JournalError::InvalidTransition { .. } => "invalid_transition",
+        JournalError::StaleRevision { .. } => "stale_revision",
+        JournalError::Tracker(te) => return tracker_err_to_ipc(te.clone()),
+        JournalError::Db(_) | JournalError::Sqlite(_) | JournalError::CorruptState { .. } => {
+            "journal_error"
+        }
+    };
+    IpcResponse::err(code, false, err.to_string())
+}

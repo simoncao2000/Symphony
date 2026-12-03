@@ -1,0 +1,336 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::sync::mpsc;
+
+use crate::domain::{Attempt, TaskId, TrackerId, WorkflowDigest};
+use crate::policy::{AuthorizedExecution, Availability};
+use crate::tracker::{BoxFuture, Task};
+
+/// Categorized agent/provider error boundary consumed by the scheduler.
+#[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AgentError {
+    #[error("transient agent error: {message}")]
+    Transient { message: String },
+
+    #[error("provider rate limited: {message}")]
+    RateLimited {
+        reset_at: Option<DateTime<Utc>>,
+        message: String,
+    },
+
+    #[error("provider authentication error: {message}")]
+    Authentication { message: String },
+
+    #[error("unsupported provider capability or configuration: {message}")]
+    Unsupported { message: String },
+
+    #[error("permission denied: {message}")]
+    PermissionDenied { message: String },
+
+    #[error("protocol mismatch: {message}")]
+    ProtocolMismatch { message: String },
+
+    #[error("permanent task error: {message}")]
+    Permanent { message: String },
+}
+
+/// Validated final-result decision reported by an agent turn via `outputSchema`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinalResultStatus {
+    Continue,
+    ReadyForReview,
+    Blocked,
+}
+
+/// Validated structured final result emitted on turn completion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinalResult {
+    pub status: FinalResultStatus,
+    pub summary: String,
+}
+
+/// Outcome of a single agent turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum TurnOutcome {
+    Completed { final_result: FinalResult },
+    Interrupted { reason: String },
+    Failed { error: AgentError },
+}
+
+/// Cumulative token usage snapshot reported by a provider thread event.
+///
+/// `None` fields explicitly preserve unknown usage rather than fabricating zeros.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct UsageSnapshot {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+}
+
+/// Durable per-thread cumulative high-water mark persisted by the journal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadUsage {
+    pub thread_id: String,
+    pub high_water_input_tokens: u64,
+    pub high_water_output_tokens: u64,
+    pub high_water_total_tokens: u64,
+    pub last_reported_total_tokens: Option<u64>,
+    pub reset_anomaly_detected: bool,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Aggregated task-wide usage derived from monotonic per-thread deltas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct UsageCoverage {
+    pub known_input_tokens: u64,
+    pub known_output_tokens: u64,
+    pub known_total_tokens: u64,
+    pub has_unknown_usage: bool,
+    pub reset_anomaly_detected: bool,
+}
+
+/// Inputs needed to open an agent session for a claimed attempt generation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunContext {
+    pub tracker_id: TrackerId,
+    pub task_id: TaskId,
+    pub identifier: String,
+    pub generation: u64,
+    pub attempt: Attempt,
+    pub worktree_path: PathBuf,
+    pub base_commit: Option<String>,
+    pub workflow_digest: WorkflowDigest,
+    pub execution: AuthorizedExecution,
+}
+
+/// Prompt payload for a single turn inside an active session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TurnInput {
+    Initial {
+        prompt: String,
+        controller_feedback: Option<String>,
+    },
+    Continuation {
+        guidance: String,
+    },
+}
+
+/// Durable teardown receipt emitted by the worker supervisor (Milestone C)
+/// only after confirmed termination of the owned process group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TeardownReceipt {
+    pub task_id: TaskId,
+    pub generation: u64,
+    pub worktree_path: PathBuf,
+    pub confirmed_at: DateTime<Utc>,
+    pub exit_status: Option<i32>,
+    pub signal: Option<i32>,
+    pub group_disappeared: bool,
+    pub receipt_path: PathBuf,
+    pub receipt_sha256: Option<String>,
+}
+
+/// Lossless control commands sent from the scheduler to an active attempt worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerCommand {
+    Cancel { reason: String },
+    Shutdown { reason: String },
+    InterruptTurn { reason: String },
+}
+
+/// Generation-tagged lossless event envelope returned by an attempt worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerEventEnvelope {
+    pub tracker_id: TrackerId,
+    pub task_id: TaskId,
+    pub generation: u64,
+    pub event: WorkerEvent,
+}
+
+/// Lossless lifecycle/control events delivered from an attempt worker to the scheduler.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum WorkerEvent {
+    Prepared {
+        base_commit: Option<String>,
+        worktree_path: Option<PathBuf>,
+        worktree_identity: Option<String>,
+    },
+    SessionOpened {
+        session_id: String,
+        thread_id: Option<String>,
+    },
+    TurnStarted {
+        turn_id: String,
+        thread_id: Option<String>,
+    },
+    UsageUpdated {
+        thread_id: String,
+        snapshot: UsageSnapshot,
+    },
+    TurnCompleted {
+        turn_id: String,
+        outcome: TurnOutcome,
+    },
+    /// Clean session completion while task work continues; triggers a 1-second recheck
+    /// and charges zero failure retries.
+    SessionRecheckRequested { summary: String },
+    /// Worker completed agent execution and confirmed process-group teardown;
+    /// ready to enter `Verifying`.
+    ReadyForVerification {
+        summary: String,
+        teardown_receipt: Option<TeardownReceipt>,
+    },
+    /// All required verification commands passed.
+    VerificationPassed {
+        worktree_content_digest: String,
+        evidence_path: Option<PathBuf>,
+        summary: String,
+    },
+    /// One or more verification commands failed.
+    VerificationFailed {
+        command: Vec<String>,
+        exit_status: Option<i32>,
+        feedback: String,
+    },
+    /// Worker reached a durable operator block (approval/input/blocked/ambiguous ownership).
+    Blocked { reason: String, fenced: bool },
+    /// Worker exhausted a task-wide turn, execution-time, or advisory token allowance.
+    BudgetExhausted {
+        reason: String,
+        teardown_receipt: Option<TeardownReceipt>,
+    },
+    /// Provider reported an active rate-limit window during execution.
+    RateLimitUpdated {
+        reset_at: Option<DateTime<Utc>>,
+        detail: String,
+    },
+    /// Worker failed with a categorized `AgentError`.
+    Failed {
+        error: AgentError,
+        teardown_receipt: Option<TeardownReceipt>,
+    },
+    /// Worker completed teardown after cancellation or service shutdown.
+    TeardownComplete {
+        receipt: Option<TeardownReceipt>,
+        was_canceled: bool,
+        was_shutdown: bool,
+    },
+}
+
+/// Coalescible progress output sent on a separate bounded channel so heavy output
+/// can never block cancellation or terminal worker events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgressEvent {
+    pub tracker_id: TrackerId,
+    pub task_id: TaskId,
+    pub generation: u64,
+    pub timestamp: DateTime<Utc>,
+    pub message: String,
+}
+
+/// Parameters passed by the scheduler to launch one attempt generation.
+#[derive(Debug, Clone)]
+pub struct WorkerLaunch {
+    pub tracker_id: TrackerId,
+    pub task_id: TaskId,
+    pub task: Task,
+    pub generation: u64,
+    pub attempt: Attempt,
+    pub workflow_digest: WorkflowDigest,
+    pub base_commit: Option<String>,
+    pub worktree_path: Option<PathBuf>,
+    pub worktree_identity: Option<String>,
+    pub controller_feedback: Option<String>,
+    pub remaining_task_turns: u32,
+    pub session_max_turns: u32,
+    pub inactivity_timeout: Duration,
+    pub remaining_task_timeout: Duration,
+}
+
+/// Pluggable worker launcher used by the scheduler actor.
+///
+/// Milestone B uses deterministic scripted test workers; Milestone E plugs in
+/// the real worktree/supervisor/Codex worker.
+pub trait WorkerSpawner: Send + Sync {
+    fn spawn<'a>(
+        &'a self,
+        launch: WorkerLaunch,
+        cmd_rx: mpsc::Receiver<WorkerCommand>,
+        event_tx: mpsc::Sender<WorkerEventEnvelope>,
+        progress_tx: mpsc::Sender<ProgressEvent>,
+    ) -> BoxFuture<'a, Result<(), AgentError>>;
+}
+
+/// Typed events emitted by a provider `Session` (Milestone D boundary).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SessionEvent {
+    ThreadStarted {
+        thread_id: String,
+    },
+    TurnStarted {
+        thread_id: String,
+        turn_id: String,
+    },
+    OutputDelta {
+        text: String,
+    },
+    ToolActivity {
+        tool: String,
+        detail: String,
+    },
+    UsageUpdated {
+        thread_id: String,
+        snapshot: UsageSnapshot,
+    },
+    RateLimitUpdated {
+        reset_at: Option<DateTime<Utc>>,
+        detail: String,
+    },
+    ApprovalRequested {
+        request_id: String,
+        detail: String,
+    },
+    InputRequested {
+        request_id: String,
+        detail: String,
+    },
+    TurnCompleted {
+        thread_id: String,
+        turn_id: String,
+        outcome: TurnOutcome,
+    },
+    TransportFailed {
+        error: AgentError,
+    },
+}
+
+/// Active provider session contract (implemented by `symphony-agents` in Milestone D).
+pub trait Session: Send {
+    fn session_id(&self) -> &str;
+    fn generation(&self) -> u64;
+
+    fn start_turn<'a>(&'a mut self, input: TurnInput) -> BoxFuture<'a, Result<String, AgentError>>;
+    fn next_event<'a>(&'a mut self) -> BoxFuture<'a, Option<SessionEvent>>;
+    fn interrupt<'a>(&'a mut self) -> BoxFuture<'a, Result<(), AgentError>>;
+    fn close<'a>(self: Box<Self>) -> BoxFuture<'a, Result<(), AgentError>>;
+}
+
+/// Concrete agent adapter contract (implemented by `symphony-agents` in Milestone D).
+pub trait Agent: Send + Sync {
+    fn discover<'a>(&'a self) -> BoxFuture<'a, Result<Availability, AgentError>>;
+
+    fn open<'a>(
+        &'a self,
+        context: RunContext,
+    ) -> BoxFuture<'a, Result<Box<dyn Session>, AgentError>>;
+}
