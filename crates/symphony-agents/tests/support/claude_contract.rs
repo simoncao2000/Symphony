@@ -3,7 +3,7 @@ mod contract;
 
 use std::os::unix::fs::PermissionsExt;
 
-use symphony_core::{AuthorizedExecution, ProfileName};
+use symphony_core::{ApprovalPolicy, AuthorizedExecution, ProfileName, SessionEvent, TurnInput};
 
 use self::contract::{AdapterContractDriver, ContractFixtureEnv, ContractScenario};
 use super::*;
@@ -37,7 +37,7 @@ impl AdapterContractDriver for Driver {
             model: ModelId::new("sonnet").unwrap(),
             effort: Some(ReasoningEffort::High),
             profile: ProfileName::required(),
-            approval_policy: ApprovalPolicy::Never,
+            approval_policy: ApprovalPolicy::OnRequest,
         }
     }
 
@@ -46,7 +46,7 @@ impl AdapterContractDriver for Driver {
     }
 
     fn build_agent(&self, scenario: ContractScenario, env: &ContractFixtureEnv) -> Box<dyn Agent> {
-        Box::new(FixtureAgent(self.fixture(scenario, env)))
+        Box::new(self.fixture(scenario, env))
     }
 
     fn resume_session<'a>(
@@ -59,10 +59,6 @@ impl AdapterContractDriver for Driver {
                 .open_protocol(env.context.clone(), Some(previous_id))
                 .await
         })
-    }
-
-    fn protocol_only(&self) -> bool {
-        true
     }
 }
 
@@ -87,44 +83,10 @@ impl Driver {
     }
 }
 
-// The real open path stays fail-closed. Only the disposable fixture enters the protocol directly.
-struct FixtureAgent(ClaudeAgent);
-
-impl Agent for FixtureAgent {
-    fn provider_id(&self) -> ProviderId {
-        self.0.provider_id()
-    }
-    fn native_security(&self) -> NativeSecurity {
-        self.0.native_security()
-    }
-    fn discover(&self) -> BoxFuture<'_, Result<Availability, AgentError>> {
-        self.0.discover()
-    }
-    fn open(&self, context: RunContext) -> BoxFuture<'_, Result<Box<dyn Session>, AgentError>> {
-        Box::pin(self.0.open_protocol(context, None))
-    }
-}
-
 #[tokio::test]
 async fn claude_contract() {
-    let env = ContractFixtureEnv::create(Driver.authorized_execution(), Duration::from_secs(4));
-    let agent = Driver.fixture(ContractScenario::Happy, &env);
-    assert!(matches!(
-        agent.open(env.context.clone()).await,
-        Err(AgentError::PermissionDenied { message }) if message.contains(ISOLATION_REASON)
-    ));
-    assert!(matches!(
-        agent.sandbox_probe_command(SandboxProbe {
-            scratch: &env.root_dir,
-            worktree: &env.context.worktree_path,
-            read_only: false
-        }),
-        Err(AgentError::Unsupported { .. })
-    ));
-
     let report = contract::run_adapter_contract_suite(&Driver).await;
     for check in [
-        "strict_native_isolation_refusal",
         "resume",
         "usage",
         "rate_limits",
@@ -135,7 +97,7 @@ async fn claude_contract() {
     ] {
         assert!(report.checks_passed.contains(&check), "missing {check}");
     }
-    assert_eq!(report.open_checks, ["native_tool_sandbox_unverified"]);
+    assert!(report.open_checks.is_empty());
     eprintln!(
         "passed {:?}; open {:?}",
         report.checks_passed, report.open_checks
@@ -176,5 +138,81 @@ async fn claude_contract_cumulative_usage() {
             assert_eq!(snapshot, UsageSnapshot::default());
         }
     }
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn claude_flags_credentials_and_permission_event() {
+    let env = ContractFixtureEnv::create(Driver.authorized_execution(), Duration::from_secs(4));
+    let agent = Driver.fixture(ContractScenario::ApprovalRequest, &env);
+    let mut session = agent
+        .open(env.context.clone())
+        .await
+        .expect("Standard session");
+    session
+        .start_turn(TurnInput::Initial {
+            prompt: "fixture".into(),
+            controller_feedback: None,
+        })
+        .await
+        .unwrap();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(4), session.next_event())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            SessionEvent::ApprovalRequested {
+                request_id,
+                fingerprint,
+                ..
+            } => {
+                assert_eq!(request_id, "permission");
+                assert!(fingerprint.is_some());
+                break;
+            }
+            SessionEvent::TurnCompleted { .. } | SessionEvent::TransportFailed { .. } => {
+                panic!("no permission event")
+            }
+            _ => {}
+        }
+    }
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn claude_allows_matching_approval_fingerprint() {
+    let mut env = ContractFixtureEnv::create(Driver.authorized_execution(), Duration::from_secs(4));
+    let operation = json!(["claude-code", "Bash", {"command": "rm ./disposable"}]);
+    env.context.native_approval = Some(
+        symphony_core::WorkflowDigest::from_bytes(operation.to_string().as_bytes()).to_string(),
+    );
+    let agent = Driver.fixture(ContractScenario::ApprovalRequest, &env);
+    let mut session = agent.open(env.context.clone()).await.unwrap();
+    session
+        .start_turn(TurnInput::Continuation {
+            guidance: "Continue.".into(),
+        })
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(4), async {
+        loop {
+            match session.next_event().await.unwrap() {
+                SessionEvent::TurnCompleted { outcome, .. } => {
+                    assert!(matches!(
+                        outcome,
+                        symphony_core::TurnOutcome::Completed { .. }
+                    ));
+                    break;
+                }
+                SessionEvent::ApprovalRequested { .. } | SessionEvent::TransportFailed { .. } => {
+                    panic!("matching approval did not complete the turn");
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
     session.close().await.unwrap();
 }

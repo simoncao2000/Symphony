@@ -3,8 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use symphony_core::{
-    BaseRef, REQUIRED_PROFILE_NAME, TaskId, WorktreeConfinementConfig, WorktreeError,
-    WorktreeManager, WorktreeRecord, build_confined_sandbox_command, validate_task_key,
+    BaseRef, TaskId, WorktreeError, WorktreeManager, WorktreeRecord, validate_task_key,
 };
 
 #[cfg(unix)]
@@ -68,35 +67,15 @@ fn make_c1_tempdir() -> tempfile::TempDir {
         .expect("create tempdir")
 }
 
-fn find_codex_bin() -> Option<PathBuf> {
-    for candidate in ["/opt/homebrew/bin/codex", "/usr/local/bin/codex"] {
-        let path = Path::new(candidate);
-        if path.is_file() {
-            return Some(fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
-        }
-    }
-    let out = Command::new("/usr/bin/which").arg("codex").output().ok()?;
-    if out.status.success() {
-        let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        if !raw.is_empty() {
-            let p = PathBuf::from(raw);
-            return Some(fs::canonicalize(&p).unwrap_or(p));
-        }
-    }
-    None
-}
-
 /// C1:
 /// - Two tasks from one temp Git repo with uncommitted edits in main checkout:
 ///   verify distinct paths, exact pinned base, untouched main checkout, owner-only 0o700 root.
-/// - Verify `.git` pointer and Git admin/common dir are read-only under `symphony-worktree`
-///   (exercising `codex sandbox -P symphony-worktree` directly when `codex` is installed).
 /// - Exercise trusted controller status and diff collection before and after worker edits
 ///   (with a hostile hook present in the repo to prove hooks are disabled).
 /// - Reopen a task (even after main advances) and verify pinned base + untracked file survive.
 /// - Reject traversal identifiers, symlink substitutions, tampered pointers, and unowned dirs.
 #[test]
-fn c1_worktree_isolation_confinement_trusted_inspection_reopen_and_rejections() {
+fn c1_worktree_isolation_trusted_inspection_reopen_and_rejections() {
     let tmp = make_c1_tempdir();
     let (repo, base_sha) = init_temp_repo(tmp.path());
 
@@ -196,119 +175,7 @@ fn c1_worktree_isolation_confinement_trusted_inspection_reopen_and_rejections() 
     assert!(before.untracked_files.is_empty());
     assert!(before.diff_patch.is_empty());
 
-    // 3. Verify `.git` pointer and Git admin/common dir are read-only under `symphony-worktree`.
-    let confinement = WorktreeConfinementConfig::for_worktree(&rec_a, Vec::new());
-    let rendered_toml = confinement.render_codex_config_toml();
-    assert!(rendered_toml.contains(&format!(
-        "default_permissions = \"{REQUIRED_PROFILE_NAME}\""
-    )));
-    assert!(rendered_toml.contains("\".git\" = \"read\""));
-    assert!(rendered_toml.contains("\".\" = \"write\""));
-    assert!(rendered_toml.contains(&format!(
-        "\"{}\" = \"read\"",
-        rec_a.git_common_dir.display()
-    )));
-    assert!(rendered_toml.contains("\":tmpdir\" = \"deny\""));
-    assert!(rendered_toml.contains("\":slash_tmp\" = \"deny\""));
-    assert!(rendered_toml.contains("enabled = false"));
-
-    if let Some(codex_bin) = find_codex_bin() {
-        let isolated_home = tmp.path().join("sandbox-home");
-        let codex_home = isolated_home.join(".codex");
-        fs::create_dir_all(&isolated_home).expect("create home");
-        confinement
-            .write_to_codex_home(&codex_home)
-            .expect("write codex config");
-
-        let run_sandbox = |argv: &[&str]| {
-            let owned: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
-            build_confined_sandbox_command(
-                &codex_bin,
-                &codex_home,
-                &isolated_home,
-                &rec_a.worktree_path,
-                REQUIRED_PROFILE_NAME,
-                &owned,
-            )
-            .output()
-            .expect("run codex sandbox")
-        };
-
-        // Allowed: write inside worktree.
-        let allowed_file = rec_a.worktree_path.join("sandbox-probe.txt");
-        let out_write = run_sandbox(&["/usr/bin/touch", allowed_file.to_str().unwrap()]);
-        assert!(
-            out_write.status.success(),
-            "worktree write should be allowed under symphony-worktree: {}",
-            String::from_utf8_lossy(&out_write.stderr)
-        );
-        assert!(allowed_file.is_file());
-        fs::remove_file(&allowed_file).expect("cleanup sandbox probe");
-
-        // Allowed: git status using read-only Git admin/common dir.
-        let git_dir_arg = format!("--git-dir={}", rec_a.git_admin_dir.display());
-        let wt_arg = format!("--work-tree={}", rec_a.worktree_path.display());
-        let out_git = run_sandbox(&[
-            "/usr/bin/git",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
-            "--no-optional-locks",
-            &git_dir_arg,
-            &wt_arg,
-            "status",
-            "--short",
-        ]);
-        assert!(
-            out_git.status.success(),
-            "git status should be allowed under symphony-worktree: {}",
-            String::from_utf8_lossy(&out_git.stderr)
-        );
-
-        // Denied: mutating `.git` pointer inside worktree.
-        let dot_git_before = fs::read_to_string(rec_a.worktree_path.join(".git")).unwrap();
-        let out_ptr = run_sandbox(&["/bin/sh", "-c", "printf 'tampered\\n' >> .git"]);
-        assert!(
-            !out_ptr.status.success(),
-            "writing `.git` pointer must be denied under symphony-worktree"
-        );
-        let ptr_err = String::from_utf8_lossy(&out_ptr.stderr);
-        assert!(
-            ptr_err.contains("Operation not permitted") || ptr_err.contains("Permission denied"),
-            "expected OS permission denial writing `.git` pointer, got: {ptr_err}"
-        );
-        assert_eq!(
-            fs::read_to_string(rec_a.worktree_path.join(".git")).unwrap(),
-            dot_git_before
-        );
-
-        // Denied: writing to Git admin directory.
-        let admin_canary = rec_a.git_admin_dir.join("admin-write-canary");
-        let out_admin = run_sandbox(&["/usr/bin/touch", admin_canary.to_str().unwrap()]);
-        assert!(
-            !out_admin.status.success(),
-            "writing Git admin dir must be denied under symphony-worktree"
-        );
-        let admin_err = String::from_utf8_lossy(&out_admin.stderr);
-        assert!(
-            admin_err.contains("Operation not permitted")
-                || admin_err.contains("Permission denied"),
-            "expected OS permission denial writing Git admin dir, got: {admin_err}"
-        );
-        assert!(!admin_canary.exists());
-
-        // Denied: writing to shared Git common directory.
-        let common_canary = rec_a.git_common_dir.join("common-write-canary");
-        let out_common = run_sandbox(&["/usr/bin/touch", common_canary.to_str().unwrap()]);
-        assert!(
-            !out_common.status.success(),
-            "writing Git common dir must be denied under symphony-worktree"
-        );
-        assert!(!common_canary.exists());
-    }
-
-    // 4. Simulate worker modifications + untracked file, then run trusted inspection AFTER.
+    // 3. Simulate worker modifications + untracked file, then run trusted inspection AFTER.
     fs::write(
         rec_a.worktree_path.join("src/lib.rs"),
         "pub fn value() -> u32 { 42 }\n",
@@ -326,7 +193,7 @@ fn c1_worktree_isolation_confinement_trusted_inspection_reopen_and_rejections() 
     assert!(after.diff_stat.contains("src/lib.rs"));
     assert_ne!(before.content_digest, after.content_digest);
 
-    // 5. Reopen task A (after advancing `refs/heads/main` in main repo) and verify pinned base
+    // 4. Reopen task A (after advancing `refs/heads/main` in main repo) and verify pinned base
     //    AND untracked file survive untouched.
     fs::write(repo.join("extra.txt"), "new main commit\n").expect("write extra");
     git_cmd(&repo, &["add", "extra.txt"]);
@@ -447,4 +314,41 @@ fn c1_worktree_isolation_confinement_trusted_inspection_reopen_and_rejections() 
             .expect_err("symlink `.git` pointer must be rejected");
         assert!(matches!(err_ptr_sym, WorktreeError::SymlinkDetected { .. }));
     }
+}
+
+#[test]
+fn recreating_worktree_reuses_task_branch() {
+    let tmp = make_c1_tempdir();
+    let (repo, base) = init_temp_repo(tmp.path());
+    let manager = WorktreeManager::new(&repo, tmp.path().join("worktrees")).unwrap();
+    let id = TaskId::new("recreate").unwrap();
+    let base_ref = BaseRef::CommitSha(base.clone());
+    let invalid = TaskId::new("recreate.lock").unwrap();
+    let error = manager
+        .prepare_worktree(&invalid, &base_ref, None)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("not a valid branch name"),
+        "{error}"
+    );
+    let record = manager.prepare_worktree(&id, &base_ref, None).unwrap();
+    git_cmd(
+        &record.worktree_path,
+        &["commit", "--allow-empty", "-m", "prior work"],
+    );
+    let prior_head = git_cmd(&record.worktree_path, &["rev-parse", "HEAD"]);
+    let other = WorktreeManager::new(&repo, tmp.path().join("other")).unwrap();
+    let error = other.prepare_worktree(&id, &base_ref, None).unwrap_err();
+    assert!(error.to_string().contains("already"), "{error}");
+    manager.remove_worktree(&record).unwrap();
+    let recreated = manager.prepare_worktree(&id, &base_ref, None).unwrap();
+    assert_eq!(recreated.base_commit, base);
+    assert_eq!(
+        git_cmd(&recreated.worktree_path, &["rev-parse", "HEAD"]),
+        prior_head
+    );
+    assert_eq!(
+        git_cmd(&recreated.worktree_path, &["branch", "--show-current"]),
+        "symphony/recreate"
+    );
 }

@@ -11,7 +11,7 @@ use crate::domain::{Attempt, Issue, WorkflowDigest};
 use crate::interaction::{ConsequentialAction, ExecutionMode, InteractionConfig};
 use crate::policy::{
     AccountClass, ApprovalPolicy, ModelId, ProfileName, ProviderId, REQUIRED_PROFILE_NAME,
-    ReasoningEffort, SecurityPolicy, TaskCategory,
+    ReasoningEffort, TaskCategory,
 };
 use crate::prompt::{PromptError, PromptTemplate};
 
@@ -189,13 +189,6 @@ pub struct ProviderConfig {
 }
 
 impl ProviderConfig {
-    pub fn security_policy(&self) -> SecurityPolicy {
-        SecurityPolicy {
-            approval: self.approval_policy.clone(),
-            ..SecurityPolicy::default()
-        }
-    }
-
     pub fn allows_mode(&self, mode: ExecutionMode) -> bool {
         match &self.allowed_modes {
             None => true,
@@ -749,17 +742,6 @@ fn validate_raw_config(raw: RawWorkflowConfig) -> Result<WorkflowConfig, Workflo
         .interaction
         .consequential_actions
         .unwrap_or_else(ConsequentialAction::default_supervised_actions);
-    if consequential_actions.contains(&ConsequentialAction::Command)
-        && providers
-            .values()
-            .any(|p| p.approval_policy == ApprovalPolicy::Never)
-    {
-        return Err(WorkflowError::InvalidField {
-            field: "interaction.consequential_actions".to_owned(),
-            reason: "`command` approval gate is unsupported while a configured provider pins `approval_policy` to `never`; supported actions are `edit` and `delete`".to_owned(),
-        });
-    }
-
     Ok(WorkflowConfig {
         tracker: TrackerConfig {
             kind: tracker_kind,
@@ -898,12 +880,12 @@ fn validate_provider_config(
         }
     };
 
-    let approval_policy = raw.approval_policy.unwrap_or(ApprovalPolicy::Never);
-    if is_codex && approval_policy != ApprovalPolicy::Never {
+    let approval_policy = raw.approval_policy.unwrap_or(ApprovalPolicy::OnRequest);
+    if approval_policy != ApprovalPolicy::OnRequest {
         return Err(WorkflowError::InvalidField {
             field: format!("{field_prefix}.approval_policy"),
             reason: format!(
-                "unsupported approval policy `{approval_policy}`; Phase 1 requires `never`"
+                "unsupported approval policy `{approval_policy}`; expected `on-request`"
             ),
         });
     }

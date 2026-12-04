@@ -37,6 +37,8 @@ fn cli_preflight_validates_example_workflow_text_and_json() {
     assert!(stdout.contains("actual dispatch disabled"));
     assert!(stdout.contains(expected_digest.as_str()));
     assert!(stdout.contains("profile=symphony-worktree"));
+    assert!(stdout.contains("workspace=enforced"));
+    assert!(stdout.contains("destructive_commands=advisory"));
 
     let json_out = Command::new(symphony_bin())
         .args(["preflight", "--workflow"])
@@ -58,7 +60,11 @@ fn cli_preflight_validates_example_workflow_text_and_json() {
     assert_eq!(parsed["project_mutated"], false);
     assert_eq!(parsed["workflow_digest_sha256"], expected_digest.as_str());
     assert_eq!(parsed["profile"], "symphony-worktree");
-    assert_eq!(parsed["approval_policy"], "never");
+    assert_eq!(parsed["approval_policy"], "on-request");
+    assert_eq!(
+        parsed["providers"][0]["security"]["network"],
+        serde_json::json!({"level": "advisory", "detail": "Network allowed, unrestricted"})
+    );
     assert!(parsed["rendered_first_attempt_bytes"].as_u64().unwrap() > 0);
     assert!(parsed["rendered_retry_attempt_bytes"].as_u64().unwrap() > 0);
 }
@@ -68,6 +74,27 @@ fn cli_preflight_rejects_invalid_configs_and_templates() {
     let dir = tempdir().expect("tempdir");
 
     let cases: &[(&str, &str, &str)] = &[
+        (
+            "unknown_isolation.md",
+            r#"---
+isolation: custom
+tracker:
+  kind: local
+workspace:
+  root: /tmp/symphony-worktrees
+  base_ref: refs/heads/main
+codex:
+  model: gpt-6.2-sol
+  effort: high
+  profile: symphony-worktree
+verification:
+  commands:
+    - [cargo, check]
+---
+{{ issue.title }}
+"#,
+            "isolation",
+        ),
         (
             "mode_selector.md",
             r#"---

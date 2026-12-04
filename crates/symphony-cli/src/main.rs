@@ -499,6 +499,7 @@ struct PreflightProvider {
     registered: bool,
     reason: Option<String>,
     declared_capabilities: Option<ProviderCapabilities>,
+    security: symphony_core::NativeSecurity,
     #[serde(flatten)]
     policy: PreflightPolicy,
 }
@@ -598,6 +599,9 @@ fn run_preflight(workflow_path: PathBuf, json: bool) -> Result<()> {
             authorized: config.authorized,
             registered,
             declared_capabilities: factory.map(|adapter| adapter.declared_capabilities()),
+            security: factory
+                .map(|adapter| adapter.native_security())
+                .unwrap_or_default(),
             reason: if !registered {
                 Some("no adapter registered".to_owned())
             } else if !config.authorized {
@@ -677,13 +681,14 @@ fn run_preflight(workflow_path: PathBuf, json: bool) -> Result<()> {
         for provider in &report.providers {
             let policy = &provider.policy;
             println!(
-                "  {}: model={} effort={} account={} profile={} approval={}",
+                "  {}: model={} effort={} account={} profile={} approval={} | {}",
                 provider.provider,
                 policy.model,
                 policy.effort.as_deref().unwrap_or("<default>"),
                 policy.account_class,
                 policy.profile,
-                policy.approval_policy
+                policy.approval_policy,
+                security_summary(&serde_json::to_value(&provider.security)?),
             );
             if let Some(reason) = &provider.reason {
                 println!("    {reason}");
@@ -1291,12 +1296,37 @@ async fn run_task_action(paths: &ProjectPaths, action: TaskAction) -> Result<()>
     }
 }
 
+fn security_summary(report: &serde_json::Value) -> String {
+    let levels = [
+        "workspace",
+        "network",
+        "credentials",
+        "destructive_commands",
+        "controller_branch_actions",
+        "branch_protection",
+    ]
+    .iter()
+    .filter_map(|&control| {
+        report[control]["level"]
+            .as_str()
+            .map(|level| format!("{control}={level}"))
+    })
+    .collect::<Vec<_>>()
+    .join(" ");
+    let limitations = report["limitations"].as_str().unwrap_or_default();
+    format!("{levels} | {limitations}")
+}
+
 async fn run_status(paths: &ProjectPaths, json: bool) -> Result<()> {
-    let view: StatusView = match send_request(&paths.socket_path, &IpcRequest::Status).await {
+    let mut view: StatusView = match send_request(&paths.socket_path, &IpcRequest::Status).await {
         Ok(resp) => parse_ipc_data(resp)?,
         Err(IpcClientError::Unavailable) => read_status_offline(paths)?,
         Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
     };
+
+    if !view.service_running {
+        service::read_security_snapshot(paths, &mut view);
+    }
 
     if json {
         println!("{}", serde_json::to_string_pretty(&view)?);
@@ -1342,6 +1372,9 @@ async fn run_status(paths: &ProjectPaths, json: bool) -> Result<()> {
         }
         if let Some(provider) = &view.default_provider {
             println!("  default_provider: {provider}");
+        }
+        for (provider, report) in &view.provider_security {
+            println!("  {}: {}", provider, security_summary(report));
         }
         for ps in &view.provider_statuses {
             println!("  provider ({}): {:?}", ps.provider, ps.health);

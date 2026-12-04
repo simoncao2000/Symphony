@@ -31,7 +31,7 @@ const MAX_VERIFIER_OUTPUT_LINES: usize = 512;
 
 /// Real Phase 1 autonomous worker composing:
 /// - Milestone B (tracker eligibility, SQLite journal, scheduler events)
-/// - Milestone C (detached Git worktrees, execution lock, `symphony __worker-supervisor`, durable teardown receipts)
+/// - Milestone C (task Git worktrees, execution lock, `symphony __worker-supervisor`, durable teardown receipts)
 /// - Milestone D (authorized provider session lifecycle and usage accounting)
 /// - Milestone E (verification suite, review evidence records, redacted rotating logs, turn/time/token budgets)
 #[derive(Clone)]
@@ -164,7 +164,7 @@ impl AutonomousWorker {
             return;
         };
 
-        // 1. Prepare or revalidate detached Git worktree and persist registration BEFORE launch.
+        // 1. Prepare or revalidate the Git worktree and persist registration BEFORE launch.
         let existing_record = launch
             .worktree_identity
             .as_deref()
@@ -558,20 +558,19 @@ impl AutonomousWorker {
             workflow_digest: launch.workflow_digest.clone(),
             execution: authorized,
             read_only: is_read_only_stage,
+            native_approval: launch
+                .approval_grant
+                .as_ref()
+                .filter(|grant| {
+                    !is_read_only_stage && grant.approved_at_revision == launch.journal_revision
+                })
+                .and_then(|grant| grant.native_approval.clone()),
         };
 
-        let open = tokio::time::timeout(OPEN_TIMEOUT.min(launch.remaining_task_timeout), async {
-            if !provider.is_codex() {
-                symphony_core::verify_native_sandbox(
-                    &*agent,
-                    &provider_config.security_policy(),
-                    Some(&record.worktree_path),
-                    is_read_only_stage,
-                )
-                .await?;
-            }
-            agent.open(run_ctx).await
-        });
+        let open = tokio::time::timeout(
+            OPEN_TIMEOUT.min(launch.remaining_task_timeout),
+            agent.open(run_ctx),
+        );
         tokio::pin!(open);
         let open_res = tokio::select! {
             biased;
@@ -730,12 +729,27 @@ impl AutonomousWorker {
             }
         };
 
-        let mode_guidance = build_mode_guidance(
+        let mut mode_guidance = build_mode_guidance(
             current_mode,
             learn_stage,
             launch.approval_grant.as_ref(),
             launch.journal_revision,
         );
+        if let Some(grant) = launch.approval_grant.as_ref().filter(|grant| {
+            grant.action == ConsequentialAction::Command
+                && grant.approved_at_revision == launch.journal_revision
+        }) {
+            let guidance = mode_guidance.get_or_insert_with(String::new);
+            guidance.push_str("\nThe operator approved the pending permission request. Resume the task under the current native settings.");
+            if grant.native_approval.is_some() {
+                guidance.push_str("\nReissue the approved operation if it is still needed.");
+            }
+            if let Some(operation) = grant.approved_operation.as_deref() {
+                guidance.push_str("\nApproved request details:\n");
+                guidance.push_str(&redact_and_bound(operation, MAX_FEEDBACK_BYTES));
+            }
+            guidance.push_str("\nIf the provider cannot replay the approval, report any operation that still needs help.");
+        }
         let sanitized_feedback = match (
             mode_guidance,
             launch
@@ -1242,31 +1256,27 @@ impl AutonomousWorker {
                                     &task_id,
                                     generation,
                                     &record.worktree_path,
-                                    &clean,
+                                    "provider requested operator input",
                                 );
                                 drop(agent_lock);
                                 self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
                                     .await;
-                                if current_mode == ExecutionMode::Supervised {
-                                    let _ = event_tx
-                                        .send(WorkerEventEnvelope {
-                                            tracker_id: tracker_id.clone(),
-                                            task_id: task_id.clone(),
-                                            generation,
-                                            event: WorkerEvent::InputRequired {
-                                                summary: "ambiguous requirement requires human input"
-                                                    .to_owned(),
-                                                detail: Some(clean),
-                                                teardown_receipt: receipt,
-                                            },
-                                        })
-                                        .await;
-                                } else {
-                                    self.emit_blocked(&event_tx, &launch, clean, false).await;
-                                }
+                                let _ = event_tx
+                                    .send(WorkerEventEnvelope {
+                                        tracker_id: tracker_id.clone(),
+                                        task_id: task_id.clone(),
+                                        generation,
+                                        event: WorkerEvent::InputRequired {
+                                            summary: "ambiguous requirement requires human input"
+                                                .to_owned(),
+                                            detail: Some(clean),
+                                            teardown_receipt: receipt,
+                                        },
+                                    })
+                                    .await;
                                 return;
                             }
-                            SessionEvent::ApprovalRequested { detail, .. } => {
+                            SessionEvent::ApprovalRequested { detail, fingerprint, .. } => {
                                 let clean = redact_and_bound(&detail, 512);
                                 self.logger.write_event(
                                     Some(task_id.as_str()),
@@ -1275,7 +1285,7 @@ impl AutonomousWorker {
                                     Some(&turn_id),
                                     "warn",
                                     "operator_block",
-                                    &clean,
+                                    "provider requested operator approval",
                                 );
                                 if !self.close_provider_session(session, &event_tx, &launch).await {
                                     return;
@@ -1285,30 +1295,26 @@ impl AutonomousWorker {
                                     &task_id,
                                     generation,
                                     &record.worktree_path,
-                                    &clean,
+                                    "provider requested operator approval",
                                 );
                                 drop(agent_lock);
                                 self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
                                     .await;
-                                if current_mode == ExecutionMode::Supervised {
-                                    let _ = event_tx
-                                        .send(WorkerEventEnvelope {
-                                            tracker_id: tracker_id.clone(),
-                                            task_id: task_id.clone(),
-                                            generation,
-                                            event: WorkerEvent::ApprovalRequired {
-                                                action: ConsequentialAction::Command,
-                                                summary: "approval requested for consequential action"
-                                                    .to_owned(),
-                                                detail: Some(clean.clone()),
-                                                plan: Some(clean),
-                                                teardown_receipt: receipt,
-                                            },
-                                        })
-                                        .await;
-                                } else {
-                                    self.emit_blocked(&event_tx, &launch, clean, false).await;
-                                }
+                                let _ = event_tx
+                                    .send(WorkerEventEnvelope {
+                                        tracker_id: tracker_id.clone(),
+                                        task_id: task_id.clone(),
+                                        generation,
+                                        event: WorkerEvent::ApprovalRequired {
+                                            action: ConsequentialAction::Command,
+                                            summary: "approval requested for consequential action"
+                                                .to_owned(),
+                                            detail: Some(clean),
+                                            plan: fingerprint.map(|hash| format!("Native approval fingerprint: {hash}")),
+                                            teardown_receipt: receipt,
+                                        },
+                                    })
+                                    .await;
                                 return;
                             }
                             SessionEvent::TransportFailed { error } => {
@@ -2573,6 +2579,11 @@ fn build_mode_guidance(
                 .to_owned(),
         ),
         ExecutionMode::Supervised => {
+            if approval_grant.is_some_and(|grant| {
+                grant.approved_at_revision == journal_revision && grant.action == ConsequentialAction::Command
+            }) {
+                return None;
+            }
             let approved = approval_grant.is_some_and(|g| {
                 g.approved_at_revision == journal_revision && g.action == ConsequentialAction::Edit
             });

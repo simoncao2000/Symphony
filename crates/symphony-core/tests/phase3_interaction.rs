@@ -195,23 +195,16 @@ fn a_workflow_parses_optional_interaction_frontmatter() {
             .requires_approval_for(ConsequentialAction::Delete)
     );
 
-    // Unsupported `command` gate must be rejected fail-closed with its field name.
-    let err = Workflow::parse_str(&workflow_doc(
+    let command_gate = Workflow::parse_str(&workflow_doc(
         "interaction:\n  mode: supervised\n  consequential_actions:\n    - edit\n    - command\n",
     ))
-    .expect_err("command gate must be rejected while approval_policy is pinned to never");
-    match err {
-        symphony_core::WorkflowError::InvalidField { field, reason } => {
-            assert_eq!(field, "interaction.consequential_actions");
-            assert!(
-                reason.contains("command") && reason.contains("never"),
-                "unexpected rejection reason: {reason}"
-            );
-        }
-        other => {
-            panic!("expected InvalidField for interaction.consequential_actions, got {other:?}")
-        }
-    }
+    .expect("on-request providers support a configured command gate");
+    assert!(
+        command_gate
+            .config
+            .interaction
+            .requires_approval_for(ConsequentialAction::Command)
+    );
 
     // Unknown fields under `interaction` are rejected by strict parsing.
     assert!(Workflow::parse_str(&workflow_doc("interaction:\n  bogus: true\n")).is_err());

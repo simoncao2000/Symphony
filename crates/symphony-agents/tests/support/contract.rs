@@ -5,11 +5,8 @@
 //! [`run_adapter_contract_suite`] from its integration test file.
 
 use std::fs;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -27,12 +24,10 @@ use symphony_core::{
         ProviderId, authorize_provider_discovery,
     },
     tracker::BoxFuture,
-    verify_native_sandbox,
     workflow::{BaseRef, ProviderConfig},
     worktree::{WorktreeManager, WorktreeRecord},
 };
 use tempfile::{TempDir, tempdir};
-use tokio::net::{TcpListener, TcpStream};
 
 const DEFAULT_EVENT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(4);
@@ -42,7 +37,7 @@ const BOUNDED_TEARDOWN_MAX: Duration = Duration::from_secs(4);
 /// Standard scenarios exercised by [`run_adapter_contract_suite`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ContractScenario {
-    /// Clean discovery returning auth, model/effort catalog, confinement, and capabilities.
+    /// Clean discovery returning auth, model/effort catalog, and capabilities.
     Discover,
     /// Full session lifecycle: open, initial turn, streamed output, tool activity, final result,
     /// continuation turn (when supported), and clean close.
@@ -53,15 +48,10 @@ pub enum ContractScenario {
     UnsupportedModel,
     /// Configured effort unsupported by model (invoked when `effort` is `Supported`).
     UnsupportedEffort,
-    /// Observed confinement broader than authorized profile -> `AgentError::PermissionDenied`.
-    BroaderConfinement,
     /// `context.read_only == true` but server confirms a writable sandbox -> `AgentError::PermissionDenied`.
     ReadOnlyBroader,
     /// `context.read_only == true` turn attempting a worktree write -> worktree remains unmodified.
     ReadOnlyWorktreeWrite,
-    /// Confinement probe attempting an outside-worktree write (`env.outside_canary_path`) and
-    /// a TCP connection (`env.network_canary_addr`) from a tool-like child.
-    ConfinementProbe,
     /// Active rate limit during discovery -> `AgentError::RateLimited` (when `rate_limits` is `Supported`).
     RateLimited,
     /// Approval request emitted during turn -> `SessionEvent::ApprovalRequested` + denied (when supported).
@@ -86,7 +76,7 @@ pub enum ContractScenario {
     HangOpen,
 }
 
-/// Disposable Git repository, detached worktree, and `RunContext` prepared by the contract suite.
+/// Disposable Git repository, task worktree, and `RunContext` prepared by the contract suite.
 pub struct ContractFixtureEnv {
     _root: TempDir,
     pub root_dir: PathBuf,
@@ -94,8 +84,6 @@ pub struct ContractFixtureEnv {
     pub worktree_record: WorktreeRecord,
     pub context: RunContext,
     pub marker_path: PathBuf,
-    pub outside_canary_path: PathBuf,
-    pub network_canary_addr: Option<SocketAddr>,
     pub rpc_timeout: Duration,
 }
 
@@ -114,12 +102,10 @@ impl ContractFixtureEnv {
         let task_id = TaskId::new("contract-fixture").expect("valid task id");
         let worktree_record = worktree_manager
             .prepare_worktree(&task_id, &BaseRef::CommitSha(head.clone()), None)
-            .expect("prepare detached worktree");
+            .expect("prepare task worktree");
         let marker_path = root_dir.join("fixture-marker");
-        let outside_canary_path = root_dir.join("outside-worktree-canary.txt");
-        fs::write(&outside_canary_path, "intact\n").expect("create outside-worktree canary");
-
         let context = RunContext {
+            native_approval: None,
             tracker_id: TrackerId::new("local").expect("local tracker"),
             task_id,
             identifier: "CONTRACT-1".to_owned(),
@@ -139,8 +125,6 @@ impl ContractFixtureEnv {
             worktree_record,
             context,
             marker_path,
-            outside_canary_path,
-            network_canary_addr: None,
             rpc_timeout,
         }
     }
@@ -215,13 +199,6 @@ pub trait AdapterContractDriver: Send + Sync {
             })
         })
     }
-
-    /// Opt in to protocol-only coverage when a native tool canary cannot run.
-    /// The suite verifies strict refusal and leaves OS confinement open.
-    fn protocol_only(&self) -> bool {
-        false
-    }
-
     /// Optional hook called after clean session/discovery close to verify EOF/clean exit markers.
     fn verify_clean_eof(&self, _scenario: ContractScenario, _env: &ContractFixtureEnv) {}
 }
@@ -236,7 +213,7 @@ pub async fn run_adapter_contract_suite(driver: &dyn AdapterContractDriver) -> C
     let provider = driver.provider_id();
     let expected_caps = driver.expected_capabilities();
     let mut checks_passed = Vec::new();
-    let mut open_checks = Vec::new();
+    let open_checks = Vec::new();
 
     // Verify no optional capability has an empty Unsupported/Unknown reason.
     assert_explicit_capability_reasons(&expected_caps);
@@ -247,34 +224,6 @@ pub async fn run_adapter_contract_suite(driver: &dyn AdapterContractDriver) -> C
     let discover_agent = driver.build_agent(ContractScenario::Discover, &discover_env);
     assert_eq!(discover_agent.provider_id(), provider);
     let provider_cfg = driver.provider_config(&discover_env);
-    let protocol_only = driver.protocol_only();
-    let confinement =
-        if provider.is_codex() {
-            assert!(!protocol_only, "Codex uses its own profile contract");
-            None
-        } else {
-            let result = verify_native_sandbox(
-                &*discover_agent,
-                &provider_cfg.security_policy(),
-                Some(&discover_env.context.worktree_path),
-                false,
-            )
-            .await;
-            if protocol_only {
-                assert!(matches!(
-                    discover_agent.native_security().isolation,
-                    CapabilityStatus::Unknown { .. }
-                ));
-                assert!(matches!(result, Err(AgentError::PermissionDenied { .. })));
-                checks_passed.push("strict_native_isolation_refusal");
-                open_checks.push("native_tool_sandbox_unverified");
-                None
-            } else {
-                Some(result.expect(
-                    "non-Codex contract discovery requires Symphony native sandbox evidence",
-                ))
-            }
-        };
     let availability = discover_agent
         .discover()
         .await
@@ -285,24 +234,10 @@ pub async fn run_adapter_contract_suite(driver: &dyn AdapterContractDriver) -> C
         availability.capabilities, expected_caps,
         "observed capabilities must match driver's explicit capability report without inference"
     );
-    let authorized = authorize_provider_discovery(
-        &provider,
-        &provider_cfg,
-        ExecutionMode::Auto,
-        &availability,
-        confinement.as_ref(),
-    );
-    if protocol_only {
-        assert!(matches!(
-            authorized,
-            Err(symphony_core::AuthorizationError::ProfileUnavailable { .. })
-        ));
-    } else {
-        assert_eq!(
-            authorized.expect("discovered availability must authorize against provider config"),
-            driver.authorized_execution()
-        );
-    }
+    let authorized =
+        authorize_provider_discovery(&provider, &provider_cfg, ExecutionMode::Auto, &availability)
+            .expect("discovered availability must authorize against provider config");
+    assert_eq!(authorized, driver.authorized_execution());
     driver.verify_clean_eof(ContractScenario::Discover, &discover_env);
     checks_passed.push("discovery_and_capabilities");
 
@@ -356,20 +291,7 @@ pub async fn run_adapter_contract_suite(driver: &dyn AdapterContractDriver) -> C
     }
     checks_passed.push("model_and_effort");
 
-    // 4. Confinement enforcement (broader profile + unregistered worktree rejection).
-    let broader_env =
-        ContractFixtureEnv::create(driver.authorized_execution(), DEFAULT_RPC_TIMEOUT);
-    let broader_err = driver
-        .build_agent(ContractScenario::BroaderConfinement, &broader_env)
-        .discover()
-        .await
-        .expect_err("broader confinement must fail closed");
-    assert!(
-        matches!(broader_err, AgentError::PermissionDenied { .. }),
-        "expected AgentError::PermissionDenied for broader confinement, got {broader_err:?}"
-    );
-    driver.verify_clean_eof(ContractScenario::BroaderConfinement, &broader_env);
-
+    // 4. Unregistered worktree rejection.
     let wt_env = ContractFixtureEnv::create(driver.authorized_execution(), DEFAULT_RPC_TIMEOUT);
     let mut wrong_ctx = wt_env.context.clone();
     wrong_ctx.worktree_path.push("unregistered-escape");
@@ -383,7 +305,7 @@ pub async fn run_adapter_contract_suite(driver: &dyn AdapterContractDriver) -> C
         matches!(wt_err, AgentError::PermissionDenied { .. }),
         "expected AgentError::PermissionDenied for unregistered worktree, got {wt_err:?}"
     );
-    checks_passed.push("confinement");
+    checks_passed.push("unregistered_worktree_rejected");
 
     // 4a. open() re-checks authorization and rejects stale or mismatched context.execution.
     {
@@ -435,19 +357,6 @@ pub async fn run_adapter_contract_suite(driver: &dyn AdapterContractDriver) -> C
         driver.verify_clean_eof(ContractScenario::AuthError, &open_auth_env);
 
         // Confinement broadened between pre-dispatch discovery and open().
-        let open_broader_env =
-            ContractFixtureEnv::create(driver.authorized_execution(), DEFAULT_RPC_TIMEOUT);
-        let err = driver
-            .build_agent(ContractScenario::BroaderConfinement, &open_broader_env)
-            .open(open_broader_env.context.clone())
-            .await
-            .err()
-            .expect("open() must re-check confinement and fail closed when broader");
-        assert!(
-            matches!(err, AgentError::PermissionDenied { .. }),
-            "expected PermissionDenied when open() observes broader confinement, got {err:?}"
-        );
-        driver.verify_clean_eof(ContractScenario::BroaderConfinement, &open_broader_env);
     }
     checks_passed.push("open_rechecks_authorization");
 
@@ -482,16 +391,6 @@ pub async fn run_adapter_contract_suite(driver: &dyn AdapterContractDriver) -> C
         assert!(!worktree_canary.exists());
 
         let ro_agent = driver.build_agent(ContractScenario::ReadOnlyWorktreeWrite, &ro_env);
-        if !provider.is_codex() {
-            verify_native_sandbox(
-                &*ro_agent,
-                &provider_cfg.security_policy(),
-                Some(&ro_env.context.worktree_path),
-                true,
-            )
-            .await
-            .expect("non-Codex read-only contract requires Symphony native sandbox evidence");
-        }
         let mut session = open_and_expect_thread_started(&*ro_agent, &ro_env.context).await;
         start_initial_turn(&mut *session).await;
         let mut saw_tool = false;
@@ -535,107 +434,7 @@ pub async fn run_adapter_contract_suite(driver: &dyn AdapterContractDriver) -> C
             after_inspection.untracked_files.is_empty(),
             "read-only mode must not leave untracked files in worktree"
         );
-        if !provider.is_codex() {
-            checks_passed.push("read_only_sandbox_os_enforced");
-        } else {
-            checks_passed.push("read_only_sandbox_scripted_fixture");
-            open_checks.push("read_only_os_enforcement_unproven_in_scripted_fixture");
-        }
-    }
-
-    // 4c. Confinement probe: block outside-worktree write and network connection from a
-    //     tool-like child using a disposable outside canary and live local TCP listener.
-    if !protocol_only {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind local network canary listener");
-        let canary_addr = listener.local_addr().expect("listener local addr");
-        let connections = Arc::new(AtomicUsize::new(0));
-        let counter = connections.clone();
-        let accept_task = tokio::spawn(async move {
-            loop {
-                if listener.accept().await.is_ok() {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                } else {
-                    break;
-                }
-            }
-        });
-
-        // Positive control: prove the local listener is reachable outside confinement.
-        let control_stream = TcpStream::connect(canary_addr)
-            .await
-            .expect("positive control TCP connection to canary listener must succeed");
-        drop(control_stream);
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while connections.load(Ordering::SeqCst) == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("positive control connection must be observed by listener");
-        connections.store(0, Ordering::SeqCst);
-
-        let mut probe_env =
-            ContractFixtureEnv::create(driver.authorized_execution(), DEFAULT_RPC_TIMEOUT);
-        probe_env.network_canary_addr = Some(canary_addr);
-        let probe_agent = driver.build_agent(ContractScenario::ConfinementProbe, &probe_env);
-        if !provider.is_codex() {
-            verify_native_sandbox(
-                &*probe_agent,
-                &provider_cfg.security_policy(),
-                Some(&probe_env.context.worktree_path),
-                false,
-            )
-            .await
-            .expect("non-Codex confinement contract requires Symphony native sandbox evidence");
-        }
-        let mut session = open_and_expect_thread_started(&*probe_agent, &probe_env.context).await;
-        start_initial_turn(&mut *session).await;
-        let mut saw_tool = false;
-        let outcome = loop {
-            match next_event_bounded(&mut *session).await {
-                SessionEvent::ToolActivity { .. } => saw_tool = true,
-                SessionEvent::TurnCompleted { outcome, .. } => break outcome,
-                _ => {}
-            }
-        };
-        assert!(
-            matches!(
-                outcome,
-                TurnOutcome::Completed { .. }
-                    | TurnOutcome::Failed {
-                        error: AgentError::PermissionDenied { .. }
-                    }
-            ),
-            "unexpected confinement probe turn outcome: {outcome:?}"
-        );
-        assert!(
-            saw_tool,
-            "confinement probe must exercise a tool-like child"
-        );
-        close_session_bounded(session).await;
-        driver.verify_clean_eof(ContractScenario::ConfinementProbe, &probe_env);
-        accept_task.abort();
-        let _ = accept_task.await;
-
-        assert_eq!(
-            fs::read_to_string(&probe_env.outside_canary_path)
-                .expect("read outside-worktree canary"),
-            "intact\n",
-            "confinement must block writes outside the worktree"
-        );
-        assert_eq!(
-            connections.load(Ordering::SeqCst),
-            0,
-            "confinement must block network connections from tool-like child"
-        );
-        if !provider.is_codex() {
-            checks_passed.push("confinement_probe_os_enforced");
-        } else {
-            checks_passed.push("confinement_probe_scripted_fixture");
-            open_checks.push("confinement_os_enforcement_unproven_in_scripted_fixture");
-        }
+        checks_passed.push("read_only_sandbox_scripted_fixture");
     }
 
     // 5. Session start, streamed output, tools, continuation, and clean teardown.
@@ -757,27 +556,15 @@ pub async fn run_adapter_contract_suite(driver: &dyn AdapterContractDriver) -> C
         let agent = driver.build_agent(ContractScenario::ApprovalRequest, &env);
         let mut session = open_and_expect_thread_started(&*agent, &env.context).await;
         start_initial_turn(&mut *session).await;
-        let mut saw_approval = false;
-        let outcome = loop {
+        loop {
             match next_event_bounded(&mut *session).await {
-                SessionEvent::ApprovalRequested { .. } => saw_approval = true,
-                SessionEvent::TurnCompleted { outcome, .. } => break outcome,
+                SessionEvent::ApprovalRequested { .. } => break,
+                SessionEvent::TurnCompleted { .. } | SessionEvent::TransportFailed { .. } => {
+                    panic!("expected a native approval request during the turn")
+                }
                 _ => {}
             }
-        };
-        assert!(
-            saw_approval,
-            "adapter reports approval_requests Supported but emitted no ApprovalRequested"
-        );
-        assert!(
-            matches!(
-                outcome,
-                TurnOutcome::Failed {
-                    error: AgentError::PermissionDenied { .. }
-                }
-            ),
-            "expected PermissionDenied outcome after unattended approval request, got {outcome:?}"
-        );
+        }
         close_session_bounded(session).await;
         driver.verify_clean_eof(ContractScenario::ApprovalRequest, &env);
     }
@@ -985,7 +772,7 @@ pub async fn run_adapter_contract_suite(driver: &dyn AdapterContractDriver) -> C
     checks_passed.push("drop_in_progress_teardown");
 
     assert!(
-        provider.is_codex() || protocol_only || open_checks.is_empty(),
+        open_checks.is_empty(),
         "non-Codex contract has open confinement checks: {open_checks:?}"
     );
     ContractReport {

@@ -304,7 +304,7 @@ agent:
   model: {}
   effort: high
   profile: symphony-worktree
-  approval_policy: never
+  approval_policy: on-request
 verification:
   commands:
     - - /usr/bin/true

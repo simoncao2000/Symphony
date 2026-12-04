@@ -33,7 +33,6 @@ codex:
   model: gpt-6.2-sol
   effort: high
   profile: symphony-worktree
-  approval_policy: never
 
 verification:
   commands:
@@ -43,7 +42,7 @@ verification:
       - --all-targets
   timeout_seconds: 300
 ---
-You are an autonomous Codex worker executing a local Symphony task.
+You are an autonomous Symphony worker executing a local Symphony task.
 
 Task: {{ issue.identifier }} ({{ issue.id }}) — {{ issue.title }}
 State: {{ issue.state }}
@@ -65,4 +64,4 @@ This is retry attempt #{{ attempt }}. Review prior changes in the worktree and r
 {% else %}
 This is the initial attempt for this task.
 {% endif %}
-Work only inside the assigned worktree, do not modify Git metadata, and report `ready_for_review` once verification checks pass.
+Work inside the assigned worktree. Ask before destructive operations, outside-project modifications, or system changes. Leave pushes and merges to the operator. Report `ready_for_review` once verification checks pass.

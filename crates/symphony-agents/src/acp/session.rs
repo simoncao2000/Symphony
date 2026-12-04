@@ -1,7 +1,7 @@
 //! Generic ACP [`Session`] implementation over [`AcpTransport`].
 //!
 //! Manages turn lifecycle (`session/prompt`), streamed `session/update` mapping,
-//! `session/request_permission` enforcement per `SecurityPolicy`, `session/cancel`
+//! `session/request_permission` operator approval forwarding, `session/cancel`
 //! notification handling, and bounded teardown.
 
 use std::{collections::VecDeque, time::Duration};
@@ -9,7 +9,6 @@ use std::{collections::VecDeque, time::Duration};
 use serde_json::json;
 use symphony_core::{
     agent::{AgentError, Session, SessionEvent, TurnInput, TurnOutcome},
-    policy::ApprovalPolicy,
     tracker::BoxFuture,
 };
 
@@ -17,8 +16,8 @@ use super::{
     transport::{AcpTransport, Incoming},
     wire::{
         FINAL_RESULT_PROMPT_SUFFIX, ParsedUpdate, PermissionRequestParams, PromptResult,
-        SessionUpdateNotification, classify_rpc_error, decode, denied, deny_permission_response,
-        describe_permission_request, parse_final_result, parse_session_update, protocol, retry,
+        SessionUpdateNotification, classify_rpc_error, decode, denied, parse_final_result,
+        parse_session_update, protocol, retry,
     },
 };
 
@@ -31,7 +30,8 @@ pub struct AcpSession {
     events: VecDeque<SessionEvent>,
     session_id: String,
     generation: u64,
-    approval_policy: ApprovalPolicy,
+    native_approval: Option<String>,
+    provider: symphony_core::ProviderId,
     next_turn_seq: u64,
     turn: TurnState,
 }
@@ -57,7 +57,8 @@ impl AcpSession {
         transport: AcpTransport,
         session_id: String,
         generation: u64,
-        approval_policy: ApprovalPolicy,
+        native_approval: Option<String>,
+        provider: symphony_core::ProviderId,
     ) -> Self {
         Self {
             transport: Some(transport),
@@ -66,7 +67,8 @@ impl AcpSession {
             }]),
             session_id,
             generation,
-            approval_policy,
+            native_approval,
+            provider,
             next_turn_seq: 1,
             turn: TurnState::Initial,
         }
@@ -184,33 +186,73 @@ impl AcpSession {
                 if method == "session/request_permission" {
                     let req: PermissionRequestParams =
                         decode(params, "session/request_permission")?;
-                    if self.approval_policy != ApprovalPolicy::Never {
-                        return Err(denied(
-                            "ACP session only permits ApprovalPolicy::Never unattended enforcement",
+                    if req.session_id != self.session_id {
+                        return Err(protocol(
+                            "ACP permission request belongs to another session",
                         ));
                     }
-                    let response = if matches!(self.turn, TurnState::Active(ref t) if t.cancel_sent)
+                    let active =
+                        matches!(self.turn, TurnState::Active(ref turn) if !turn.cancel_sent);
+                    if !active {
+                        self.transport()?
+                            .send_response(&id, json!({"outcome": {"outcome": "cancelled"}}))
+                            .await?;
+                        return Ok(None);
+                    }
+                    let fingerprint = (!req.tool_call["rawInput"].is_null()).then(|| {
+                        let operation = json!([
+                            self.provider,
+                            req.tool_call["kind"],
+                            req.tool_call["rawInput"]
+                        ]);
+                        symphony_core::WorkflowDigest::from_bytes(operation.to_string().as_bytes())
+                            .to_string()
+                    });
+                    if fingerprint.is_some()
+                        && self.native_approval == fingerprint
+                        && let Some(option) = req
+                            .options
+                            .iter()
+                            .find(|option| option.kind.as_deref() == Some("allow_once"))
                     {
-                        json!({"outcome": {"outcome": "cancelled"}})
-                    } else {
-                        deny_permission_response(&req)
-                    };
-                    self.transport()?.send_response(&id, response).await?;
-                    let detail = describe_permission_request(&req);
+                        self.native_approval = None;
+                        self.transport()?
+                            .send_response(
+                                &id,
+                                json!({
+                                    "outcome": {"outcome": "selected", "optionId": option.option_id}
+                                }),
+                            )
+                            .await?;
+                        return Ok(None);
+                    }
+                    self.transport()?
+                        .send_response(&id, json!({"outcome": {"outcome": "cancelled"}}))
+                        .await?;
+                    let title = req.tool_call["title"].as_str().unwrap_or("tool");
+                    let target = req.tool_call["rawInput"]["command"]
+                        .as_str()
+                        .or_else(|| req.tool_call["rawInput"]["path"].as_str())
+                        .unwrap_or_default();
+                    let detail = format!(
+                        "ACP permission requested for {} {}",
+                        title.chars().take(128).collect::<String>(),
+                        target.chars().take(256).collect::<String>()
+                    );
                     if let TurnState::Active(turn) = &mut self.turn {
                         turn.block = Some(detail.clone());
                     }
-                    return Ok(Some(SessionEvent::ApprovalRequested { request_id, detail }));
+                    return Ok(Some(SessionEvent::ApprovalRequested {
+                        request_id,
+                        detail,
+                        fingerprint,
+                    }));
                 }
                 // Reject any unsupported client capability request (e.g. fs/*, terminal/*).
                 self.transport()?
                     .send_error(&id, -32601, "unsupported client capability request")
                     .await?;
-                let detail = format!("ACP server request rejected: {method}");
-                if let TurnState::Active(turn) = &mut self.turn {
-                    turn.block = Some(detail.clone());
-                }
-                Ok(Some(SessionEvent::ApprovalRequested { request_id, detail }))
+                Err(protocol("unsupported ACP client capability request"))
             }
             Incoming::Response { id, result } => {
                 let TurnState::Active(turn) = &mut self.turn else {

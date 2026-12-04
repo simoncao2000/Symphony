@@ -395,6 +395,10 @@ pub struct ApprovalGrant {
     pub action: ConsequentialAction,
     pub approved_at_revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_approval: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_operation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     pub granted_at: DateTime<Utc>,
 }

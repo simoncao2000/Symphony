@@ -7,7 +7,6 @@
 pub mod agent;
 pub mod cleanup;
 pub mod clock;
-pub mod confinement;
 pub mod db;
 pub mod domain;
 pub mod hooks;
@@ -31,9 +30,6 @@ pub use agent::{
 };
 pub use cleanup::{CleanupAction, CleanupContext, CleanupReport, reconcile_terminal_worktrees};
 pub use clock::{Clock, SystemClock, TokioAnchoredClock};
-pub use confinement::{
-    ConfinementEvidence, NativeApproval, NativeSecurity, SandboxProbe, verify_native_sandbox,
-};
 pub use db::{DbError, ProjectDb};
 pub use domain::{Attempt, Issue, IssueBlocker, TaskId, TrackerId, WorkflowDigest};
 pub use hooks::{
@@ -53,10 +49,9 @@ pub use journal::{
 };
 pub use policy::{
     AccountClass, AccountObservation, ApprovalPolicy, AuthorizationError, AuthorizedExecution,
-    Availability, CODEX_PROVIDER_ID, CapabilityStatus, ConfinementKind, IsolationMode,
-    ModelCapability, ModelId, ProfileConfinement, ProfileName, ProfileObservation,
-    ProviderCapabilities, ProviderId, REQUIRED_PROFILE_NAME, ReasoningEffort, SecurityPolicy,
-    TaskCategory, authorize_discovery, authorize_provider_discovery,
+    Availability, CODEX_PROVIDER_ID, CapabilityStatus, ModelCapability, ModelId, NativeSecurity,
+    ProfileName, ProviderCapabilities, ProviderId, REQUIRED_PROFILE_NAME, ReasoningEffort,
+    SecurityControl, TaskCategory, authorize_discovery, authorize_provider_discovery,
 };
 pub use prompt::{MAX_PROMPT_TEMPLATE_BYTES, PromptError, PromptTemplate};
 pub use reload::{
@@ -89,7 +84,6 @@ pub use workflow::{
     WorkspaceConfig,
 };
 pub use worktree::{
-    PreparedWorktree, WorktreeConfinementConfig, WorktreeError, WorktreeFileStatus,
-    WorktreeInspection, WorktreeManager, WorktreeRecord, build_confined_sandbox_command,
-    trusted_minimal_env, validate_task_key,
+    PreparedWorktree, WorktreeError, WorktreeFileStatus, WorktreeInspection, WorktreeManager,
+    WorktreeRecord, trusted_minimal_env, validate_task_key,
 };

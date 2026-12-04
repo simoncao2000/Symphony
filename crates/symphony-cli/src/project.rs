@@ -13,6 +13,7 @@ use std::os::unix::fs::PermissionsExt;
 pub struct ProjectPaths {
     pub project_id: String,
     pub state_dir: PathBuf,
+    pub workflow_path: PathBuf,
     pub lock_path: PathBuf,
     pub socket_path: PathBuf,
     pub db_path: PathBuf,
@@ -36,7 +37,7 @@ impl ProjectPaths {
             let hash = short_sha256(dir.to_string_lossy().as_bytes());
             (hash, dir)
         } else {
-            let common_dir = resolve_git_common_dir()?;
+            let common_dir = resolve_git_path("--git-common-dir")?;
             let canonical = fs::canonicalize(&common_dir).with_context(|| {
                 format!(
                     "failed to canonicalize Git common directory `{}`",
@@ -48,8 +49,12 @@ impl ProjectPaths {
             (project_id.clone(), base.join(project_id))
         };
 
+        let workflow_path = resolve_git_path("--show-toplevel")
+            .unwrap_or(std::env::current_dir()?)
+            .join("WORKFLOW.md");
         Ok(Self {
             project_id,
+            workflow_path,
             lock_path: state_dir.join("project.lock"),
             socket_path: state_dir.join("ctl.sock"),
             db_path: state_dir.join("symphony.db"),
@@ -130,7 +135,7 @@ impl ProjectLock {
     }
 }
 
-fn resolve_git_common_dir() -> Result<PathBuf> {
+fn resolve_git_path(query: &str) -> Result<PathBuf> {
     let output = Command::new("git")
         .args([
             "-c",
@@ -139,24 +144,23 @@ fn resolve_git_common_dir() -> Result<PathBuf> {
             "core.fsmonitor=false",
             "rev-parse",
             "--path-format=absolute",
-            "--git-common-dir",
+            query,
         ])
         .output()
-        .context("failed to execute `git rev-parse --git-common-dir`; pass --state-dir outside a Git repository")?;
+        .context("failed to execute `git rev-parse`; pass --state-dir outside a Git repository")?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         bail!(
-            "failed to resolve Git common directory ({}); run inside a Git repository or pass --state-dir",
+            "failed to resolve Git path ({}); run inside a Git repository or pass --state-dir",
             stderr.trim()
         );
     }
 
-    let raw =
-        String::from_utf8(output.stdout).context("Git common directory path is not valid UTF-8")?;
+    let raw = String::from_utf8(output.stdout).context("Git path is not valid UTF-8")?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        bail!("Git returned an empty common directory path");
+        bail!("Git returned an empty path");
     }
     Ok(PathBuf::from(trimmed))
 }

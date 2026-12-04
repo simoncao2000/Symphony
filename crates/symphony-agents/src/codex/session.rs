@@ -26,6 +26,7 @@ pub(super) struct CodexSession {
     thread_id: String,
     generation: u64,
     authorized: AuthorizedExecution,
+    turn_worktree: Option<std::path::PathBuf>,
     turn: TurnState,
 }
 
@@ -54,6 +55,7 @@ impl CodexSession {
         thread_id: String,
         generation: u64,
         authorized: AuthorizedExecution,
+        turn_worktree: Option<std::path::PathBuf>,
     ) -> Self {
         Self {
             stdio: Some(stdio),
@@ -64,6 +66,7 @@ impl CodexSession {
             thread_id,
             generation,
             authorized,
+            turn_worktree,
             turn: TurnState::Initial,
         }
     }
@@ -89,11 +92,17 @@ impl CodexSession {
             })?;
         // An interrupted RPC leaves the accepted turn unknown. Keep the session terminal.
         self.turn = TurnState::Terminal;
-        let params = json!({
+        let mut params = json!({
             "threadId": self.thread_id, "input": [{"type": "text", "text": text, "text_elements": []}],
             "model": self.authorized.model, "effort": effort,
             "outputSchema": final_schema()
         });
+        if let Some(worktree) = &self.turn_worktree {
+            params["sandboxPolicy"] = json!({
+                "type": "workspaceWrite", "writableRoots": [worktree], "networkAccess": true,
+                "excludeTmpdirEnvVar": true, "excludeSlashTmp": true,
+            });
+        }
         let reply: TurnReply = decode(
             self.transport()?.call("turn/start", params).await?,
             "turn/start",
@@ -123,8 +132,20 @@ impl CodexSession {
     fn handle_notice(&mut self, notice: Notice) -> Result<Option<SessionEvent>, AgentError> {
         let (method, params) = match notice {
             Notice::Notification { method, params } => (method, params),
-            Notice::Denied { id, method, input } => {
-                let detail = format!("Codex server request denied: {method}");
+            Notice::Denied {
+                id,
+                method,
+                input,
+                fingerprint,
+                target,
+            } => {
+                let detail = if method == "item/fileChange/requestApproval" {
+                    "Codex file-change approvals cannot be replayed. The operator should re-run the operation.".to_owned()
+                } else if !input {
+                    format!("Codex permission requested for {method} {target}")
+                } else {
+                    format!("Codex server request denied: {method}")
+                };
                 if let TurnState::Active(turn) = &mut self.turn {
                     turn.block = Some(detail.clone());
                 }
@@ -137,6 +158,7 @@ impl CodexSession {
                     SessionEvent::ApprovalRequested {
                         request_id: id,
                         detail,
+                        fingerprint,
                     }
                 }));
             }

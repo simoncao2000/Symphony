@@ -1,4 +1,3 @@
-pub use crate::confinement::ConfinementEvidence;
 use std::fmt;
 use std::str::FromStr;
 
@@ -306,106 +305,43 @@ impl fmt::Display for ApprovalPolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum IsolationMode {
-    #[default]
-    Strict,
+/// Who applies a configured control. These declarations do not attest to runtime enforcement.
+#[derive(Debug, serde::Serialize)]
+#[serde(tag = "level", content = "detail", rename_all = "snake_case")]
+pub enum SecurityControl {
+    Enforced(&'static str),
+    Advisory(&'static str),
 }
 
-/// Native approval posture and OS isolation are independent requirements.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SecurityPolicy {
-    pub approval: ApprovalPolicy,
-    pub isolation: IsolationMode,
+#[derive(Debug, serde::Serialize)]
+pub struct NativeSecurity {
+    pub workspace: SecurityControl,
+    pub network: SecurityControl,
+    pub credentials: SecurityControl,
+    pub destructive_commands: SecurityControl,
+    pub controller_branch_actions: SecurityControl,
+    pub branch_protection: SecurityControl,
+    pub limitations: &'static str,
 }
 
-impl Default for SecurityPolicy {
+impl Default for NativeSecurity {
     fn default() -> Self {
         Self {
-            approval: ApprovalPolicy::Never,
-            isolation: IsolationMode::Strict,
+            workspace: SecurityControl::Advisory("Task worktree is the working directory"),
+            network: SecurityControl::Advisory("No network restriction declared"),
+            credentials: SecurityControl::Advisory("No credential protection declared"),
+            destructive_commands: SecurityControl::Advisory(
+                "No native approval restrictions declared",
+            ),
+            controller_branch_actions: SecurityControl::Enforced(
+                "Symphony stops at HumanReview and performs no merges or pushes",
+            ),
+            branch_protection: SecurityControl::Advisory(
+                "No agent-side shared Git ref protection declared",
+            ),
+            limitations: "Native tool controls are provider-specific.",
         }
     }
-}
-
-/// Mechanism enforcing worktree confinement for a provider.
-///
-/// Codex strictly uses `CodexNamedProfile` (`symphony-worktree`). Non-Codex adapters must
-/// use `ProcessSandbox` with Symphony-verified [`ConfinementEvidence`]; bare self-declared
-/// `AdapterBoundary` is rejected by core authorization.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ConfinementKind {
-    #[default]
-    Unverified,
-    CodexNamedProfile,
-    ProcessSandbox,
-    AdapterBoundary,
-}
-
-impl ConfinementKind {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Unverified => "unverified",
-            Self::CodexNamedProfile => "codex_named_profile",
-            Self::ProcessSandbox => "process_sandbox",
-            Self::AdapterBoundary => "adapter_boundary",
-        }
-    }
-}
-
-impl fmt::Display for ConfinementKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Observed effective confinement guarantees reported for the active profile.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProfileConfinement {
-    pub profile_name: ProfileName,
-    pub approval_policy: ApprovalPolicy,
-    #[serde(default)]
-    pub confinement_kind: ConfinementKind,
-    pub worktree_write_only: bool,
-    pub restricted_reads: bool,
-    pub network_disabled: bool,
-    pub git_metadata_read_only: bool,
-    pub local_sockets_denied: bool,
-    pub integration_and_shell_isolation: bool,
-    pub git_hooks_disabled: bool,
-}
-
-impl ProfileConfinement {
-    pub fn required_symphony_worktree() -> Self {
-        Self {
-            profile_name: ProfileName::required(),
-            approval_policy: ApprovalPolicy::Never,
-            confinement_kind: ConfinementKind::CodexNamedProfile,
-            worktree_write_only: true,
-            restricted_reads: true,
-            network_disabled: true,
-            git_metadata_read_only: true,
-            local_sockets_denied: true,
-            integration_and_shell_isolation: true,
-            git_hooks_disabled: true,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ProfileObservation {
-    Effective(ProfileConfinement),
-    Broader {
-        profile_name: Option<String>,
-        reason: String,
-    },
-    Unsupported {
-        reason: String,
-    },
-    Unavailable {
-        reason: String,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -581,7 +517,6 @@ pub struct Availability {
     pub account: AccountObservation,
     /// `None` means the model catalog could not be retrieved (fail closed).
     pub models: Option<Vec<ModelCapability>>,
-    pub effective_profile: ProfileObservation,
     pub app_server_capability: CapabilityStatus,
     #[serde(default)]
     pub capabilities: ProviderCapabilities,
@@ -659,34 +594,10 @@ pub enum AuthorizationError {
         supported_efforts: Vec<ReasoningEffort>,
     },
 
-    #[error("effective confinement profile evidence is unavailable (fail closed): {reason}")]
-    ProfileUnavailable { reason: String },
-
-    #[error("required confinement profile is unsupported on this host/provider: {reason}")]
-    ProfileUnsupported { reason: String },
-
-    #[error("observed profile `{}` is broader than authorized confinement: {reason}", profile.as_deref().unwrap_or("<unnamed>"))]
-    ProfileBroader {
-        profile: Option<String>,
-        reason: String,
-    },
-
-    #[error("observed profile `{actual}` does not match pinned profile `{expected}`")]
-    ProfileMismatch {
-        expected: ProfileName,
-        actual: ProfileName,
-    },
-
-    #[error("observed approval policy `{actual}` is broader than required `{expected}`")]
+    #[error("configured approval policy `{actual}` differs from required `{expected}`")]
     ApprovalPolicyMismatch {
         expected: ApprovalPolicy,
         actual: ApprovalPolicy,
-    },
-
-    #[error("observed profile `{profile}` is missing required confinement controls: {}", missing_controls.join(", "))]
-    ProfileConfinementIncomplete {
-        profile: ProfileName,
-        missing_controls: Vec<&'static str>,
     },
 
     #[error("required app-server capability is not supported: {reason}")]
@@ -698,8 +609,7 @@ pub enum AuthorizationError {
 
 /// Pure discovery authorization policy for the Phase 1 Codex route.
 ///
-/// Fails closed whenever account class, model visibility, reasoning effort, effective
-/// confinement profile, or required capabilities are missing, broader, or unsupported.
+/// Requires an authorized account, visible model, compatible effort, and required capabilities.
 pub fn authorize_discovery(
     config: &WorkflowConfig,
     availability: &Availability,
@@ -712,20 +622,16 @@ pub fn authorize_discovery(
                 provider: codex_id.clone(),
                 reason: "provider `codex` is not configured in workflow".to_owned(),
             })?;
-    authorize_provider_discovery(&codex_id, codex, ExecutionMode::Auto, availability, None)
+    authorize_provider_discovery(&codex_id, codex, ExecutionMode::Auto, availability)
 }
 
 /// Pure provider-neutral discovery authorization policy evaluated against a specific
 /// configured provider, operating mode, and observed `Availability`.
-///
-/// Preserves Phase 1 Codex checks and requires Symphony probe evidence for non-Codex providers.
-/// Adapter observations still describe the configured profile and protocol controls.
 pub fn authorize_provider_discovery(
     provider_id: &ProviderId,
     provider_config: &ProviderConfig,
     mode: ExecutionMode,
     availability: &Availability,
-    confinement: Option<&ConfinementEvidence>,
 ) -> Result<AuthorizedExecution, AuthorizationError> {
     if !provider_config.allows_mode(mode) {
         return Err(AuthorizationError::ModeNotAuthorized {
@@ -733,13 +639,7 @@ pub fn authorize_provider_discovery(
             mode,
         });
     }
-    authorize_execution(
-        provider_id,
-        provider_config,
-        mode,
-        availability,
-        confinement,
-    )
+    authorize_execution(provider_id, provider_config, mode, availability)
 }
 
 /// Rechecks Codex discovery independently of the workflow mode allowlist.
@@ -749,7 +649,7 @@ pub fn authorize_provider_evidence(
     mode: ExecutionMode,
     availability: &Availability,
 ) -> Result<AuthorizedExecution, AuthorizationError> {
-    authorize_execution(provider_id, provider_config, mode, availability, None)
+    authorize_execution(provider_id, provider_config, mode, availability)
 }
 
 fn authorize_execution(
@@ -757,9 +657,7 @@ fn authorize_execution(
     provider_config: &ProviderConfig,
     mode: ExecutionMode,
     availability: &Availability,
-    confinement: Option<&ConfinementEvidence>,
 ) -> Result<AuthorizedExecution, AuthorizationError> {
-    let security = provider_config.security_policy();
     if !provider_config.authorized {
         return Err(AuthorizationError::ProviderNotAuthorized {
             provider: provider_id.clone(),
@@ -851,125 +749,10 @@ fn authorize_execution(
         });
     }
 
-    let effective = match &availability.effective_profile {
-        ProfileObservation::Effective(confinement) => confinement,
-        ProfileObservation::Broader {
-            profile_name,
-            reason,
-        } => {
-            return Err(AuthorizationError::ProfileBroader {
-                profile: profile_name.clone(),
-                reason: reason.clone(),
-            });
-        }
-        ProfileObservation::Unsupported { reason } => {
-            return Err(AuthorizationError::ProfileUnsupported {
-                reason: reason.clone(),
-            });
-        }
-        ProfileObservation::Unavailable { reason } => {
-            return Err(AuthorizationError::ProfileUnavailable {
-                reason: reason.clone(),
-            });
-        }
-    };
-
-    if effective.profile_name != provider_config.profile
-        || (provider_id.is_codex() && effective.profile_name.as_str() != REQUIRED_PROFILE_NAME)
-    {
-        return Err(AuthorizationError::ProfileMismatch {
-            expected: provider_config.profile.clone(),
-            actual: effective.profile_name.clone(),
-        });
-    }
-
-    if effective.confinement_kind == ConfinementKind::Unverified {
-        return Err(AuthorizationError::ProfileUnavailable {
-            reason: "adapter did not verify an enforcement mechanism".to_owned(),
-        });
-    }
-
-    if provider_id.is_codex() {
-        if effective.confinement_kind != ConfinementKind::CodexNamedProfile {
-            return Err(AuthorizationError::ProfileBroader {
-                profile: Some(effective.profile_name.to_string()),
-                reason: format!(
-                    "Codex requires `{}` confinement, observed `{}`",
-                    ConfinementKind::CodexNamedProfile,
-                    effective.confinement_kind
-                ),
-            });
-        }
-    } else {
-        match effective.confinement_kind {
-            ConfinementKind::CodexNamedProfile => {
-                return Err(AuthorizationError::ProfileBroader {
-                    profile: Some(effective.profile_name.to_string()),
-                    reason: format!(
-                        "non-Codex provider `{provider_id}` cannot claim `{}` confinement",
-                        ConfinementKind::CodexNamedProfile
-                    ),
-                });
-            }
-            ConfinementKind::AdapterBoundary => {
-                return Err(AuthorizationError::ProfileUnsupported {
-                    reason: format!(
-                        "bare self-declared `{}` confinement is not accepted as enforced; non-Codex provider `{provider_id}` must enforce `{}` with confinement evidence",
-                        ConfinementKind::AdapterBoundary,
-                        ConfinementKind::ProcessSandbox,
-                    ),
-                });
-            }
-            ConfinementKind::ProcessSandbox => {
-                if !confinement
-                    .is_some_and(|evidence| evidence.matches(provider_id, security.isolation))
-                {
-                    return Err(AuthorizationError::ProfileUnavailable {
-                        reason: format!(
-                            "provider `{provider_id}` needs Symphony probe evidence for outside-worktree write denial and tool command and subprocess network isolation"
-                        ),
-                    });
-                }
-            }
-            ConfinementKind::Unverified => unreachable!("filtered above"),
-        }
-    }
-
-    if effective.approval_policy != security.approval
-        || effective.approval_policy != ApprovalPolicy::Never
-    {
+    if provider_config.approval_policy != ApprovalPolicy::OnRequest {
         return Err(AuthorizationError::ApprovalPolicyMismatch {
-            expected: security.approval,
-            actual: effective.approval_policy.clone(),
-        });
-    }
-
-    let mut missing_controls = Vec::new();
-    if !effective.worktree_write_only {
-        missing_controls.push("worktree_write_only");
-    }
-    if !effective.restricted_reads {
-        missing_controls.push("restricted_reads");
-    }
-    if !effective.network_disabled {
-        missing_controls.push("network_disabled");
-    }
-    if !effective.git_metadata_read_only {
-        missing_controls.push("git_metadata_read_only");
-    }
-    if !effective.local_sockets_denied {
-        missing_controls.push("local_sockets_denied");
-    }
-    if !effective.integration_and_shell_isolation {
-        missing_controls.push("integration_and_shell_isolation");
-    }
-    if !effective.git_hooks_disabled {
-        missing_controls.push("git_hooks_disabled");
-    }
-    if !missing_controls.is_empty() {
-        return Err(AuthorizationError::ProfileConfinementIncomplete {
-            profile: effective.profile_name.clone(),
-            missing_controls,
+            expected: ApprovalPolicy::OnRequest,
+            actual: provider_config.approval_policy.clone(),
         });
     }
 
