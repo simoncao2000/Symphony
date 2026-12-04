@@ -206,6 +206,9 @@ fn agent_rejection_with_limits(
             false,
             limits.as_deref().cloned(),
         ),
+        AgentError::Unsupported { .. } => {
+            (RouteIneligibleKind::MissingCapability, None, false, None)
+        }
         AgentError::ProtocolMismatch { .. } | AgentError::TeardownUnconfirmed { .. } => {
             (RouteIneligibleKind::Unavailable, None, true, None)
         }
@@ -239,5 +242,36 @@ fn map_authorization_error(error: AuthorizationError) -> AgentError {
         }
         AuthorizationError::ProviderMismatch { .. } => AgentError::ProtocolMismatch { message },
         _ => AgentError::Unsupported { message },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_agent_error_maps_to_missing_capability_without_suspending_provider() {
+        let outcome = agent_rejection_with_limits(
+            AgentError::Unsupported {
+                message: "configured model `nonexistent` is not offered".to_owned(),
+            },
+            None,
+        );
+        match outcome {
+            RouteCheckOutcome::Ineligible {
+                kind,
+                reason,
+                rate_limit_reset_at,
+                suspend_provider,
+                limits,
+            } => {
+                assert_eq!(kind, RouteIneligibleKind::MissingCapability);
+                assert!(reason.contains("configured model `nonexistent` is not offered"));
+                assert!(rate_limit_reset_at.is_none());
+                assert!(!suspend_provider);
+                assert!(limits.is_none());
+            }
+            other => panic!("expected Ineligible(MissingCapability), got {other:?}"),
+        }
     }
 }

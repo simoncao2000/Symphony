@@ -370,3 +370,87 @@ fn parse_agy_usage_json_handles_valid_buckets_groups_and_malformed_inputs() {
         );
     }
 }
+
+#[test]
+fn parse_agy_usage_json_handles_live_nested_command_data_snake_case_payload() {
+    use chrono::{TimeZone, Utc};
+    use symphony_agents::parse_agy_usage_json;
+
+    let now = Utc.with_ymd_and_hms(2026, 12, 4, 15, 0, 0).unwrap();
+
+    let live_json = r#"{
+        "command": {
+            "name": "usage",
+            "data": {
+                "plan_type": "pro",
+                "groups": [
+                    {
+                        "display_name": "Gemini Pro",
+                        "buckets": [
+                            {
+                                "bucket_id": "gemini-pro-5h",
+                                "display_name": "Gemini Pro 5h",
+                                "window": "5h",
+                                "remaining_fraction": 0.2950,
+                                "reset_time": "2026-12-10T07:10:28Z",
+                                "disabled": false
+                            },
+                            {
+                                "window": "weekly",
+                                "remaining_fraction": 0.9308,
+                                "reset_time": "2026-12-10T07:10:28Z",
+                                "disabled": true
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
+    }"#;
+
+    let parsed = parse_agy_usage_json(live_json, now).expect("valid live nested payload");
+    assert!(parsed.advisory);
+    assert_eq!(parsed.plan_type.as_deref(), Some("pro"));
+    assert_eq!(parsed.source, "antigravity/agy-usage");
+    assert_eq!(parsed.windows.len(), 2);
+
+    assert_eq!(parsed.windows[0].name, "Gemini Pro 5h");
+    assert!((parsed.windows[0].used_percent.unwrap() - 70.5).abs() < 1e-6);
+    assert_eq!(parsed.windows[0].window_duration_mins, Some(300));
+    assert_eq!(
+        parsed.windows[0].resets_at.map(|ts| ts.to_rfc3339()),
+        Some("2026-12-10T07:10:28+00:00".to_owned())
+    );
+    assert_eq!(parsed.windows[0].status.as_deref(), Some("allowed"));
+
+    assert_eq!(parsed.windows[1].name, "Gemini Pro (weekly)");
+    assert!((parsed.windows[1].used_percent.unwrap() - 6.92).abs() < 1e-6);
+    assert_eq!(parsed.windows[1].window_duration_mins, Some(10_080));
+    assert_eq!(
+        parsed.windows[1].resets_at.map(|ts| ts.to_rfc3339()),
+        Some("2026-12-10T07:10:28+00:00".to_owned())
+    );
+    assert_eq!(parsed.windows[1].status.as_deref(), Some("disabled"));
+
+    let flat_command_buckets = r#"{
+        "command": {
+            "data": {
+                "buckets": [
+                    {
+                        "bucket_id": "claude-5h",
+                        "window": "5h",
+                        "remaining_fraction": 0.5,
+                        "reset_time": "2026-12-10T07:10:28Z"
+                    }
+                ]
+            }
+        }
+    }"#;
+    let parsed_flat =
+        parse_agy_usage_json(flat_command_buckets, now).expect("valid command.data.buckets");
+    assert_eq!(parsed_flat.windows.len(), 1);
+    assert_eq!(parsed_flat.windows[0].name, "claude-5h");
+    assert!((parsed_flat.windows[0].used_percent.unwrap() - 50.0).abs() < 1e-6);
+    assert_eq!(parsed_flat.windows[0].window_duration_mins, Some(300));
+    assert_eq!(parsed_flat.windows[0].status, None);
+}

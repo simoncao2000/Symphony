@@ -51,6 +51,7 @@ use tokio::time::{sleep, timeout};
 enum DiscoverScript {
     Ok,
     AuthFailed(&'static str),
+    Unsupported(&'static str),
     MissingCapability,
     Hang,
 }
@@ -210,6 +211,9 @@ impl Agent for ScriptedAdapter {
                     std::future::pending::<Result<Availability, AgentError>>().await
                 }
                 DiscoverScript::AuthFailed(msg) => Err(AgentError::Authentication {
+                    message: msg.to_owned(),
+                }),
+                DiscoverScript::Unsupported(msg) => Err(AgentError::Unsupported {
                     message: msg.to_owned(),
                 }),
                 DiscoverScript::MissingCapability => Ok(Availability {
@@ -1368,4 +1372,57 @@ routing:
     assert!(status_human.contains("[advisory] advisory_token_budget:"));
     assert!(status_human.contains("[advisory] provider_reported_limits:"));
     assert!(status_human.contains("advisory_limits (advisory): primary=100.0%"));
+}
+
+#[tokio::test]
+async fn discovery_unsupported_error_triggers_on_failures_unsupported_fallback() {
+    let config = "\
+providers:
+  primary:
+    command: [fixture-primary]
+    account_class: local
+    model: nonexistent-model
+    authorized: true
+  alt_1:
+    command: [fixture-alt1]
+    account_class: local
+    model: alt1-model
+    authorized: true
+routing:
+  default_provider: primary
+  fallback:
+    alternatives: [alt_1]
+    on_failures: [unsupported]
+";
+
+    let project = Project::new(config);
+    project.state.set_discover(
+        "primary",
+        DiscoverScript::Unsupported("configured model `nonexistent-model` is not offered"),
+    );
+    project.state.push_session(
+        "alt_1",
+        SessionScript {
+            session_id: "alt1-sess-1".to_owned(),
+            usage_events: vec![],
+            rate_limit_event: None,
+            outcome: SessionOutcomeScript::Hold,
+        },
+    );
+
+    let service = project.start(&["primary", "alt_1"]).await;
+    let (_task_id, identifier) = project
+        .add("Unsupported model discovery fallback task", &[])
+        .await;
+
+    project.wait_for_provider_open("alt_1").await;
+    let view = project.json(&["task", "show", &identifier, "--json"]).await;
+    let decisions = view["fallback_decisions"].as_array().unwrap();
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0]["primary_provider"], "primary");
+    assert_eq!(decisions[0]["trigger_class"], "unsupported");
+    assert_eq!(decisions[0]["chosen_route"]["provider"], "alt_1");
+    assert_eq!(decisions[0]["exhausted"], false);
+
+    project.stop(service).await;
 }
