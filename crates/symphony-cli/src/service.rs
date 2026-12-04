@@ -10,15 +10,16 @@ use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use symphony_core::{
     AdapterRegistry, AgentError, BaseRef, BoxFuture, CleanupContext, DEFAULT_TEARDOWN_GRACE_MS,
-    ExecutionMode, InteractionDecision, Journal, OperatorRetryRequest, ProfileName, ProgressEvent,
-    ProjectDb, ProviderConfig, ProviderId, RecoveryPaths, ReloadAuthorizer, ReloadOutcome,
-    RouteCheckOutcome, RoutePrecheck, Scheduler, SchedulerHandle, SupervisorEvent,
-    SupervisorLaunchSpec, SupervisorProcess, TeardownReceipt, Tracker, WorkerCommand, WorkerEvent,
-    WorkerEventEnvelope, WorkerLaunch, WorkerSpawner, Workflow, WorkflowConfig,
+    Dispatchability, ExecutionMode, InteractionDecision, Journal, JournalState, JournalTaskRecord,
+    OperatorRetryRequest, ProfileName, ProgressEvent, ProjectDb, ProviderConfig, ProviderId,
+    RecoveryPaths, ReloadAuthorizer, ReloadOutcome, RouteCheckOutcome, RoutePrecheck, Scheduler,
+    SchedulerHandle, SupervisorEvent, SupervisorLaunchSpec, SupervisorProcess, Task, TaskId,
+    TeardownReceipt, Tracker, TrackerError, TrackerId, TrackerKind, TrackerState, WorkerCommand,
+    WorkerEvent, WorkerEventEnvelope, WorkerLaunch, WorkerSpawner, Workflow, WorkflowConfig,
     WorkflowFileFingerprint, WorktreeManager, WorktreeRecord, lock_path_for_task,
     receipt_path_for_generation, resolve_effective_mode,
 };
-use symphony_trackers::{LocalTracker, phase1_tracker_kind};
+use symphony_trackers::{JiraTracker, LocalTracker, validate_tracker_config};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
@@ -759,11 +760,23 @@ impl ReloadAuthorizer for RegistryReloadAuthorizer {
         _expansion_reasons: &'a [String],
     ) -> BoxFuture<'a, std::result::Result<(), String>> {
         Box::pin(async move {
-            if new.tracker.kind != phase1_tracker_kind() {
-                return Err(format!(
-                    "tracker kind `{}` is not supported by symphony-trackers",
+            validate_tracker_config(&new.tracker).map_err(|err| {
+                format!(
+                    "tracker `{}` validation failed during reload: {err}",
                     new.tracker.kind
+                )
+            })?;
+            if old.tracker.kind != new.tracker.kind {
+                return Err(format!(
+                    "changing tracker.kind from `{}` to `{}` requires restarting the service",
+                    old.tracker.kind, new.tracker.kind
                 ));
+            }
+            if old.tracker.settings != new.tracker.settings {
+                return Err(
+                    "changing tracker settings on live reload requires restarting the service"
+                        .to_owned(),
+                );
             }
             if old.workspace.root != new.workspace.root {
                 WorktreeManager::new(&self.repo_dir, &new.workspace.root).map_err(|err| {
@@ -806,6 +819,196 @@ impl ReloadAuthorizer for RegistryReloadAuthorizer {
             Ok(())
         })
     }
+}
+
+#[derive(Clone)]
+enum ServiceTracker {
+    Local(Arc<LocalTracker>),
+    Jira(Arc<JiraTracker>),
+}
+
+impl Tracker for ServiceTracker {
+    fn tracker_id(&self) -> &TrackerId {
+        match self {
+            Self::Local(t) => t.tracker_id(),
+            Self::Jira(t) => t.tracker_id(),
+        }
+    }
+
+    fn by_states<'a>(
+        &'a self,
+        states: &'a [TrackerState],
+    ) -> BoxFuture<'a, std::result::Result<Vec<Task>, TrackerError>> {
+        match self {
+            Self::Local(t) => t.by_states(states),
+            Self::Jira(t) => t.by_states(states),
+        }
+    }
+
+    fn by_ids<'a>(
+        &'a self,
+        ids: &'a [TaskId],
+    ) -> BoxFuture<'a, std::result::Result<Vec<Task>, TrackerError>> {
+        match self {
+            Self::Local(t) => t.by_ids(ids),
+            Self::Jira(t) => t.by_ids(ids),
+        }
+    }
+
+    fn local_tx_hook(&self) -> Option<Arc<dyn symphony_core::LocalTrackerTxHook>> {
+        match self {
+            Self::Local(t) => t.local_tx_hook(),
+            Self::Jira(t) => t.local_tx_hook(),
+        }
+    }
+}
+
+impl ServiceTracker {
+    fn from_workflow_and_db(workflow: &Workflow, db: ProjectDb) -> Result<Self> {
+        match workflow.config.tracker.kind {
+            TrackerKind::Local => Ok(Self::Local(Arc::new(
+                LocalTracker::new(db).context("failed to initialize local tracker")?,
+            ))),
+            TrackerKind::Jira => Ok(Self::Jira(Arc::new(
+                JiraTracker::from_tracker_config(&workflow.config.tracker)
+                    .context("failed to initialize Jira tracker")?,
+            ))),
+        }
+    }
+
+    fn kind(&self) -> TrackerKind {
+        match self {
+            Self::Local(_) => TrackerKind::Local,
+            Self::Jira(_) => TrackerKind::Jira,
+        }
+    }
+
+    fn require_local(&self, op: &str) -> std::result::Result<&Arc<LocalTracker>, IpcResponse> {
+        match self {
+            Self::Local(local) => Ok(local),
+            Self::Jira(_) => Err(IpcResponse::err(
+                "unsupported_tracker_operation",
+                false,
+                format!(
+                    "`{op}` is only supported for the local tracker; the Jira tracker is read-only"
+                ),
+            )),
+        }
+    }
+
+    async fn resolve_task_id(
+        &self,
+        reference: &str,
+        journal: &Journal,
+    ) -> std::result::Result<TaskId, TrackerError> {
+        match self {
+            Self::Local(local) => local.resolve_task_id(reference).await,
+            Self::Jira(jira) => {
+                if let Some(task) = jira.cached_task(reference) {
+                    return Ok(task.id);
+                }
+                if let Some(task_id) = TaskId::new(reference.trim())
+                    && journal
+                        .get_task(jira.tracker_id(), &task_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some()
+                {
+                    return Ok(task_id);
+                }
+                Err(TrackerError::NotFound {
+                    task_id: reference.to_owned(),
+                })
+            }
+        }
+    }
+
+    async fn get_task_view_record(
+        &self,
+        reference: &str,
+        journal: &Journal,
+    ) -> std::result::Result<Task, TrackerError> {
+        match self {
+            Self::Local(local) => local.get_task(reference).await,
+            Self::Jira(jira) => {
+                if let Some(task) = jira.cached_task(reference) {
+                    return Ok(task);
+                }
+                if let Some(task_id) = TaskId::new(reference.trim())
+                    && let Some(jrec) = journal
+                        .get_task(jira.tracker_id(), &task_id)
+                        .await
+                        .ok()
+                        .flatten()
+                {
+                    return Ok(synthesize_task_from_journal(&jrec));
+                }
+                Err(TrackerError::NotFound {
+                    task_id: reference.to_owned(),
+                })
+            }
+        }
+    }
+}
+
+pub(crate) fn synthesize_task_from_journal(jrec: &JournalTaskRecord) -> Task {
+    let state = match jrec.state {
+        JournalState::Done => TrackerState::Done,
+        JournalState::Canceled => TrackerState::Canceled,
+        _ => TrackerState::Open,
+    };
+    let dispatchability = match state {
+        TrackerState::Open => Dispatchability::Eligible,
+        TrackerState::Done => Dispatchability::Ineligible {
+            reason: "task is already Done".to_owned(),
+        },
+        TrackerState::Canceled => Dispatchability::Ineligible {
+            reason: "task is Canceled".to_owned(),
+        },
+    };
+    Task {
+        tracker_id: jrec.tracker_id.clone(),
+        id: jrec.task_id.clone(),
+        identifier: jrec.task_id.as_str().to_owned(),
+        title: format!("Task {}", jrec.task_id),
+        description: None,
+        state,
+        revision: jrec.tracker_revision_at_claim.unwrap_or(0),
+        created_at: None,
+        updated_at: Some(jrec.updated_at),
+        priority: None,
+        labels: Vec::new(),
+        provider: jrec.pinned_route.as_ref().map(|r| r.provider.clone()),
+        category: None,
+        dependencies: Vec::new(),
+        dispatchability,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PersistedTrackerState {
+    pub kind: TrackerKind,
+    pub tracker_id: String,
+}
+
+fn write_tracker_state(state_dir: &Path, kind: TrackerKind, tracker_id: &TrackerId) {
+    let payload = PersistedTrackerState {
+        kind,
+        tracker_id: tracker_id.as_str().to_owned(),
+    };
+    let temporary = state_dir.join("tracker-state.json.tmp");
+    let durable = state_dir.join("tracker-state.json");
+    if let Ok(encoded) = serde_json::to_string(&payload)
+        && fs::write(&temporary, encoded).is_ok()
+    {
+        let _ = fs::rename(&temporary, &durable);
+    }
+}
+
+pub(crate) fn read_tracker_state(state_dir: &Path) -> Option<PersistedTrackerState> {
+    let raw = fs::read_to_string(state_dir.join("tracker-state.json")).ok()?;
+    serde_json::from_str(&raw).ok()
 }
 
 #[derive(Clone)]
@@ -865,18 +1068,19 @@ pub(crate) async fn run_service_with_registry(
         );
     };
 
-    // 2. Validate workflow snapshot before dispatch.
+    // 2. Validate workflow snapshot and tracker configuration before dispatch.
     let workflow = Arc::new(
         Workflow::load(&workflow_path)
             .with_context(|| format!("failed to load workflow `{}`", workflow_path.display()))?,
     );
-    anyhow::ensure!(
-        workflow.config.tracker.kind == phase1_tracker_kind(),
-        "tracker kind `{}` is not supported by symphony-trackers",
-        workflow.config.tracker.kind
-    );
+    validate_tracker_config(&workflow.config.tracker).with_context(|| {
+        format!(
+            "invalid tracker configuration for kind `{}`",
+            workflow.config.tracker.kind
+        )
+    })?;
 
-    // 3. Open shared SQLite DB, journal, and local tracker.
+    // 3. Open shared SQLite DB, journal, and configured tracker.
     let db = ProjectDb::open(&paths.db_path).with_context(|| {
         format!(
             "failed to open project database `{}`",
@@ -884,7 +1088,9 @@ pub(crate) async fn run_service_with_registry(
         )
     })?;
     let journal = Journal::new(db.clone()).context("failed to initialize runtime journal")?;
-    let tracker = Arc::new(LocalTracker::new(db).context("failed to initialize local tracker")?);
+    let tracker = ServiceTracker::from_workflow_and_db(&workflow, db)?;
+    let shared_tracker = Arc::new(tracker.clone());
+    write_tracker_state(&paths.state_dir, tracker.kind(), tracker.tracker_id());
     let logger = Arc::new(RotatingLogWriter::new(
         paths.project_id.clone(),
         paths.logs_dir.clone(),
@@ -935,7 +1141,7 @@ pub(crate) async fn run_service_with_registry(
                 paths.locks_dir.clone(),
                 paths.receipts_dir.clone(),
                 paths.evidence_dir.clone(),
-                tracker.clone(),
+                shared_tracker.clone(),
                 journal.clone(),
                 logger.clone(),
                 adapters.clone(),
@@ -943,7 +1149,7 @@ pub(crate) async fn run_service_with_registry(
             let (scheduler, handle) = Scheduler::new(
                 workflow.config.clone(),
                 workflow.digest.clone(),
-                tracker.clone(),
+                shared_tracker.clone(),
                 journal.clone(),
                 spawner,
                 Arc::new(adapters.clone()),
@@ -996,7 +1202,7 @@ pub(crate) async fn run_service_with_registry(
             let (scheduler, handle) = Scheduler::new(
                 workflow.config.clone(),
                 workflow.digest.clone(),
-                tracker.clone(),
+                shared_tracker.clone(),
                 journal.clone(),
                 spawner,
                 Arc::new(FixtureWorkerPrecheck),
@@ -1024,7 +1230,7 @@ pub(crate) async fn run_service_with_registry(
             let (scheduler, handle) = Scheduler::new(
                 workflow.config.clone(),
                 workflow.digest.clone(),
-                tracker.clone(),
+                shared_tracker.clone(),
                 journal.clone(),
                 spawner,
                 Arc::new(FixtureWorkerPrecheck),
@@ -1255,9 +1461,9 @@ fn spawn_workflow_watcher(
                 WatcherProbeState::Error(err_msg) => (Err(err_msg.clone()), None),
                 WatcherProbeState::Present(_) => match Workflow::load(&workflow_path) {
                     Ok(loaded) => {
-                        if loaded.config.tracker.kind != phase1_tracker_kind() {
+                        if let Err(err) = validate_tracker_config(&loaded.config.tracker) {
                             let msg = format!(
-                                "tracker kind `{}` is not supported by symphony-trackers",
+                                "invalid tracker configuration for kind `{}`: {err}",
                                 loaded.config.tracker.kind
                             );
                             (Err(msg), None)
@@ -1376,7 +1582,7 @@ fn is_git_dir_candidate(dir: &Path) -> bool {
 async fn handle_ipc_connection(
     stream: UnixStream,
     paths: ProjectPaths,
-    tracker: Arc<LocalTracker>,
+    tracker: ServiceTracker,
     journal: Journal,
     handle: SchedulerHandle,
     svc_ctx: ServiceContext,
@@ -1422,7 +1628,7 @@ async fn write_response(
 async fn dispatch_ipc(
     req: IpcRequest,
     paths: &ProjectPaths,
-    tracker: &Arc<LocalTracker>,
+    tracker: &ServiceTracker,
     journal: &Journal,
     handle: &SchedulerHandle,
     svc_ctx: &ServiceContext,
@@ -1485,14 +1691,18 @@ async fn dispatch_ipc(
             parent,
             workspace_key,
         } => {
+            let local = match tracker.require_local("task add") {
+                Ok(local) => local,
+                Err(resp) => return (resp, None),
+            };
             let parent_task_id = match parent {
-                Some(ref pref) => match tracker.resolve_task_id(pref).await {
+                Some(ref pref) => match local.resolve_task_id(pref).await {
                     Ok(pid) => Some(pid),
                     Err(err) => return (tracker_err_to_ipc(err), None),
                 },
                 None => None,
             };
-            match tracker.add_task(input).await {
+            match local.add_task(input).await {
                 Ok(outcome) => {
                     if mode.is_some()
                         || owner.is_some()
@@ -1508,7 +1718,7 @@ async fn dispatch_ipc(
                         );
                         if let Err(err) = journal
                             .initialize_task_interaction(
-                                tracker.tracker_id(),
+                                local.tracker_id(),
                                 &outcome.task.id,
                                 mode,
                                 resolved.mode,
@@ -1546,76 +1756,87 @@ async fn dispatch_ipc(
                 Err(err) => (IpcResponse::err("read_error", false, err), None),
             }
         }
-        IpcRequest::TaskShow { reference } => match tracker.get_task(&reference).await {
-            Ok(task) => {
-                let jrec = journal
-                    .get_task(tracker.tracker_id(), &task.id)
-                    .await
-                    .ok()
-                    .flatten();
-                let route = if jrec.is_none() {
-                    journal
-                        .get_route_status(tracker.tracker_id(), &task.id)
+        IpcRequest::TaskShow { reference } => {
+            match tracker.get_task_view_record(&reference, journal).await {
+                Ok(task) => {
+                    let jrec = journal
+                        .get_task(tracker.tracker_id(), &task.id)
                         .await
                         .ok()
-                        .flatten()
-                } else {
-                    None
-                };
-                let provider_usage = journal
-                    .task_provider_usage(tracker.tracker_id(), &task.id)
-                    .await
-                    .unwrap_or_default();
-                let fallback_decisions = journal
-                    .list_fallback_decisions_for_task(&task.id)
-                    .await
-                    .unwrap_or_default();
-                let failed_providers = journal
-                    .fallback_summaries(tracker.tracker_id(), Some(&task.id))
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .next()
-                    .map(|summary| summary.failed_providers)
-                    .unwrap_or_default();
-                let workflow = svc_ctx.current_workflow();
-                let view = TaskView::from_parts(true, task, jrec)
-                    .with_route_status(route)
-                    .with_accounting(
-                        provider_usage,
-                        fallback_decisions,
-                        failed_providers,
-                        Some(&workflow.config),
-                        env_advisory_token_budget(),
-                    );
-                (IpcResponse::ok(&view), None)
+                        .flatten();
+                    let route = if jrec.is_none() {
+                        journal
+                            .get_route_status(tracker.tracker_id(), &task.id)
+                            .await
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    };
+                    let provider_usage = journal
+                        .task_provider_usage(tracker.tracker_id(), &task.id)
+                        .await
+                        .unwrap_or_default();
+                    let fallback_decisions = journal
+                        .list_fallback_decisions_for_task(&task.id)
+                        .await
+                        .unwrap_or_default();
+                    let failed_providers = journal
+                        .fallback_summaries(tracker.tracker_id(), Some(&task.id))
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .next()
+                        .map(|summary| summary.failed_providers)
+                        .unwrap_or_default();
+                    let workflow = svc_ctx.current_workflow();
+                    let view = TaskView::from_parts(true, task, jrec)
+                        .with_route_status(route)
+                        .with_accounting(
+                            provider_usage,
+                            fallback_decisions,
+                            failed_providers,
+                            Some(&workflow.config),
+                            env_advisory_token_budget(),
+                        );
+                    (IpcResponse::ok(&view), None)
+                }
+                Err(err) => (tracker_err_to_ipc(err), None),
             }
-            Err(err) => (tracker_err_to_ipc(err), None),
-        },
+        }
         IpcRequest::TaskPriority {
             reference,
             priority,
             expected_revision,
-        } => match tracker
-            .set_priority(&reference, priority, expected_revision)
-            .await
-        {
-            Ok(task) => {
-                let _ = handle.trigger_tick().await;
-                let jrec = journal
-                    .get_task(tracker.tracker_id(), &task.id)
-                    .await
-                    .ok()
-                    .flatten();
-                let view = TaskView::from_parts(true, task, jrec);
-                (IpcResponse::ok(&view), None)
+        } => {
+            let local = match tracker.require_local("task priority") {
+                Ok(local) => local,
+                Err(resp) => return (resp, None),
+            };
+            match local
+                .set_priority(&reference, priority, expected_revision)
+                .await
+            {
+                Ok(task) => {
+                    let _ = handle.trigger_tick().await;
+                    let jrec = journal
+                        .get_task(local.tracker_id(), &task.id)
+                        .await
+                        .ok()
+                        .flatten();
+                    let view = TaskView::from_parts(true, task, jrec);
+                    (IpcResponse::ok(&view), None)
+                }
+                Err(err) => (tracker_err_to_ipc(err), None),
             }
-            Err(err) => (tracker_err_to_ipc(err), None),
-        },
+        }
         IpcRequest::TaskCancel { reference, reason } => {
-            match tracker.resolve_task_id(&reference).await {
+            match tracker.resolve_task_id(&reference, journal).await {
                 Ok(task_id) => match handle.cancel_task(task_id.clone(), reason).await {
-                    Ok(_outcome) => match tracker.get_task(task_id.as_str()).await {
+                    Ok(_outcome) => match tracker
+                        .get_task_view_record(task_id.as_str(), journal)
+                        .await
+                    {
                         Ok(task) => {
                             let jrec = journal
                                 .get_task(tracker.tracker_id(), &task.id)
@@ -1639,7 +1860,7 @@ async fn dispatch_ipc(
             add_seconds,
             add_tokens,
             expected_revision,
-        } => match tracker.resolve_task_id(&reference).await {
+        } => match tracker.resolve_task_id(&reference, journal).await {
             Ok(task_id) => {
                 let req = OperatorRetryRequest {
                     changes: changes.map(|c| redact_and_bound(&c, MAX_FEEDBACK_BYTES)),
@@ -1652,7 +1873,10 @@ async fn dispatch_ipc(
                 match handle.retry_task(task_id.clone(), req).await {
                     Ok((jrec, _new_rev)) => {
                         let _ = handle.trigger_tick().await;
-                        match tracker.get_task(task_id.as_str()).await {
+                        match tracker
+                            .get_task_view_record(task_id.as_str(), journal)
+                            .await
+                        {
                             Ok(task) => {
                                 let view = TaskView::from_parts(true, task, Some(jrec));
                                 (IpcResponse::ok(&view), None)
@@ -1665,84 +1889,97 @@ async fn dispatch_ipc(
             }
             Err(err) => (tracker_err_to_ipc(err), None),
         },
-        IpcRequest::TaskVerify { reference } => match tracker.resolve_task_id(&reference).await {
-            Ok(task_id) => match handle.verify_task(task_id.clone()).await {
-                Ok(jrec) => {
-                    if !svc_ctx.is_autonomous {
-                        return match tracker.get_task(task_id.as_str()).await {
-                            Ok(task) => {
-                                let view = TaskView::from_parts(true, task, Some(jrec));
-                                (IpcResponse::ok(&view), None)
-                            }
-                            Err(err) => (tracker_err_to_ipc(err), None),
-                        };
+        IpcRequest::TaskVerify { reference } => {
+            match tracker.resolve_task_id(&reference, journal).await {
+                Ok(task_id) => match handle.verify_task(task_id.clone()).await {
+                    Ok(jrec) => {
+                        if !svc_ctx.is_autonomous {
+                            return match tracker
+                                .get_task_view_record(task_id.as_str(), journal)
+                                .await
+                            {
+                                Ok(task) => {
+                                    let view = TaskView::from_parts(true, task, Some(jrec));
+                                    (IpcResponse::ok(&view), None)
+                                }
+                                Err(err) => (tracker_err_to_ipc(err), None),
+                            };
+                        }
+                        let verify_resp =
+                            run_operator_verify(paths, tracker, journal, svc_ctx, &task_id, &jrec)
+                                .await;
+                        (verify_resp, None)
                     }
-                    let verify_resp =
-                        run_operator_verify(paths, tracker, journal, svc_ctx, &task_id, &jrec)
-                            .await;
-                    (verify_resp, None)
-                }
-                Err(err) => (journal_err_to_ipc(err), None),
-            },
-            Err(err) => (tracker_err_to_ipc(err), None),
-        },
+                    Err(err) => (journal_err_to_ipc(err), None),
+                },
+                Err(err) => (tracker_err_to_ipc(err), None),
+            }
+        }
         IpcRequest::TaskDone {
             reference,
             expected_revision,
-        } => match tracker.resolve_task_id(&reference).await {
-            Ok(task_id) => {
-                // Revalidate worktree content_digest against the latest passing verification record.
-                if let Ok(Some(jrec)) = journal.get_task(tracker.tracker_id(), &task_id).await
-                    && let (Some(identity), Some(expected_digest)) = (
-                        jrec.worktree_identity.as_deref(),
-                        jrec.verified_content_digest.as_deref(),
-                    )
-                    && WorktreeRecord::from_identity_string(identity).is_ok()
-                    && let Err(err) = revalidate_worktree_digest(identity, expected_digest)
-                {
-                    return (
-                        IpcResponse::err("worktree_changed", false, err.to_string()),
-                        None,
-                    );
-                }
-                match handle.mark_done(task_id.clone(), expected_revision).await {
-                    Ok((jrec, _rev)) => {
-                        let _ = handle.trigger_tick().await;
-                        match tracker.get_task(task_id.as_str()).await {
-                            Ok(task) => {
-                                let view = TaskView::from_parts(true, task, Some(jrec));
-                                (IpcResponse::ok(&view), None)
+        } => {
+            let local = match tracker.require_local("task done") {
+                Ok(local) => local,
+                Err(resp) => return (resp, None),
+            };
+            match local.resolve_task_id(&reference).await {
+                Ok(task_id) => {
+                    // Revalidate worktree content_digest against the latest passing verification record.
+                    if let Ok(Some(jrec)) = journal.get_task(local.tracker_id(), &task_id).await
+                        && let (Some(identity), Some(expected_digest)) = (
+                            jrec.worktree_identity.as_deref(),
+                            jrec.verified_content_digest.as_deref(),
+                        )
+                        && WorktreeRecord::from_identity_string(identity).is_ok()
+                        && let Err(err) = revalidate_worktree_digest(identity, expected_digest)
+                    {
+                        return (
+                            IpcResponse::err("worktree_changed", false, err.to_string()),
+                            None,
+                        );
+                    }
+                    match handle.mark_done(task_id.clone(), expected_revision).await {
+                        Ok((jrec, _rev)) => {
+                            let _ = handle.trigger_tick().await;
+                            match local.get_task(task_id.as_str()).await {
+                                Ok(task) => {
+                                    let view = TaskView::from_parts(true, task, Some(jrec));
+                                    (IpcResponse::ok(&view), None)
+                                }
+                                Err(err) => (tracker_err_to_ipc(err), None),
                             }
-                            Err(err) => (tracker_err_to_ipc(err), None),
                         }
+                        Err(err) => (journal_err_to_ipc(err), None),
+                    }
+                }
+                Err(err) => (tracker_err_to_ipc(err), None),
+            }
+        }
+        IpcRequest::Logs { reference, limit } => {
+            match tracker.get_task_view_record(&reference, journal).await {
+                Ok(task) => match journal
+                    .list_events(tracker.tracker_id(), &task.id, limit)
+                    .await
+                {
+                    Ok(mut events) => {
+                        for ev in &mut events {
+                            ev.message = redact_secrets(&ev.message);
+                        }
+                        let view = LogsView {
+                            service_running: true,
+                            snapshot_mode: SNAPSHOT_MODE_LIVE.to_owned(),
+                            task_id: task.id.as_str().to_owned(),
+                            identifier: task.identifier,
+                            events,
+                        };
+                        (IpcResponse::ok(&view), None)
                     }
                     Err(err) => (journal_err_to_ipc(err), None),
-                }
+                },
+                Err(err) => (tracker_err_to_ipc(err), None),
             }
-            Err(err) => (tracker_err_to_ipc(err), None),
-        },
-        IpcRequest::Logs { reference, limit } => match tracker.get_task(&reference).await {
-            Ok(task) => match journal
-                .list_events(tracker.tracker_id(), &task.id, limit)
-                .await
-            {
-                Ok(mut events) => {
-                    for ev in &mut events {
-                        ev.message = redact_secrets(&ev.message);
-                    }
-                    let view = LogsView {
-                        service_running: true,
-                        snapshot_mode: SNAPSHOT_MODE_LIVE.to_owned(),
-                        task_id: task.id.as_str().to_owned(),
-                        identifier: task.identifier,
-                        events,
-                    };
-                    (IpcResponse::ok(&view), None)
-                }
-                Err(err) => (journal_err_to_ipc(err), None),
-            },
-            Err(err) => (tracker_err_to_ipc(err), None),
-        },
+        }
         IpcRequest::ModeShow => {
             let meta = journal.get_service_meta().await.unwrap_or_default();
             let project_mode =
@@ -1792,18 +2029,22 @@ async fn dispatch_ipc(
             }
             Err(err) => (journal_err_to_ipc(err), None),
         },
-        IpcRequest::TaskMode { reference, mode } => match tracker.resolve_task_id(&reference).await
-        {
-            Ok(task_id) => match handle.set_task_mode(task_id, mode).await {
-                Ok(receipt) => (IpcResponse::ok(&receipt), None),
-                Err(err) => (journal_err_to_ipc(err), None),
-            },
-            Err(err) => (tracker_err_to_ipc(err), None),
-        },
+        IpcRequest::TaskMode { reference, mode } => {
+            match tracker.resolve_task_id(&reference, journal).await {
+                Ok(task_id) => match handle.set_task_mode(task_id, mode).await {
+                    Ok(receipt) => (IpcResponse::ok(&receipt), None),
+                    Err(err) => (journal_err_to_ipc(err), None),
+                },
+                Err(err) => (tracker_err_to_ipc(err), None),
+            }
+        }
         IpcRequest::TaskOwner { reference, owner } => {
-            match tracker.resolve_task_id(&reference).await {
+            match tracker.resolve_task_id(&reference, journal).await {
                 Ok(task_id) => match handle.set_task_owner(task_id.clone(), owner).await {
-                    Ok(jrec) => match tracker.get_task(task_id.as_str()).await {
+                    Ok(jrec) => match tracker
+                        .get_task_view_record(task_id.as_str(), journal)
+                        .await
+                    {
                         Ok(task) => {
                             let view = TaskView::from_parts(true, task, Some(jrec));
                             (IpcResponse::ok(&view), None)
@@ -1820,7 +2061,7 @@ async fn dispatch_ipc(
             request_id,
             revision,
             note,
-        } => match tracker.resolve_task_id(&reference).await {
+        } => match tracker.resolve_task_id(&reference, journal).await {
             Ok(task_id) => match handle
                 .resolve_interaction_request(
                     task_id.clone(),
@@ -1831,7 +2072,10 @@ async fn dispatch_ipc(
                 )
                 .await
             {
-                Ok((jrec, _req)) => match tracker.get_task(task_id.as_str()).await {
+                Ok((jrec, _req)) => match tracker
+                    .get_task_view_record(task_id.as_str(), journal)
+                    .await
+                {
                     Ok(task) => (
                         IpcResponse::ok(&TaskView::from_parts(true, task, Some(jrec))),
                         None,
@@ -1847,7 +2091,7 @@ async fn dispatch_ipc(
             request_id,
             revision,
             reason,
-        } => match tracker.resolve_task_id(&reference).await {
+        } => match tracker.resolve_task_id(&reference, journal).await {
             Ok(task_id) => match handle
                 .resolve_interaction_request(
                     task_id.clone(),
@@ -1858,7 +2102,10 @@ async fn dispatch_ipc(
                 )
                 .await
             {
-                Ok((jrec, _req)) => match tracker.get_task(task_id.as_str()).await {
+                Ok((jrec, _req)) => match tracker
+                    .get_task_view_record(task_id.as_str(), journal)
+                    .await
+                {
                     Ok(task) => (
                         IpcResponse::ok(&TaskView::from_parts(true, task, Some(jrec))),
                         None,
@@ -1874,7 +2121,7 @@ async fn dispatch_ipc(
             request_id,
             revision,
             answer,
-        } => match tracker.resolve_task_id(&reference).await {
+        } => match tracker.resolve_task_id(&reference, journal).await {
             Ok(task_id) => match handle
                 .resolve_interaction_request(
                     task_id.clone(),
@@ -1885,7 +2132,10 @@ async fn dispatch_ipc(
                 )
                 .await
             {
-                Ok((jrec, _req)) => match tracker.get_task(task_id.as_str()).await {
+                Ok((jrec, _req)) => match tracker
+                    .get_task_view_record(task_id.as_str(), journal)
+                    .await
+                {
                     Ok(task) => (
                         IpcResponse::ok(&TaskView::from_parts(true, task, Some(jrec))),
                         None,
@@ -1899,55 +2149,61 @@ async fn dispatch_ipc(
         IpcRequest::TaskDecompose {
             parent_reference,
             subtasks,
-        } => match tracker.resolve_task_id(&parent_reference).await {
-            Ok(parent_id) => {
-                let mut created = Vec::new();
-                for spec in subtasks {
-                    let input = symphony_trackers::CreateTaskInput {
-                        idempotency_key: None,
-                        title: spec.title,
-                        description: spec.description,
-                        priority: None,
-                        labels: vec!["collaborate".to_owned()],
-                        dependencies: Vec::new(),
-                        category: None,
-                        provider: None,
-                        created_at: None,
+        } => {
+            let local = match tracker.require_local("task decompose") {
+                Ok(local) => local,
+                Err(resp) => return (resp, None),
+            };
+            match local.resolve_task_id(&parent_reference).await {
+                Ok(parent_id) => {
+                    let mut created = Vec::new();
+                    for spec in subtasks {
+                        let input = symphony_trackers::CreateTaskInput {
+                            idempotency_key: None,
+                            title: spec.title,
+                            description: spec.description,
+                            priority: None,
+                            labels: vec!["collaborate".to_owned()],
+                            dependencies: Vec::new(),
+                            category: None,
+                            provider: None,
+                            created_at: None,
+                        };
+                        let outcome = match local.add_task(input).await {
+                            Ok(o) => o,
+                            Err(err) => return (tracker_err_to_ipc(err), None),
+                        };
+                        let jrec = match journal
+                            .initialize_task_interaction(
+                                local.tracker_id(),
+                                &outcome.task.id,
+                                Some(ExecutionMode::Collaborate),
+                                ExecutionMode::Collaborate,
+                                spec.owner,
+                                Some(parent_id.clone()),
+                                spec.workspace_key,
+                                Utc::now(),
+                            )
+                            .await
+                        {
+                            Ok(r) => r,
+                            Err(err) => return (journal_err_to_ipc(err), None),
+                        };
+                        created.push(TaskView::from_parts(true, outcome.task, Some(jrec)));
+                    }
+                    let _ = handle.trigger_tick().await;
+                    let view = DecomposeView {
+                        service_running: true,
+                        parent_task_id: parent_id.as_str().to_owned(),
+                        subtasks: created,
                     };
-                    let outcome = match tracker.add_task(input).await {
-                        Ok(o) => o,
-                        Err(err) => return (tracker_err_to_ipc(err), None),
-                    };
-                    let jrec = match journal
-                        .initialize_task_interaction(
-                            tracker.tracker_id(),
-                            &outcome.task.id,
-                            Some(ExecutionMode::Collaborate),
-                            ExecutionMode::Collaborate,
-                            spec.owner,
-                            Some(parent_id.clone()),
-                            spec.workspace_key,
-                            Utc::now(),
-                        )
-                        .await
-                    {
-                        Ok(r) => r,
-                        Err(err) => return (journal_err_to_ipc(err), None),
-                    };
-                    created.push(TaskView::from_parts(true, outcome.task, Some(jrec)));
+                    (IpcResponse::ok(&view), None)
                 }
-                let _ = handle.trigger_tick().await;
-                let view = DecomposeView {
-                    service_running: true,
-                    parent_task_id: parent_id.as_str().to_owned(),
-                    subtasks: created,
-                };
-                (IpcResponse::ok(&view), None)
+                Err(err) => (tracker_err_to_ipc(err), None),
             }
-            Err(err) => (tracker_err_to_ipc(err), None),
-        },
+        }
         IpcRequest::TaskMessage { reference, text } => {
-            match tracker.resolve_task_id(&reference).await {
+            match tracker.resolve_task_id(&reference, journal).await {
                 Ok(task_id) => match handle.send_session_message(task_id, text).await {
                     Ok(outcome) => (IpcResponse::ok(&outcome), None),
                     Err(err) => (journal_err_to_ipc(err), None),
@@ -1956,7 +2212,7 @@ async fn dispatch_ipc(
             }
         }
         IpcRequest::TaskLearnHint { reference } => {
-            match tracker.resolve_task_id(&reference).await {
+            match tracker.resolve_task_id(&reference, journal).await {
                 Ok(task_id) => match handle.learn_hint(task_id.clone()).await {
                     Ok((jrec, hint)) => {
                         let (revealed, total) = jrec
@@ -1979,7 +2235,7 @@ async fn dispatch_ipc(
             }
         }
         IpcRequest::TaskLearnSubmit { reference, notes } => {
-            match tracker.resolve_task_id(&reference).await {
+            match tracker.resolve_task_id(&reference, journal).await {
                 Ok(task_id) => {
                     let digest = if let Ok(Some(jrec)) =
                         journal.get_task(tracker.tracker_id(), &task_id).await
@@ -1993,7 +2249,10 @@ async fn dispatch_ipc(
                         None
                     };
                     match handle.learn_submit(task_id.clone(), digest, notes).await {
-                        Ok(jrec) => match tracker.get_task(task_id.as_str()).await {
+                        Ok(jrec) => match tracker
+                            .get_task_view_record(task_id.as_str(), journal)
+                            .await
+                        {
                             Ok(task) => (
                                 IpcResponse::ok(&TaskView::from_parts(true, task, Some(jrec))),
                                 None,
@@ -2011,14 +2270,17 @@ async fn dispatch_ipc(
 
 async fn run_operator_verify(
     paths: &ProjectPaths,
-    tracker: &Arc<LocalTracker>,
+    tracker: &ServiceTracker,
     journal: &Journal,
     svc_ctx: &ServiceContext,
     task_id: &symphony_core::TaskId,
     jrec: &symphony_core::JournalTaskRecord,
 ) -> IpcResponse {
     let start = std::time::Instant::now();
-    let task = match tracker.get_task(task_id.as_str()).await {
+    let task = match tracker
+        .get_task_view_record(task_id.as_str(), journal)
+        .await
+    {
         Ok(t) => t,
         Err(err) => return tracker_err_to_ipc(err),
     };
@@ -2238,27 +2500,57 @@ async fn run_operator_verify(
 }
 
 async fn build_task_views_live(
-    tracker: &Arc<LocalTracker>,
+    tracker: &ServiceTracker,
     journal: &Journal,
     state_filter: Option<symphony_core::TrackerState>,
 ) -> std::result::Result<Vec<TaskView>, String> {
-    let tasks = match state_filter {
-        Some(st) => tracker.by_states(&[st]).await,
-        None => tracker.list_all().await,
-    }
-    .map_err(|e| e.to_string())?;
     let jrows = journal
         .list_tasks(tracker.tracker_id())
         .await
         .map_err(|e| e.to_string())?;
-    let jmap: HashMap<_, _> = jrows.into_iter().map(|r| (r.task_id.clone(), r)).collect();
-    Ok(tasks
-        .into_iter()
-        .map(|task| {
-            let jrec = jmap.get(&task.id).cloned();
-            TaskView::from_parts(true, task, jrec)
-        })
-        .collect())
+    let mut jmap: HashMap<_, _> = jrows.into_iter().map(|r| (r.task_id.clone(), r)).collect();
+
+    match tracker {
+        ServiceTracker::Local(local) => {
+            let tasks = match state_filter {
+                Some(st) => local.by_states(&[st]).await,
+                None => local.list_all().await,
+            }
+            .map_err(|e| e.to_string())?;
+            Ok(tasks
+                .into_iter()
+                .map(|task| {
+                    let jrec = jmap.remove(&task.id);
+                    TaskView::from_parts(true, task, jrec)
+                })
+                .collect())
+        }
+        ServiceTracker::Jira(jira) => {
+            let mut tasks: Vec<Task> = jira.cached_tasks();
+            let mut seen: std::collections::HashSet<TaskId> =
+                tasks.iter().map(|t| t.id.clone()).collect();
+            for jrec in jmap.values() {
+                if seen.insert(jrec.task_id.clone()) {
+                    tasks.push(synthesize_task_from_journal(jrec));
+                }
+            }
+            if let Some(st) = state_filter {
+                tasks.retain(|task| task.state == st);
+            }
+            tasks.sort_by(|a, b| {
+                a.identifier
+                    .cmp(&b.identifier)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            Ok(tasks
+                .into_iter()
+                .map(|task| {
+                    let jrec = jmap.remove(&task.id);
+                    TaskView::from_parts(true, task, jrec)
+                })
+                .collect())
+        }
+    }
 }
 
 fn tracker_err_to_ipc(err: symphony_core::TrackerError) -> IpcResponse {
