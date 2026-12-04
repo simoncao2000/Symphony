@@ -3,6 +3,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[path = "support/fixture_route.rs"]
+mod fixture_route;
+
 use chrono::{DateTime, TimeZone, Utc};
 use symphony_core::{
     AgentError, Attempt, BoxFuture, ClaimRequest, Clock, DependencyRef, Dispatchability, Journal,
@@ -211,6 +214,8 @@ fn make_task(
     state: TrackerState,
 ) -> Task {
     Task {
+        provider: None,
+        category: None,
         tracker_id: TrackerId::new(tracker_id).unwrap(),
         id: TaskId::new(id).unwrap(),
         identifier: identifier.to_owned(),
@@ -645,6 +650,7 @@ async fn b1_deterministic_ranking_required_labels_and_advisory_blockers() {
         tracker,
         journal,
         worker.clone(),
+        std::sync::Arc::new(fixture_route::FixturePrecheck),
         clock,
     );
     let sched_task = tokio::spawn(scheduler.run());
@@ -832,6 +838,7 @@ async fn b2_journal_admission_excludes_halted_claimed_and_terminal_and_enforces_
     let first_claim = journal
         .claim_task_atomic(
             ClaimRequest {
+                resolved_route: None,
                 tracker_id: tracker_id.clone(),
                 task_id: TaskId::new("already-claimed").unwrap(),
                 expected_tracker_revision: 1,
@@ -851,6 +858,7 @@ async fn b2_journal_admission_excludes_halted_claimed_and_terminal_and_enforces_
     let duplicate_claim = journal
         .claim_task_atomic(
             ClaimRequest {
+                resolved_route: None,
                 tracker_id: tracker_id.clone(),
                 task_id: TaskId::new("already-claimed").unwrap(),
                 expected_tracker_revision: 1,
@@ -881,6 +889,7 @@ async fn b2_journal_admission_excludes_halted_claimed_and_terminal_and_enforces_
         tracker,
         journal.clone(),
         worker.clone(),
+        std::sync::Arc::new(fixture_route::FixturePrecheck),
         clock,
     );
     let sched_task = tokio::spawn(scheduler.run());
@@ -967,6 +976,7 @@ async fn b3_slot_saturation_and_failure_injection_reconciliation() {
         tracker.clone(),
         journal.clone(),
         worker.clone(),
+        std::sync::Arc::new(fixture_route::FixturePrecheck),
         clock.clone(),
     );
     let sched_task = tokio::spawn(scheduler.run());
@@ -1146,6 +1156,7 @@ async fn b3_slot_saturation_and_failure_injection_reconciliation() {
         tracker2,
         journal2,
         worker2,
+        std::sync::Arc::new(fixture_route::FixturePrecheck),
         clock,
     );
     let sched_task2 = tokio::spawn(sched2.run());
@@ -1198,6 +1209,7 @@ async fn b4_failure_retry_backoff_10_20_40_and_restart_cannot_bypass_cap() {
         tracker.clone(),
         journal1.clone(),
         worker1.clone(),
+        std::sync::Arc::new(fixture_route::FixturePrecheck),
         clock.clone(),
     );
     let sched_task1 = tokio::spawn(sched1.run());
@@ -1254,6 +1266,7 @@ async fn b4_failure_retry_backoff_10_20_40_and_restart_cannot_bypass_cap() {
         tracker.clone(),
         journal2.clone(),
         worker2.clone(),
+        std::sync::Arc::new(fixture_route::FixturePrecheck),
         clock.clone(),
     );
     let sched_task2 = tokio::spawn(sched2.run());
@@ -1313,6 +1326,7 @@ async fn b4_failure_retry_backoff_10_20_40_and_restart_cannot_bypass_cap() {
         tracker,
         journal3,
         worker3.clone(),
+        std::sync::Arc::new(fixture_route::FixturePrecheck),
         clock,
     );
     let sched_task3 = tokio::spawn(sched3.run());
@@ -1363,6 +1377,7 @@ async fn b4_configured_backoff_ceiling_clamps_exponential_growth() {
         tracker,
         journal,
         worker.clone(),
+        std::sync::Arc::new(fixture_route::FixturePrecheck),
         clock,
     );
     let sched_task = tokio::spawn(sched.run());
@@ -1442,6 +1457,7 @@ async fn b4_slot_contention_consumes_zero_retries() {
         tracker.clone(),
         journal.clone(),
         worker.clone(),
+        std::sync::Arc::new(fixture_route::FixturePrecheck),
         clock,
     );
     let sched_task = tokio::spawn(sched.run());
@@ -1612,6 +1628,7 @@ async fn c3_hook_startup_reconciliation_receipt_vs_missing_fencing() {
         journal
             .claim_task_atomic(
                 ClaimRequest {
+                    resolved_route: None,
                     tracker_id: tracker_id.clone(),
                     task_id: id.clone(),
                     expected_tracker_revision: 1,

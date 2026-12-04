@@ -4,10 +4,13 @@
 
 pub mod codex;
 
+pub use codex::{CodexAgent, CodexAgentFactory};
 pub use symphony_core::policy::{
     AccountClass, AccountObservation, ApprovalPolicy, AuthorizationError, AuthorizedExecution,
-    Availability, CapabilityStatus, ModelCapability, ModelId, ProfileConfinement, ProfileName,
-    ProfileObservation, REQUIRED_PROFILE_NAME, ReasoningEffort, authorize_discovery,
+    Availability, CODEX_PROVIDER_ID, CapabilityStatus, ConfinementEvidence, ConfinementKind,
+    ModelCapability, ModelId, ProfileConfinement, ProfileName, ProfileObservation,
+    ProviderCapabilities, ProviderId, REQUIRED_PROFILE_NAME, ReasoningEffort, TaskCategory,
+    authorize_discovery, authorize_provider_discovery,
 };
 
 /// Returns the operator-owned confinement profile name required by the Codex adapter in Phase 1.

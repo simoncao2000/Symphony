@@ -201,10 +201,7 @@ pub async fn reconcile_terminal_worktrees(
             continue;
         };
 
-        let evidence_intact = rec
-            .evidence_path
-            .as_deref()
-            .is_some_and(|p| p.is_file());
+        let evidence_intact = rec.evidence_path.as_deref().is_some_and(|p| p.is_file());
         if !evidence_intact {
             let reason = "unreviewed worktree (independent verification evidence missing); retaining worktree".to_owned();
             record_retained_if_changed(journal, tracker_id, &rec, &reason, now).await;
@@ -217,12 +214,9 @@ pub async fn reconcile_terminal_worktrees(
         }
 
         // Worker must be completely stopped (no active worker, not fenced, no active claim, lock free).
-        if active_task_ids.contains(&rec.task_id)
-            || rec.fenced
-            || rec.claimed_generation.is_some()
+        if active_task_ids.contains(&rec.task_id) || rec.fenced || rec.claimed_generation.is_some()
         {
-            let reason =
-                "worker still active, claimed, or fenced; retaining worktree".to_owned();
+            let reason = "worker still active, claimed, or fenced; retaining worktree".to_owned();
             record_retained_if_changed(journal, tracker_id, &rec, &reason, now).await;
             report.retained.push(CleanupAction::Retained {
                 task_id: Some(rec.task_id),
@@ -248,8 +242,7 @@ pub async fn reconcile_terminal_worktrees(
 
         match WorktreeExecutionLock::is_held(&lock_path) {
             Ok(true) => {
-                let reason =
-                    "worker execution lock still held; retaining worktree".to_owned();
+                let reason = "worker execution lock still held; retaining worktree".to_owned();
                 record_retained_if_changed(journal, tracker_id, &rec, &reason, now).await;
                 report.retained.push(CleanupAction::Retained {
                     task_id: Some(rec.task_id),
@@ -260,9 +253,8 @@ pub async fn reconcile_terminal_worktrees(
             }
             Ok(false) => {}
             Err(err) => {
-                let reason = format!(
-                    "failed to probe worker execution lock ({err}); retaining worktree"
-                );
+                let reason =
+                    format!("failed to probe worker execution lock ({err}); retaining worktree");
                 record_retained_if_changed(journal, tracker_id, &rec, &reason, now).await;
                 report.retained.push(CleanupAction::Retained {
                     task_id: Some(rec.task_id),
@@ -278,9 +270,8 @@ pub async fn reconcile_terminal_worktrees(
             .worktree_identity
             .as_deref()
             .ok_or_else(|| "missing worktree_identity in journal".to_owned())
-            .and_then(|raw| {
-                WorktreeRecord::from_identity_string(raw).map_err(|e| e.to_string())
-            }) {
+            .and_then(|raw| WorktreeRecord::from_identity_string(raw).map_err(|e| e.to_string()))
+        {
             Ok(r) => r,
             Err(err) => {
                 let reason = format!("ambiguously owned worktree: {err}");
@@ -295,7 +286,9 @@ pub async fn reconcile_terminal_worktrees(
         };
 
         if !wt_record.worktree_path.exists() {
-            let reason = "ambiguously owned worktree: recorded worktree path no longer exists on disk".to_owned();
+            let reason =
+                "ambiguously owned worktree: recorded worktree path no longer exists on disk"
+                    .to_owned();
             record_retained_if_changed(journal, tracker_id, &rec, &reason, now).await;
             report.retained.push(CleanupAction::Retained {
                 task_id: Some(rec.task_id),
@@ -376,7 +369,15 @@ pub async fn reconcile_terminal_worktrees(
                 ctx.workflow_digest.clone(),
             );
             before_remove_ran = true;
-            match run_supervised_hook(&manager, journal, hook_req, shutdown_rx.as_deref_mut(), Utc::now()).await {
+            match run_supervised_hook(
+                &manager,
+                journal,
+                hook_req,
+                shutdown_rx.as_deref_mut(),
+                Utc::now(),
+            )
+            .await
+            {
                 HookExecutionOutcome::Succeeded { .. } => {}
                 HookExecutionOutcome::Failed { exit_status, .. } => {
                     // Per upstream SPEC §9.4: before_remove failure is logged and ignored; cleanup proceeds.
@@ -495,7 +496,8 @@ pub async fn reconcile_terminal_worktrees(
         let exec_lock = match WorktreeExecutionLock::try_acquire(&lock_path) {
             Ok(Some(lock)) => lock,
             Ok(None) => {
-                let reason = "cleanup deferred: execution lock became held before removal".to_owned();
+                let reason =
+                    "cleanup deferred: execution lock became held before removal".to_owned();
                 record_retained_if_changed(journal, tracker_id, &rec, &reason, now).await;
                 report.retained.push(CleanupAction::Retained {
                     task_id: Some(rec.task_id),

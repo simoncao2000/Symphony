@@ -1,8 +1,8 @@
 # Symphony (Rust, Phases 1–3)
 
-A local-first Rust CLI that takes an eligible task from a queue to a **verified Git worktree ready for human review**. One foreground service runs the scheduling loop; its only agent is a private [Codex App Server](https://developers.openai.com/codex/app-server/) process using an authorized ChatGPT login, and its only tracker is a local SQLite task queue.
+A local-first Rust CLI that takes an eligible task from a queue to a **verified Git worktree ready for human review**. One foreground service runs the scheduling loop; its registered agent is a private [Codex App Server](https://developers.openai.com/codex/app-server/) process using an authorized ChatGPT login, and its only tracker is a local SQLite task queue.
 
-Phase 1 and Phase 2 are accepted on fixture-verified evidence; the live subscription-backed Codex check (F2) is **still open** pending separate operator authorization; see [docs/PHASE-1-PROGRESS.md](docs/PHASE-1-PROGRESS.md). Phase 2 adds supervised workspace lifecycle hooks, validated live workflow reload, and conservative terminal workspace cleanup with restart recovery; see [docs/PHASE-2-PROGRESS.md](docs/PHASE-2-PROGRESS.md). Phase 3 adds four human-interaction modes on the same engine (`auto`, `supervised`, `collaborate`, `learn`), verified with scripted providers and deterministic fixtures; no live provider check for Phase 3 has run yet. See [docs/PHASE-3-PLAN.md](docs/PHASE-3-PLAN.md).
+Phase 1 and Phase 2 are accepted on fixture-verified evidence; the live subscription-backed Codex check (F2) is **still open** pending separate operator authorization; see [docs/PHASE-1-PROGRESS.md](docs/PHASE-1-PROGRESS.md). Phase 2 adds supervised workspace lifecycle hooks, validated live workflow reload, and conservative terminal workspace cleanup with restart recovery; see [docs/PHASE-2-PROGRESS.md](docs/PHASE-2-PROGRESS.md). Phase 3 adds four human-interaction modes on the same engine (`auto`, `supervised`, `collaborate`, `learn`), verified with scripted providers and deterministic fixtures; no live provider check for Phase 3 has run yet. See [docs/PHASE-3-PLAN.md](docs/PHASE-3-PLAN.md). Phase 4A adds explicit provider routing and a reusable scripted adapter contract. See [docs/PHASE-4-PLAN.md](docs/PHASE-4-PLAN.md).
 
 ## Attribution
 
@@ -34,11 +34,11 @@ Global option: `--state-dir <DIR>` (or `SYMPHONY_STATE_DIR`) overrides the per-u
 | `symphony preflight [--workflow WORKFLOW.md] [--json]` | Validate the workflow, including configured hooks and their timeout, and render deterministic example prompts. Launches no provider and mutates nothing. |
 | `symphony start [--workflow WORKFLOW.md]` | Run the foreground scheduler. Watches the workflow for validated reloads. Holds an exclusive project lock; a second `start` fails before dispatch. |
 | `symphony stop [--reason TEXT] [--json]` | Gracefully stop the service and report teardown status. |
-| `symphony task add --title T [--id KEY] [--description D] [--priority 1..4] [--label L]... [--depends-on REF]... [--mode MODE] [--owner agent\|human] [--parent ID] [--workspace-key KEY] [--json]` | Create a task; `--id` makes replays idempotent. Phase 3 adds a mode override, explicit owner, Collaborate parent link, and an explicit edit workspace key. |
+| `symphony task add --title T [--id KEY] [--description D] [--priority 1..4] [--label L]... [--depends-on REF]... [--provider ID] [--category NAME] [--mode MODE] [--owner agent\|human] [--parent ID] [--workspace-key KEY] [--json]` | Create a task. `--id` makes replays idempotent. Use `--provider` to select a provider or `--category` to match a configured route. |
 | `symphony task list` / `task show <ID>` | Tracker eligibility and journal state. |
 | `symphony task priority <ID> <1..4>` | Reprioritize an Open task. |
 | `symphony task cancel <ID>` | Cancel safely (needs a live service). |
-| `symphony task retry <ID>` | Retry a Blocked, BudgetExhausted, or HumanReview task (live service). |
+| `symphony task retry <ID>` | Retry a Blocked, BudgetExhausted, or HumanReview task, or clear the route pin of a waiting task (live service). |
 | `symphony task verify <ID>` | Re-run verification on a HumanReview task without starting Codex (live service). |
 | `symphony task done <ID>` | Mark a verified HumanReview task Done (online, or offline under the project lock). Unblocks dependents. |
 | `symphony status [--json]` | Live status, or the last committed offline snapshot (`snapshot_mode: offline_last_committed_snapshot`). Includes workflow digest, reload errors and pending reload authorization, and the last cleanup report. Unknown usage is reported as unknown. |
@@ -51,6 +51,25 @@ Global option: `--state-dir <DIR>` (or `SYMPHONY_STATE_DIR`) overrides the per-u
 | `symphony task learn hint <ID>` / `symphony task learn submit <ID> [--notes TEXT]` | Reveal the next progressive hint, or submit the human attempt for read-only review, shared verification, and a learning summary. |
 
 Typical flow: copy [`WORKFLOW.md`](WORKFLOW.md) into your repo, edit `verification.commands`, optional `hooks`, optional `interaction`, and the prompt, run `symphony preflight`, then `symphony start` in one terminal and `symphony task add ...` in another. When a task reaches `HumanReview`, inspect its worktree and `task show --json` change inventory, then `task done`. Phase 2 automatically removes only positively owned, reviewed `Done` worktrees whose contents still match the accepted revision and whose workers have stopped; unreviewed, dirty, human-owned, interrupted, or ambiguous worktrees and their evidence are retained. Phase 3 adds `mode show|set`, per-task `--mode`/`--owner`, `task approve|reject|respond`, `task decompose`, `task message`, and `task learn hint|submit` on the same service and worktrees.
+
+### Provider routing
+
+Symphony checks `--provider`, the task's configured category route, and `routing.default_provider` in that order. A top-level `codex` block supplies the legacy default. Choose routing fields only if you need to override that behavior. This example routes `--category docs` to the existing Codex adapter.
+
+```yaml
+routing:
+  default_provider: codex
+  categories:
+    docs: codex
+```
+
+Use `providers.<id>` for explicit provider entries. Set `authorized: true` to permit dispatch. Each entry has a command argv, an account class, a model, and a profile. It can also set effort, allowed modes, and a provider concurrency limit. The legacy top-level `codex` block keeps its existing authorization default.
+
+Run `symphony preflight --json` to check the workflow and see which adapters are registered. For queued tasks, `symphony status` and `symphony task show ID` report the selected provider, the matched rule, and any reason dispatch is blocked. Both commands expose these fields with `--json`. Discovery runs separately for each provider. Ordinary refusals such as a missing executable expire after the initial discovery cooldown. Transient failures use the workflow retry backoff settings.
+
+A task keeps its pinned provider, model, account class, effort, and profile across automatic retries, continuations, and service restarts. If the workflow no longer authorizes a waiting task's pin, run `symphony task retry ID` to resolve the next attempt under the current workflow. A successful retry clears the discovery cache for the newly selected provider. The task keeps its existing explicit provider and category selections and any scheduled retry delay.
+
+Raising or removing a provider concurrency limit requires reload authorization. Removing a category route also requires it when tasks would move to a different default provider. The service keeps using the active workflow while it checks the providers affected by the change.
 
 ## Verification recipe
 
@@ -87,7 +106,11 @@ Core stays independent of concrete adapters; `symphony-cli` composes them by sta
 
 **Tracker** — implement `symphony_core::tracker::Tracker` (`tracker_id`, `by_states`, `by_ids`, optional `local_tx_hook`) in `symphony-trackers`, returning normalized `Task`s. `by_states` must return complete results (empty is valid); success omitting an ID means missing, while an error says nothing about membership. Keep provider eligibility rules in the adapter, then register it where `symphony-cli` builds the tracker for `tracker.kind`. Required tests: model them on `crates/symphony-trackers/tests/local_tracker_contract.rs`, `crates/symphony-core/tests/unit_a_contract.rs`, and `unit_b_scheduling.rs`.
 
-**Agent** — implement `symphony_core::agent::Agent` (`discover`, `open`) and `Session` (`start_turn`, `next_event`, `interrupt`, `close`) in `symphony-agents`. Keep wire types, JSON-RPC IDs, and child handles inside the adapter; report typed events and map errors to authentication, unsupported capability, transient, or permanent. Register it where `symphony-cli` constructs the agent from `codex`-style config. Required tests: a scripted-provider contract like `crates/symphony-agents/tests/codex_contract.rs` (+ `codex_stdio.py`, `validate_codex_trace.py`), `unit_c_supervision_and_recovery.rs`, `unit_e_end_to_end.rs`, `unit_e5_resources.rs`, and `fixtures/verify_cli_recipe.sh`. A live provider check needs separate authorization and is labeled apart from fixture results.
+**Agent.** Implement `AgentFactory`, `Agent`, and `Session` in a provider module in `symphony-agents`. In discovery, report a typed provider ID, account evidence, model and effort support, effective confinement controls, and a status for each capability. In `open`, verify the pinned execution values and effective confinement in the validated worktree. Own and reap subprocesses under a bounded teardown deadline. Return `TeardownUnconfirmed` when a failed startup leaves process ownership unresolved.
+
+For a non-Codex agent, implement `Agent::native_security` to declare the native approval mapping and isolation capability. Implement `Agent::sandbox_probe_command` to supply the native command prefix with the session's security settings. Symphony appends the canary argv. Preserve the canary's stdout and wait for its exit. Symphony requires evidence of outside-worktree write denial and network denial from both the tool and its spawned subprocess. The CLI reports the missing guarantee when a probe fails. Unknown isolation blocks dispatch even when approval is set to `never`.
+
+Register the factory in `production_registry` in [`crates/symphony-cli/src/adapters.rs`](crates/symphony-cli/src/adapters.rs). Add an integration test under `crates/symphony-agents/tests`. Include [`support/contract.rs`](crates/symphony-agents/tests/support/contract.rs), implement `AdapterContractDriver` with your scripted executable, and call `run_adapter_contract_suite`. Exercise supported capabilities and provide explicit reasons for unsupported or unknown ones. The contract requires a real native probe for non-Codex drivers. A scripted provider cannot establish confinement for an installed provider CLI. Run the Codex example with `cargo test -p symphony-agents --test codex_contract`. Run routing and CLI reporting with `cargo test -p symphony-cli --test phase4_routing_exit_check`. Live provider checks require separate authorization.
 
 ## macOS platform and confinement limits
 

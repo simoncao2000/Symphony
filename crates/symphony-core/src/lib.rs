@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
 
 //! Core domain types, workflow parsing/rendering, discovery authorization,
-//! tracker/agent contracts, SQLite runtime journal, and deterministic scheduler
-//! for Symphony Phase 1.
+//! explicit provider routing, tracker/agent contracts, SQLite runtime journal,
+//! and deterministic scheduler for Symphony.
 
 pub mod agent;
 pub mod cleanup;
 pub mod clock;
+pub mod confinement;
 pub mod db;
 pub mod domain;
 pub mod hooks;
@@ -15,6 +16,7 @@ pub mod journal;
 pub mod policy;
 pub mod prompt;
 pub mod reload;
+pub mod routing;
 pub mod scheduler;
 pub mod supervisor;
 pub mod tracker;
@@ -22,12 +24,16 @@ pub mod workflow;
 pub mod worktree;
 
 pub use agent::{
-    Agent, AgentError, FinalResult, FinalResultStatus, ProgressEvent, RunContext, Session,
-    SessionEvent, TeardownReceipt, ThreadUsage, TurnInput, TurnOutcome, UsageCoverage,
-    UsageSnapshot, WorkerCommand, WorkerEvent, WorkerEventEnvelope, WorkerLaunch, WorkerSpawner,
+    AdapterBuildContext, AdapterRegistry, Agent, AgentError, AgentFactory, FinalResult,
+    FinalResultStatus, ProgressEvent, RunContext, Session, SessionEvent, TeardownReceipt,
+    ThreadUsage, TurnInput, TurnOutcome, UsageCoverage, UsageSnapshot, WorkerCommand, WorkerEvent,
+    WorkerEventEnvelope, WorkerLaunch, WorkerSpawner,
 };
 pub use cleanup::{CleanupAction, CleanupContext, CleanupReport, reconcile_terminal_worktrees};
 pub use clock::{Clock, SystemClock, TokioAnchoredClock};
+pub use confinement::{
+    ConfinementEvidence, NativeApproval, NativeSecurity, SandboxProbe, verify_native_sandbox,
+};
 pub use db::{DbError, ProjectDb};
 pub use domain::{Attempt, Issue, IssueBlocker, TaskId, TrackerId, WorkflowDigest};
 pub use hooks::{
@@ -47,13 +53,19 @@ pub use journal::{
 };
 pub use policy::{
     AccountClass, AccountObservation, ApprovalPolicy, AuthorizationError, AuthorizedExecution,
-    Availability, CapabilityStatus, ModelCapability, ModelId, ProfileConfinement, ProfileName,
-    ProfileObservation, REQUIRED_PROFILE_NAME, ReasoningEffort, authorize_discovery,
+    Availability, CODEX_PROVIDER_ID, CapabilityStatus, ConfinementKind, IsolationMode,
+    ModelCapability, ModelId, ProfileConfinement, ProfileName, ProfileObservation,
+    ProviderCapabilities, ProviderId, REQUIRED_PROFILE_NAME, ReasoningEffort, SecurityPolicy,
+    TaskCategory, authorize_discovery, authorize_provider_discovery,
 };
 pub use prompt::{MAX_PROMPT_TEMPLATE_BYTES, PromptError, PromptTemplate};
 pub use reload::{
     FailClosedReloadAuthorizer, PermissionChange, ReloadAuthorizer, ReloadOutcome,
     WorkflowFileFingerprint, check_permission_expansion,
+};
+pub use routing::{
+    ResolvedRoute, RouteCheckOutcome, RouteIneligibleKind, RouteMatchRule, RoutePrecheck,
+    TaskRouteStatus, resolve_task_route,
 };
 pub use scheduler::{
     ActiveWorkerSummary, Scheduler, SchedulerControl, SchedulerHandle, SchedulerStatus,
@@ -71,8 +83,8 @@ pub use tracker::{
     TrackerState,
 };
 pub use workflow::{
-    AgentLimitsConfig, BaseRef, CodexConfig, DEFAULT_HOOK_TIMEOUT_MS, HooksConfig,
-    MAX_FRONT_MATTER_BYTES, MAX_WORKFLOW_BYTES, PollingConfig, TrackerConfig, TrackerKind,
+    AgentLimitsConfig, BaseRef, DEFAULT_HOOK_TIMEOUT_MS, HooksConfig, MAX_FRONT_MATTER_BYTES,
+    MAX_WORKFLOW_BYTES, PollingConfig, ProviderConfig, RoutingConfig, TrackerConfig, TrackerKind,
     VerificationCommand, VerificationConfig, Workflow, WorkflowConfig, WorkflowError,
     WorkspaceConfig,
 };

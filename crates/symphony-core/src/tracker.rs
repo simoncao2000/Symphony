@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::domain::{Issue, IssueBlocker, TaskId, TrackerId};
+use crate::policy::{ProviderId, TaskCategory};
 
 /// Owned boxed future for async trait boundaries without external proc-macro crates.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -113,6 +114,10 @@ pub struct Task {
     /// Priority 1 (highest) through 4 (lowest), or `None` when unranked.
     pub priority: Option<u8>,
     pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<TaskCategory>,
     pub dependencies: Vec<DependencyRef>,
     pub dispatchability: Dispatchability,
 }

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod adapters;
 mod evidence;
 mod ipc;
 mod logging;
@@ -16,11 +17,11 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 use serde::Serialize;
-use symphony_agents::phase1_required_profile;
 use symphony_core::{
     Attempt, ExecutionMode, InteractionDecision, Issue, Journal, ModeChangeReceipt, ProjectDb,
-    ServiceMetaRecord, SessionMessageOutcome, ShutdownReport, SubtaskSpec, TaskOwner, Tracker,
-    TrackerState, Workflow, resolve_effective_mode,
+    ProviderCapabilities, ProviderId, ServiceMetaRecord, SessionMessageOutcome, ShutdownReport,
+    SubtaskSpec, TaskCategory, TaskOwner, TaskRouteStatus, Tracker, TrackerState, Workflow,
+    resolve_effective_mode,
 };
 use symphony_trackers::{
     CreateTaskInput, LOCAL_TRACKER_ID, LocalTracker, LocalTrackerHook, phase1_tracker_kind,
@@ -199,6 +200,14 @@ enum TaskAction {
         #[arg(long = "label")]
         labels: Vec<String>,
 
+        /// Route this task to a configured provider.
+        #[arg(long)]
+        provider: Option<ProviderId>,
+
+        /// Match a configured category route.
+        #[arg(long)]
+        category: Option<TaskCategory>,
+
         /// Repeatable dependency task ID, identifier, or idempotency key.
         #[arg(long = "depends-on")]
         depends_on: Vec<String>,
@@ -276,7 +285,7 @@ enum TaskAction {
         json: bool,
     },
 
-    /// Retry a Blocked, BudgetExhausted, or HumanReview task (requires a live service).
+    /// Retry a halted task or clear a waiting task's pinned route (requires a live service).
     Retry {
         /// Task ID, identifier, or idempotency key.
         id: String,
@@ -469,11 +478,10 @@ struct PreflightReport {
     tracker: String,
     workspace_root: PathBuf,
     base_ref: String,
-    model: String,
-    effort: String,
-    account_class: String,
-    profile: String,
-    approval_policy: String,
+    default_provider: Option<ProviderId>,
+    providers: Vec<PreflightProvider>,
+    #[serde(flatten)]
+    default_policy: Option<PreflightPolicy>,
     verification_commands: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     configured_hooks: Vec<&'static str>,
@@ -482,6 +490,26 @@ struct PreflightReport {
     rendered_first_attempt_bytes: usize,
     rendered_retry_attempt_bytes: usize,
     note: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct PreflightProvider {
+    provider: ProviderId,
+    authorized: bool,
+    registered: bool,
+    reason: Option<String>,
+    declared_capabilities: Option<ProviderCapabilities>,
+    #[serde(flatten)]
+    policy: PreflightPolicy,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PreflightPolicy {
+    model: String,
+    effort: Option<String>,
+    account_class: String,
+    profile: String,
+    approval_policy: String,
 }
 
 fn main() -> Result<()> {
@@ -554,12 +582,42 @@ fn run_preflight(workflow_path: PathBuf, json: bool) -> Result<()> {
         "tracker kind `{}` is not supported by symphony-trackers",
         workflow.config.tracker.kind
     );
-    anyhow::ensure!(
-        workflow.config.codex.profile.as_str() == phase1_required_profile(),
-        "codex profile `{}` does not match required profile `{}`",
-        workflow.config.codex.profile,
-        phase1_required_profile()
-    );
+    let registry = adapters::production_registry();
+    let default_provider = workflow.config.effective_default_provider();
+    let mut providers = Vec::new();
+    for (provider, config) in &workflow.config.providers {
+        let factory = registry.get(provider);
+        let registered = factory.is_some();
+        if registered {
+            registry
+                .validate_static_policy(provider, config)
+                .with_context(|| format!("invalid provider policy for `{provider}`"))?;
+        }
+        providers.push(PreflightProvider {
+            provider: provider.clone(),
+            authorized: config.authorized,
+            registered,
+            declared_capabilities: factory.map(|adapter| adapter.declared_capabilities()),
+            reason: if !registered {
+                Some("no adapter registered".to_owned())
+            } else if !config.authorized {
+                Some("unauthorized in workflow configuration".to_owned())
+            } else {
+                None
+            },
+            policy: PreflightPolicy {
+                model: config.model.to_string(),
+                effort: config.effort.map(|effort| effort.to_string()),
+                account_class: config.account_class.to_string(),
+                profile: config.profile.to_string(),
+                approval_policy: config.approval_policy.to_string(),
+            },
+        });
+    }
+    let default_policy = providers
+        .iter()
+        .find(|configured| Some(&configured.provider) == default_provider.as_ref())
+        .map(|configured| configured.policy.clone());
     let example_issue = Issue::preflight_example();
 
     let first_prompt = workflow.render_prompt(&example_issue, Attempt::First)?;
@@ -596,11 +654,9 @@ fn run_preflight(workflow_path: PathBuf, json: bool) -> Result<()> {
         tracker: workflow.config.tracker.kind.to_string(),
         workspace_root: workflow.config.workspace.root.clone(),
         base_ref: workflow.config.workspace.base_ref.to_string(),
-        model: workflow.config.codex.model.to_string(),
-        effort: workflow.config.codex.effort.to_string(),
-        account_class: workflow.config.codex.account_class.to_string(),
-        profile: workflow.config.codex.profile.to_string(),
-        approval_policy: workflow.config.codex.approval_policy.to_string(),
+        default_provider,
+        providers,
+        default_policy,
         verification_commands: workflow.config.verification.commands.len(),
         configured_hooks,
         hooks_timeout_ms,
@@ -618,14 +674,21 @@ fn run_preflight(workflow_path: PathBuf, json: bool) -> Result<()> {
         println!("  tracker: {}", report.tracker);
         println!("  workspace.root: {}", report.workspace_root.display());
         println!("  workspace.base_ref: {}", report.base_ref);
-        println!(
-            "  codex: model={} effort={} account={} profile={} approval={}",
-            report.model,
-            report.effort,
-            report.account_class,
-            report.profile,
-            report.approval_policy
-        );
+        for provider in &report.providers {
+            let policy = &provider.policy;
+            println!(
+                "  {}: model={} effort={} account={} profile={} approval={}",
+                provider.provider,
+                policy.model,
+                policy.effort.as_deref().unwrap_or("<default>"),
+                policy.account_class,
+                policy.profile,
+                policy.approval_policy
+            );
+            if let Some(reason) = &provider.reason {
+                println!("    {reason}");
+            }
+        }
         println!("  verification.commands: {}", report.verification_commands);
         if !report.configured_hooks.is_empty() {
             println!(
@@ -718,6 +781,8 @@ async fn run_task_action(paths: &ProjectPaths, action: TaskAction) -> Result<()>
             priority,
             labels,
             depends_on,
+            provider,
+            category,
             mode,
             owner,
             parent,
@@ -731,6 +796,8 @@ async fn run_task_action(paths: &ProjectPaths, action: TaskAction) -> Result<()>
                 priority,
                 labels,
                 dependencies: depends_on,
+                provider,
+                category,
                 created_at: None,
             };
             let req = IpcRequest::TaskAdd {
@@ -1273,7 +1340,10 @@ async fn run_status(paths: &ProjectPaths, json: bool) -> Result<()> {
                 cleanup.interrupted.len()
             );
         }
-        if let Some(ps) = &view.provider_status {
+        if let Some(provider) = &view.default_provider {
+            println!("  default_provider: {provider}");
+        }
+        for ps in &view.provider_statuses {
             println!("  provider ({}): {:?}", ps.provider, ps.health);
             if let Some(reset) = ps.rate_limit_reset_at {
                 println!("    rate_limit_reset_at: {}", reset.to_rfc3339());
@@ -1295,12 +1365,23 @@ async fn run_status(paths: &ProjectPaths, json: bool) -> Result<()> {
             view.counts.done,
             view.counts.canceled
         );
+        for route in &view.route_diagnostics {
+            println!("  {} {}", route.identifier, route_summary(route));
+        }
         if !view.active_workers.is_empty() {
             println!("  active_workers:");
             for w in &view.active_workers {
                 println!(
-                    "    - {} ({}) gen={} state={} stopping={}",
-                    w.identifier, w.task_id, w.generation, w.tracker_state, w.stopping
+                    "    - {} ({}) gen={} state={} provider={} rule={} stopping={}",
+                    w.identifier,
+                    w.task_id,
+                    w.generation,
+                    w.tracker_state,
+                    w.provider,
+                    w.matched_rule
+                        .as_ref()
+                        .map_or_else(|| "<unknown>".to_owned(), ToString::to_string),
+                    w.stopping
                 );
             }
         }
@@ -1444,7 +1525,15 @@ fn read_task_show_offline(paths: &ProjectPaths, reference: &str) -> Result<TaskV
         .get_task_blocking(tracker.tracker_id(), &task.id)
         .ok()
         .flatten();
-    Ok(TaskView::from_parts(false, task, jrec))
+    let route = if jrec.is_none() {
+        journal
+            .get_route_status_blocking(tracker.tracker_id(), &task.id)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    Ok(TaskView::from_parts(false, task, jrec).with_route_status(route))
 }
 
 fn read_status_offline(paths: &ProjectPaths) -> Result<StatusView> {
@@ -1453,7 +1542,7 @@ fn read_status_offline(paths: &ProjectPaths) -> Result<StatusView> {
             paths.project_id.clone(),
             paths.state_dir.to_string_lossy().into_owned(),
             ServiceMetaRecord::default(),
-            None,
+            Vec::new(),
             &[],
         ));
     }
@@ -1465,20 +1554,29 @@ fn read_status_offline(paths: &ProjectPaths) -> Result<StatusView> {
         .list_tasks_blocking(tracker.tracker_id())
         .unwrap_or_default();
     let jmap: HashMap<_, _> = jrows.into_iter().map(|r| (r.task_id.clone(), r)).collect();
+    let mut routes: HashMap<_, _> = journal
+        .list_route_statuses_blocking(tracker.tracker_id())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|status| (status.task_id.clone(), status))
+        .collect();
     let views: Vec<TaskView> = tasks
         .into_iter()
         .map(|task| {
             let jrec = jmap.get(&task.id).cloned();
-            TaskView::from_parts(false, task, jrec)
+            let route = routes.remove(&task.id);
+            TaskView::from_parts(false, task, jrec).with_route_status(route)
         })
         .collect();
     let meta = journal.get_service_meta_blocking().unwrap_or_default();
-    let provider_status = journal.get_provider_status_blocking("codex").ok().flatten();
+    let provider_statuses = journal
+        .list_provider_statuses_blocking()
+        .unwrap_or_default();
     Ok(build_offline_status_view(
         paths.project_id.clone(),
         paths.state_dir.to_string_lossy().into_owned(),
         meta,
-        provider_status,
+        provider_statuses,
         &views,
     ))
 }
@@ -1598,6 +1696,8 @@ fn decompose_offline(
             priority: None,
             labels: vec!["collaborate".to_owned()],
             dependencies: Vec::new(),
+            provider: None,
+            category: None,
             created_at: None,
         };
         let outcome = tracker.add_task_blocking(input)?;
@@ -1692,6 +1792,21 @@ fn learn_submit_offline(
     Ok(TaskView::from_parts(false, task, Some(jrec)))
 }
 
+fn route_summary(route: &TaskRouteStatus) -> String {
+    let provider = route.provider.as_ref().map_or("<none>", ProviderId::as_str);
+    let rule = route
+        .matched_rule
+        .as_ref()
+        .map_or_else(|| "<none>".to_owned(), ToString::to_string);
+    let outcome = route
+        .ineligible_kind
+        .map_or("eligible", |kind| kind.as_str());
+    match &route.reason {
+        Some(reason) => format!("route provider={provider} rule={rule} {outcome}: {reason}"),
+        None => format!("route provider={provider} rule={rule} {outcome}"),
+    }
+}
+
 fn print_task_view(view: &TaskView, json: bool) -> Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(view)?);
@@ -1708,6 +1823,9 @@ fn print_task_view(view: &TaskView, json: bool) -> Result<()> {
             view.task.state, view.task.revision
         );
         println!("  journal_state: {}", view.journal_state);
+        if let Some(route) = &view.route {
+            println!("  {}", route_summary(route));
+        }
         if let Some(j) = &view.journal {
             println!("  effective_mode: {}", j.effective_mode);
             if let Some(over) = j.task_mode_override {

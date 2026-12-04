@@ -2,9 +2,10 @@ use std::path::PathBuf;
 
 use symphony_core::{
     AccountClass, AccountObservation, ApprovalPolicy, Attempt, AuthorizationError, Availability,
-    BaseRef, CapabilityStatus, Issue, IssueBlocker, ModelCapability, ModelId, ProfileConfinement,
-    ProfileName, ProfileObservation, PromptError, ReasoningEffort, Workflow, WorkflowDigest,
-    WorkflowError, authorize_discovery,
+    BaseRef, CapabilityStatus, ConfinementKind, ExecutionMode, Issue, IssueBlocker,
+    ModelCapability, ModelId, ProfileConfinement, ProfileName, ProfileObservation, PromptError,
+    ProviderCapabilities, ProviderConfig, ProviderId, ReasoningEffort, Workflow, WorkflowDigest,
+    WorkflowError, authorize_discovery, authorize_provider_discovery,
 };
 
 fn repo_workflow_path() -> PathBuf {
@@ -42,6 +43,8 @@ verification:
 
 fn authorized_availability() -> Availability {
     Availability {
+        provider: symphony_core::ProviderId::codex(),
+        capabilities: symphony_core::ProviderCapabilities::codex_observed(),
         account: AccountObservation::Observed(AccountClass::ChatGpt),
         models: Some(vec![
             ModelCapability {
@@ -79,10 +82,22 @@ fn a1_parses_example_workflow_and_hashes_raw_bytes() {
         workflow.config.workspace.base_ref,
         BaseRef::QualifiedRef("refs/heads/main".to_owned())
     );
-    assert_eq!(workflow.config.codex.model.as_str(), "gpt-6.2-sol");
-    assert_eq!(workflow.config.codex.effort, ReasoningEffort::High);
-    assert_eq!(workflow.config.codex.profile.as_str(), "symphony-worktree");
-    assert_eq!(workflow.config.codex.approval_policy, ApprovalPolicy::Never);
+    assert_eq!(
+        workflow.config.codex().unwrap().model.as_str(),
+        "gpt-6.2-sol"
+    );
+    assert_eq!(
+        workflow.config.codex().unwrap().effort,
+        Some(ReasoningEffort::High)
+    );
+    assert_eq!(
+        workflow.config.codex().unwrap().profile.as_str(),
+        "symphony-worktree"
+    );
+    assert_eq!(
+        workflow.config.codex().unwrap().approval_policy,
+        ApprovalPolicy::Never
+    );
 
     let mut mutated = raw_bytes;
     mutated.push(b'\n');
@@ -196,8 +211,8 @@ verification:
     assert_eq!(parsed_hooks.config.hooks.timeout_ms, 15000);
 
     // Default hook timeout is 60_000ms when `hooks` is omitted.
-    let without_hooks = Workflow::parse_str(&valid_workflow_with(None, None))
-        .expect("default workflow parses");
+    let without_hooks =
+        Workflow::parse_str(&valid_workflow_with(None, None)).expect("default workflow parses");
     assert_eq!(without_hooks.config.hooks.timeout_ms, 60_000);
     assert!(!without_hooks.config.hooks.has_any_hook());
 
@@ -670,7 +685,7 @@ fn a4_discovery_policy_authorizes_pinned_profile_and_fails_closed() {
         .expect("authorized discovery should pass");
     assert_eq!(ok.account_class, AccountClass::ChatGpt);
     assert_eq!(ok.model.as_str(), "gpt-6.2-sol");
-    assert_eq!(ok.effort, ReasoningEffort::High);
+    assert_eq!(ok.effort, Some(ReasoningEffort::High));
     assert_eq!(ok.profile.as_str(), "symphony-worktree");
     assert_eq!(ok.approval_policy, ApprovalPolicy::Never);
 
@@ -783,5 +798,124 @@ fn a4_discovery_policy_authorizes_pinned_profile_and_fails_closed() {
     assert!(matches!(
         authorize_discovery(config, &unsupported_profile),
         Err(AuthorizationError::ProfileUnsupported { .. })
+    ));
+}
+
+#[test]
+fn phase4_route_errors_identify_the_invalid_field_and_authorization_is_opt_in() {
+    let legacy = valid_workflow_with(None, None);
+    let explicit = legacy.replace("codex:\n", "providers:\n  codex:\n").replace(
+        "  model: gpt-6.2-sol\n  effort: high\n  profile: symphony-worktree\n  approval_policy: never",
+        "    model: gpt-6.2-sol\n    effort: high\n    profile: symphony-worktree\n    approval_policy: never",
+    );
+    assert!(
+        Workflow::parse_str(&legacy)
+            .unwrap()
+            .config
+            .codex()
+            .unwrap()
+            .authorized
+    );
+    let explicit_workflow = Workflow::parse_str(&explicit).unwrap();
+    assert!(!explicit_workflow.config.codex().unwrap().authorized);
+    assert!(
+        explicit_workflow
+            .config
+            .effective_default_provider()
+            .is_none()
+    );
+
+    for (routing, field) in [
+        ("  default_provider: absent", "routing.default_provider"),
+        ("  categories:\n    docs: absent", "routing.categories.docs"),
+        (
+            "  categories:\n    BadName: codex",
+            "routing.categories.BadName",
+        ),
+        ("  categories:\n    docs: codex\n    docs: codex", "docs"),
+    ] {
+        let invalid = legacy.replace("codex:\n", &format!("routing:\n{routing}\ncodex:\n"));
+        let error = Workflow::parse_str(&invalid).expect_err("route should be rejected");
+        assert!(error.to_string().contains(field), "{error}");
+    }
+}
+
+#[test]
+fn phase4_non_codex_confinement_requires_process_sandbox_evidence() {
+    let provider = ProviderId::new("claude").unwrap();
+    let config = ProviderConfig {
+        command: vec!["claude".to_owned()],
+        account_class: AccountClass::Local,
+        model: ModelId::new("claude-sonnet-5-5").unwrap(),
+        effort: None,
+        profile: ProfileName::required(),
+        approval_policy: ApprovalPolicy::Never,
+        authorized: true,
+        allowed_modes: Some(vec![ExecutionMode::Auto]),
+        max_concurrent_agents: None,
+    };
+
+    let base_availability = |confinement_kind| Availability {
+        provider: provider.clone(),
+        account: AccountObservation::Observed(AccountClass::Local),
+        models: Some(vec![ModelCapability {
+            id: config.model.clone(),
+            supported_efforts: Vec::new(),
+        }]),
+        effective_profile: ProfileObservation::Effective(ProfileConfinement {
+            profile_name: ProfileName::required(),
+            approval_policy: ApprovalPolicy::Never,
+            confinement_kind,
+            worktree_write_only: true,
+            restricted_reads: true,
+            network_disabled: true,
+            git_metadata_read_only: true,
+            local_sockets_denied: true,
+            integration_and_shell_isolation: true,
+            git_hooks_disabled: true,
+        }),
+        app_server_capability: CapabilityStatus::Supported,
+        capabilities: ProviderCapabilities::codex_observed(),
+        rate_limit_reset_at: None,
+    };
+
+    // 1. Bare self-declared AdapterBoundary is rejected even with all booleans true.
+    let adapter_boundary = base_availability(ConfinementKind::AdapterBoundary);
+    assert!(matches!(
+        authorize_provider_discovery(
+            &provider,
+            &config,
+            ExecutionMode::Auto,
+            &adapter_boundary,
+            None
+        ),
+        Err(AuthorizationError::ProfileUnsupported { .. })
+    ));
+
+    // 2. Non-Codex adapter cannot claim CodexNamedProfile.
+    let codex_kind = base_availability(ConfinementKind::CodexNamedProfile);
+    assert!(matches!(
+        authorize_provider_discovery(&provider, &config, ExecutionMode::Auto, &codex_kind, None),
+        Err(AuthorizationError::ProfileBroader { .. })
+    ));
+
+    // 3. ProcessSandbox without evidence is rejected.
+    let no_evidence = base_availability(ConfinementKind::ProcessSandbox);
+    assert!(matches!(
+        authorize_provider_discovery(&provider, &config, ExecutionMode::Auto, &no_evidence, None),
+        Err(AuthorizationError::ProfileUnavailable { .. })
+    ));
+
+    let mut claimed = serde_json::to_value(&no_evidence).unwrap();
+    claimed["effective_profile"]["Effective"]["evidence"] = serde_json::json!({
+        "mechanism": "adapter-supplied",
+        "probe": "invented",
+        "outside_worktree_write_denied": true,
+        "network_egress_denied": true,
+    });
+    let claimed: Availability = serde_json::from_value(claimed).unwrap();
+    assert!(matches!(
+        authorize_provider_discovery(&provider, &config, ExecutionMode::Auto, &claimed, None),
+        Err(AuthorizationError::ProfileUnavailable { .. })
     ));
 }

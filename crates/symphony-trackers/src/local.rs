@@ -6,14 +6,14 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use symphony_core::{
-    BoxFuture, DbError, DependencyRef, Dispatchability, LocalTrackerTxHook, ProjectDb, Task,
-    TaskId, Tracker, TrackerError, TrackerId, TrackerState,
+    BoxFuture, DbError, DependencyRef, Dispatchability, LocalTrackerTxHook, ProjectDb, ProviderId,
+    Task, TaskCategory, TaskId, Tracker, TrackerError, TrackerId, TrackerState,
 };
 use uuid::Uuid;
 
 pub const LOCAL_TRACKER_ID: &str = "local";
 const LOCAL_TRACKER_SCHEMA_COMPONENT: &str = "local_tracker";
-const LOCAL_TRACKER_SCHEMA_VERSION: i64 = 1;
+const LOCAL_TRACKER_SCHEMA_VERSION: i64 = 2;
 
 /// Input payload for creating a task in `LocalTracker`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +25,12 @@ pub struct CreateTaskInput {
     /// Priority 1 (highest) through 4 (lowest), or `None` when unranked.
     pub priority: Option<u8>,
     pub labels: Vec<String>,
+    /// Optional explicit provider selection (`--provider`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderId>,
+    /// Optional task category for category-based routing (`--category`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<TaskCategory>,
     /// Dependency task references (immutable ID, display identifier, or idempotency key).
     pub dependencies: Vec<String>,
     /// Optional creation timestamp (defaults to `Utc::now()`).
@@ -60,6 +66,9 @@ impl LocalTracker {
             |tx, current| {
                 if current < 1 {
                     tx.execute_batch(LOCAL_TRACKER_SCHEMA_V1)?;
+                }
+                if current < 2 {
+                    tx.execute_batch(LOCAL_TRACKER_SCHEMA_V2)?;
                 }
                 Ok(())
             },
@@ -640,6 +649,8 @@ fn add_task_conn(
             && existing_task.description == description
             && existing_task.priority == input.priority
             && existing_labels == labels
+            && existing_task.provider == input.provider
+            && existing_task.category == input.category
             && existing_dep_ids == resolved_deps
         {
             tx.commit()?;
@@ -676,8 +687,8 @@ fn add_task_conn(
     tx.execute(
         "INSERT INTO local_tasks (
             id, identifier, idempotency_key, title, description, state, revision,
-            priority, labels_json, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, 'Open', 1, ?6, ?7, ?8, ?8)",
+            priority, labels_json, provider, category, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, 'Open', 1, ?6, ?7, ?8, ?9, ?10, ?10)",
         params![
             task_id_str,
             identifier,
@@ -686,6 +697,8 @@ fn add_task_conn(
             description,
             input.priority.map(i64::from),
             labels_json,
+            input.provider.as_ref().map(ProviderId::as_str),
+            input.category.as_ref().map(TaskCategory::as_str),
             created_str,
         ],
     )?;
@@ -1035,13 +1048,51 @@ fn list_by_ids_conn(
     Ok(tasks)
 }
 
+fn local_tasks_has_routing_columns(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT version FROM schema_versions WHERE component = ?1",
+        params![LOCAL_TRACKER_SCHEMA_COMPONENT],
+        |row| row.get::<_, i64>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some_and(|v| v >= 2)
+}
+
 fn load_task_by_id(
     conn: &Connection,
     tracker_id: &TrackerId,
     task_id: &str,
 ) -> Result<Option<Task>, InternalError> {
-    let row = conn
-        .query_row(
+    let has_routing = local_tasks_has_routing_columns(conn);
+    let row = if has_routing {
+        conn.query_row(
+            "SELECT id, identifier, title, description, state, revision, priority,
+                    labels_json, created_at, updated_at, provider, category
+             FROM local_tasks
+             WHERE id = ?1",
+            params![task_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, Option<String>>(10)?,
+                    r.get::<_, Option<String>>(11)?,
+                ))
+            },
+        )
+        .optional()?
+    } else {
+        conn.query_row(
             "SELECT id, identifier, title, description, state, revision, priority,
                     labels_json, created_at, updated_at
              FROM local_tasks
@@ -1059,10 +1110,13 @@ fn load_task_by_id(
                     r.get::<_, String>(7)?,
                     r.get::<_, String>(8)?,
                     r.get::<_, String>(9)?,
+                    None,
+                    None,
                 ))
             },
         )
-        .optional()?;
+        .optional()?
+    };
 
     let Some((
         id_s,
@@ -1075,6 +1129,8 @@ fn load_task_by_id(
         labels_json,
         created_s,
         updated_s,
+        provider_s,
+        category_s,
     )) = row
     else {
         return Ok(None);
@@ -1083,6 +1139,14 @@ fn load_task_by_id(
     let state = TrackerState::from_str(&state_s)?;
     let labels: Vec<String> =
         serde_json::from_str(&labels_json).map_err(|e| TrackerError::Db(e.to_string()))?;
+    let provider = provider_s
+        .map(ProviderId::try_from)
+        .transpose()
+        .map_err(TrackerError::Db)?;
+    let category = category_s
+        .map(TaskCategory::try_from)
+        .transpose()
+        .map_err(TrackerError::Db)?;
 
     let mut dep_stmt = conn.prepare(
         "SELECT t.id, t.identifier, t.state, t.title
@@ -1130,6 +1194,8 @@ fn load_task_by_id(
         updated_at,
         priority: priority.map(|p| p as u8),
         labels,
+        provider,
+        category,
         dependencies,
         dispatchability,
     }))
@@ -1165,4 +1231,9 @@ CREATE TABLE IF NOT EXISTS local_task_dependencies (
 
 CREATE INDEX IF NOT EXISTS idx_local_tasks_state ON local_tasks(state);
 CREATE INDEX IF NOT EXISTS idx_local_tasks_deps_dep ON local_task_dependencies(depends_on_id);
+"#;
+
+const LOCAL_TRACKER_SCHEMA_V2: &str = r#"
+ALTER TABLE local_tasks ADD COLUMN provider TEXT;
+ALTER TABLE local_tasks ADD COLUMN category TEXT;
 "#;

@@ -7,6 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[path = "../../symphony-core/tests/support/fixture_route.rs"]
+mod fixture_route;
+
 use chrono::{Duration as ChronoDuration, Utc};
 use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
@@ -552,6 +555,8 @@ async fn c2_cancel_across_preparing_starting_running_verifying_and_retry_wait_wi
 
         let task = tracker
             .add_task(CreateTaskInput {
+                provider: None,
+                category: None,
                 idempotency_key: Some(format!("c2-{label}")),
                 title: format!("C2 cancel during {label}"),
                 description: None,
@@ -589,6 +594,7 @@ async fn c2_cancel_across_preparing_starting_running_verifying_and_retry_wait_wi
             tracker.clone(),
             journal.clone(),
             worker,
+            std::sync::Arc::new(fixture_route::FixturePrecheck),
         );
         let sched_task = tokio::spawn(scheduler.run());
 
@@ -1264,6 +1270,8 @@ async fn c3_supervisor_sigkill_and_lock_receipt_comparison_and_no_pid_signaling(
         async move {
             let task = tracker
                 .add_task(CreateTaskInput {
+                    provider: None,
+                    category: None,
                     idempotency_key: Some(key.clone()),
                     title: format!("Task {key}"),
                     description: None,
@@ -1278,6 +1286,7 @@ async fn c3_supervisor_sigkill_and_lock_receipt_comparison_and_no_pid_signaling(
             let receipt = journal
                 .claim_task_atomic(
                     ClaimRequest {
+                        resolved_route: None,
                         tracker_id: tracker.tracker_id().clone(),
                         task_id: task.id.clone(),
                         expected_tracker_revision: task.revision,
@@ -1473,6 +1482,7 @@ async fn c3_supervisor_sigkill_and_lock_receipt_comparison_and_no_pid_signaling(
     let gen_s2 = journal
         .claim_task_atomic(
             ClaimRequest {
+                resolved_route: None,
                 tracker_id: tracker_id.clone(),
                 task_id: task_stale.clone(),
                 expected_tracker_revision: stale_task_row.revision,
@@ -1729,6 +1739,8 @@ async fn c4_race_cancel_with_turn_completion_and_retry_expiry_and_repeat_restart
 
     let task_turn_race = tracker
         .add_task(CreateTaskInput {
+            provider: None,
+            category: None,
             idempotency_key: Some("c4-turn-race".to_owned()),
             title: "Cancel vs turn completion".to_owned(),
             description: None,
@@ -1759,6 +1771,7 @@ async fn c4_race_cancel_with_turn_completion_and_retry_expiry_and_repeat_restart
         tracker.clone(),
         journal.clone(),
         worker1,
+        std::sync::Arc::new(fixture_route::FixturePrecheck),
     );
     let sched_task = tokio::spawn(scheduler.run());
 
@@ -1820,6 +1833,8 @@ async fn c4_race_cancel_with_turn_completion_and_retry_expiry_and_repeat_restart
     // --- Race 2: Cancellation vs RetryWait Expiry ---
     let task_retry_race = tracker
         .add_task(CreateTaskInput {
+            provider: None,
+            category: None,
             idempotency_key: Some("c4-retry-race".to_owned()),
             title: "Cancel vs retry expiry".to_owned(),
             description: None,
@@ -1850,6 +1865,7 @@ async fn c4_race_cancel_with_turn_completion_and_retry_expiry_and_repeat_restart
         tracker.clone(),
         journal.clone(),
         worker2,
+        std::sync::Arc::new(fixture_route::FixturePrecheck),
     );
     let sched_task2 = tokio::spawn(scheduler2.run());
 

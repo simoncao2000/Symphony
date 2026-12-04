@@ -17,10 +17,11 @@ use crate::interaction::{
     InteractionRequestKind, InteractionRequestStatus, LearnStage, LearnState, ModeChangeReceipt,
     ModeChangeTiming, TaskOwner,
 };
+use crate::routing::{ResolvedRoute, TaskRouteStatus};
 use crate::tracker::{LocalTrackerTxHook, TrackerError};
 
 const JOURNAL_SCHEMA_COMPONENT: &str = "journal";
-const JOURNAL_SCHEMA_VERSION: i64 = 3;
+const JOURNAL_SCHEMA_VERSION: i64 = 4;
 const MAX_EVENTS_PER_TASK: i64 = 500;
 
 /// Full durable lifecycle states owned by the Symphony runtime journal.
@@ -157,7 +158,9 @@ pub enum JournalError {
     #[error("ownership conflict for task `{task_id}`: {reason}")]
     OwnershipConflict { task_id: String, reason: String },
 
-    #[error("obsolete or unknown interaction request `{request_id}` for task `{task_id}`: {reason}")]
+    #[error(
+        "obsolete or unknown interaction request `{request_id}` for task `{task_id}`: {reason}"
+    )]
     ObsoleteRequest {
         task_id: String,
         request_id: String,
@@ -235,6 +238,10 @@ pub struct JournalTaskRecord {
     pub approval_grant: Option<ApprovalGrant>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub learn_state: Option<LearnState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_route: Option<ResolvedRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_status: Option<TaskRouteStatus>,
 }
 
 /// Durable history row for one monotonic attempt generation.
@@ -262,6 +269,8 @@ pub struct GenerationRecord {
     pub teardown_group_disappeared: Option<bool>,
     pub teardown_receipt_path: Option<PathBuf>,
     pub teardown_receipt_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_route: Option<ResolvedRoute>,
 }
 
 /// Structured durable log entry persisted per task (bounded retention).
@@ -336,6 +345,7 @@ pub struct ClaimRequest {
     pub workflow_digest: WorkflowDigest,
     pub max_task_turns: u32,
     pub task_timeout_seconds: u64,
+    pub resolved_route: Option<ResolvedRoute>,
     pub now: DateTime<Utc>,
 }
 
@@ -437,6 +447,9 @@ impl Journal {
                 if current < 3 {
                     tx.execute_batch(JOURNAL_SCHEMA_V3)?;
                 }
+                if current < 4 {
+                    tx.execute_batch(JOURNAL_SCHEMA_V4)?;
+                }
                 Ok(())
             },
         )?;
@@ -508,16 +521,29 @@ impl Journal {
         let task_id = task_id.as_str().to_owned();
         self.db
             .interact(move |conn| {
-                let mut stmt = conn.prepare(
+                let has_v4 = journal_has_routing_columns(conn);
+                let sql = if has_v4 {
                     "SELECT tracker_id, task_id, generation, active, state, attempt_number,
                             workflow_digest, base_commit, worktree_path, worktree_identity,
                             session_id, thread_id, turn_id, started_at, ended_at, outcome,
                             teardown_confirmed_at, teardown_exit_status, teardown_signal,
-                            teardown_group_disappeared, teardown_receipt_path, teardown_receipt_sha256
+                            teardown_group_disappeared, teardown_receipt_path, teardown_receipt_sha256,
+                            pinned_route_json
                      FROM journal_generations
                      WHERE tracker_id = ?1 AND task_id = ?2
-                     ORDER BY generation ASC",
-                )?;
+                     ORDER BY generation ASC"
+                } else {
+                    "SELECT tracker_id, task_id, generation, active, state, attempt_number,
+                            workflow_digest, base_commit, worktree_path, worktree_identity,
+                            session_id, thread_id, turn_id, started_at, ended_at, outcome,
+                            teardown_confirmed_at, teardown_exit_status, teardown_signal,
+                            teardown_group_disappeared, teardown_receipt_path, teardown_receipt_sha256,
+                            NULL
+                     FROM journal_generations
+                     WHERE tracker_id = ?1 AND task_id = ?2
+                     ORDER BY generation ASC"
+                };
+                let mut stmt = conn.prepare(sql)?;
                 let rows = stmt.query_map(params![tracker_id, task_id], parse_generation_row)?;
                 let mut out = Vec::new();
                 for row in rows {
@@ -802,6 +828,13 @@ impl Journal {
                             }
                         }
 
+                        if rec.pinned_route.is_some() && rec.pinned_route != req.resolved_route {
+                            return Err(JournalError::NotAdmissible {
+                                task_id: task_str.to_owned(),
+                                reason: "claim does not match the pinned route".to_owned(),
+                            });
+                        }
+
                         (
                             rec.current_generation,
                             rec.cumulative_attempts,
@@ -852,12 +885,17 @@ impl Journal {
                 let attempt_number = attempt.number().unwrap_or(0);
                 let new_cumulative_attempts = cumulative_attempts.saturating_add(1);
 
+                let pinned_route_json = req
+                    .resolved_route
+                    .as_ref()
+                    .and_then(|r| serde_json::to_string(r).ok());
                 tx.execute(
                     "INSERT INTO journal_tasks (
                         tracker_id, task_id, state, journal_revision, current_generation,
                         claimed_generation, tracker_revision_at_claim, workflow_digest,
-                        cumulative_attempts, last_activity_at, updated_at
-                    ) VALUES (?1, ?2, 'Preparing', 1, ?3, ?3, ?4, ?5, ?6, ?7, ?7)
+                        cumulative_attempts, last_activity_at, updated_at,
+                        pinned_route_json
+                    ) VALUES (?1, ?2, 'Preparing', 1, ?3, ?3, ?4, ?5, ?6, ?7, ?7, ?8)
                     ON CONFLICT(tracker_id, task_id) DO UPDATE SET
                         state = 'Preparing',
                         current_generation = ?3,
@@ -873,7 +911,8 @@ impl Journal {
                         thread_id = NULL,
                         turn_id = NULL,
                         last_activity_at = ?7,
-                        updated_at = ?7",
+                        updated_at = ?7,
+                        pinned_route_json = COALESCE(?8, journal_tasks.pinned_route_json)",
                     params![
                         tracker_str,
                         task_str,
@@ -882,16 +921,30 @@ impl Journal {
                         req.workflow_digest.as_str(),
                         new_cumulative_attempts as i64,
                         now_str,
+                        pinned_route_json,
                     ],
                 )?;
+
+                if let Some(route) = &req.resolved_route {
+                    store_route_status(
+                        &tx,
+                        tracker_str,
+                        &TaskRouteStatus::eligible(
+                            req.task_id.clone(),
+                            req.task_id.as_str().to_owned(),
+                            route,
+                            req.now,
+                        ),
+                    )?;
+                }
 
                 // Unique partial index `idx_journal_generations_one_active` enforces
                 // at most one active generation per `(tracker_id, task_id)` at the DB level.
                 let insert_res = tx.execute(
                     "INSERT INTO journal_generations (
                         tracker_id, task_id, generation, active, state, attempt_number,
-                        workflow_digest, started_at
-                    ) VALUES (?1, ?2, ?3, 1, 'Preparing', ?4, ?5, ?6)",
+                        workflow_digest, started_at, pinned_route_json
+                    ) VALUES (?1, ?2, ?3, 1, 'Preparing', ?4, ?5, ?6, ?7)",
                     params![
                         tracker_str,
                         task_str,
@@ -899,6 +952,7 @@ impl Journal {
                         attempt_number as i64,
                         req.workflow_digest.as_str(),
                         now_str,
+                        pinned_route_json,
                     ],
                 );
                 if let Err(err) = insert_res {
@@ -2602,7 +2656,7 @@ impl Journal {
         })
     }
 
-    /// Handles operator `task retry` across `Blocked`, `BudgetExhausted`, and `HumanReview`.
+    /// Handles operator `task retry` for halted tasks or waiting tasks with a route pin.
     ///
     /// Enforces expected revision checks and bumps revision atomically so replaying a
     /// budget extension against an old revision never increases the budget twice.
@@ -2629,7 +2683,58 @@ impl Journal {
                     }
                 })?;
 
+                tx.execute(
+                    "DELETE FROM journal_route_statuses WHERE tracker_id = ?1 AND task_id = ?2",
+                    params![tracker_str, task_str],
+                )?;
                 match rec.state {
+                    JournalState::Queued | JournalState::RetryWait
+                        if rec.pinned_route.is_some()
+                            && !rec.fenced
+                            && (rec.state == JournalState::RetryWait
+                                || rec.claimed_generation.is_none())
+                            && req.changes.is_none()
+                            && req.add_turns.is_none()
+                            && req.add_seconds.is_none()
+                            && req.add_tokens.is_none() =>
+                    {
+                        let new_rev = check_and_bump_revision(
+                            &tx,
+                            &rec,
+                            &task_id_owned,
+                            req.expected_revision,
+                            tx_hook.as_deref(),
+                            now,
+                        )?;
+                        // Preserve a RetryWait reservation, due time, and all attempt budgets.
+                        tx.execute(
+                            "UPDATE journal_tasks
+                             SET pinned_route_json = NULL,
+                                 journal_revision = journal_revision + 1,
+                                 last_activity_at = ?3,
+                                 updated_at = ?3
+                             WHERE tracker_id = ?1 AND task_id = ?2",
+                            params![tracker_str, task_str, now_str],
+                        )?;
+                        insert_event_tx(
+                            &tx,
+                            &tracker_str,
+                            &task_str,
+                            None,
+                            None,
+                            None,
+                            "info",
+                            "operator_retry",
+                            "operator cleared the pinned route for the next attempt",
+                            now,
+                        )?;
+                        let updated = load_task_record(&tx, &tracker_str, &task_str)?
+                            .ok_or_else(|| JournalError::CorruptState {
+                                detail: "task missing after clearing the pinned route".to_owned(),
+                            })?;
+                        tx.commit()?;
+                        Ok((updated, new_rev))
+                    }
                     JournalState::Blocked => {
                         if rec.fenced && !req.teardown_proof_verified {
                             return Err(JournalError::Fenced {
@@ -2653,6 +2758,7 @@ impl Journal {
                              SET state = 'Queued',
                                  journal_revision = journal_revision + 1,
                                  claimed_generation = NULL,
+                                 pinned_route_json = NULL,
                                  operator_retry_budget = 1,
                                  fenced = 0,
                                  block_reason = NULL,
@@ -2715,6 +2821,7 @@ impl Journal {
                              SET state = 'Queued',
                                  journal_revision = journal_revision + 1,
                                  claimed_generation = NULL,
+                                 pinned_route_json = NULL,
                                  extra_turns_allowance = extra_turns_allowance + ?3,
                                  extra_seconds_allowance = extra_seconds_allowance + ?4,
                                  extra_tokens_allowance = extra_tokens_allowance + ?5,
@@ -2779,6 +2886,7 @@ impl Journal {
                              SET state = 'Queued',
                                  journal_revision = journal_revision + 1,
                                  claimed_generation = NULL,
+                                 pinned_route_json = NULL,
                                  verified_content_digest = NULL,
                                  controller_feedback = ?3,
                                  block_reason = NULL,
@@ -2811,7 +2919,7 @@ impl Journal {
                     other => Err(JournalError::InvalidTransition {
                         task_id: task_str,
                         from: other.to_string(),
-                        reason: "operator retry is only permitted from Blocked, BudgetExhausted, or HumanReview"
+                        reason: "operator retry requires Blocked, BudgetExhausted, HumanReview, or a waiting task with a pinned route"
                             .to_owned(),
                     }),
                 }
@@ -3407,10 +3515,11 @@ impl Journal {
             .await
     }
 
-    /// Returns the earliest `retry_due_at` among all `RetryWait` tasks (not fenced).
+    /// Returns the earliest unscanned `retry_due_at` among unfenced `RetryWait` tasks.
     pub async fn earliest_retry_due(
         &self,
         tracker_id: &TrackerId,
+        after: DateTime<Utc>,
     ) -> Result<Option<DateTime<Utc>>, JournalError> {
         let tracker_str = tracker_id.as_str().to_owned();
         self.db
@@ -3423,6 +3532,9 @@ impl Journal {
                 let rows = stmt.query_map(params![tracker_str], |row| row.get::<_, String>(0))?;
                 for row in rows {
                     let ts = parse_rfc3339(&row?);
+                    if ts <= after {
+                        continue;
+                    }
                     earliest = Some(match earliest {
                         Some(cur) if cur <= ts => cur,
                         _ => ts,
@@ -3487,6 +3599,67 @@ impl Journal {
         let provider = provider.to_owned();
         self.db
             .interact_blocking(move |conn| load_provider_status(conn, &provider))
+    }
+
+    /// Lists all recorded per-provider health/cooldown rows ordered by provider id.
+    pub async fn list_provider_statuses(&self) -> Result<Vec<ProviderStatus>, JournalError> {
+        self.db.interact(load_all_provider_statuses).await
+    }
+
+    /// Synchronous variant of `list_provider_statuses` for offline CLI `status`.
+    pub fn list_provider_statuses_blocking(&self) -> Result<Vec<ProviderStatus>, JournalError> {
+        self.db.interact_blocking(load_all_provider_statuses)
+    }
+
+    /// Persists a dispatch diagnostic independently of task admission and lifecycle state.
+    pub async fn record_route_status(
+        &self,
+        tracker_id: &TrackerId,
+        status: TaskRouteStatus,
+    ) -> Result<(), JournalError> {
+        let tracker_id = tracker_id.clone();
+        self.db
+            .interact(move |conn| store_route_status(conn, tracker_id.as_str(), &status))
+            .await
+    }
+
+    pub async fn get_route_status(
+        &self,
+        tracker_id: &TrackerId,
+        task_id: &TaskId,
+    ) -> Result<Option<TaskRouteStatus>, JournalError> {
+        let (tracker_id, task_id) = (tracker_id.clone(), task_id.clone());
+        self.db
+            .interact(move |conn| load_route_status(conn, &tracker_id, &task_id))
+            .await
+    }
+
+    pub fn get_route_status_blocking(
+        &self,
+        tracker_id: &TrackerId,
+        task_id: &TaskId,
+    ) -> Result<Option<TaskRouteStatus>, JournalError> {
+        let (tracker_id, task_id) = (tracker_id.clone(), task_id.clone());
+        self.db
+            .interact_blocking(move |conn| load_route_status(conn, &tracker_id, &task_id))
+    }
+
+    pub fn list_route_statuses_blocking(
+        &self,
+        tracker_id: &TrackerId,
+    ) -> Result<Vec<TaskRouteStatus>, JournalError> {
+        let tracker_id = tracker_id.clone();
+        self.db.interact_blocking(move |conn| {
+            if !journal_has_routing_columns(conn) {
+                return Ok(Vec::new());
+            }
+            let mut stmt = conn
+                .prepare("SELECT status_json FROM journal_route_statuses WHERE tracker_id = ?1")?;
+            let rows = stmt.query_map(params![tracker_id.as_str()], |row| {
+                parse_route_status(row.get(0)?)
+            })?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
     }
 
     /// Durably records that a workspace lifecycle hook has started execution.
@@ -3658,12 +3831,16 @@ impl Journal {
                          cleanup_reason = ?4,
                          updated_at = ?5
                      WHERE tracker_id = ?1 AND task_id = ?2",
-                    params![tracker_str, task_str, cleanup_state, cleanup_reason, now_str],
+                    params![
+                        tracker_str,
+                        task_str,
+                        cleanup_state,
+                        cleanup_reason,
+                        now_str
+                    ],
                 )?;
                 if let Some(kind) = event_kind {
-                    let msg = cleanup_reason
-                        .as_deref()
-                        .unwrap_or(&cleanup_state);
+                    let msg = cleanup_reason.as_deref().unwrap_or(&cleanup_state);
                     insert_event_tx(
                         &tx,
                         &tracker_str,
@@ -3909,11 +4086,18 @@ impl Journal {
                 if more_restrictive {
                     mark_task_pending_requests_obsolete_tx(&tx, &tracker_str, &task_str, &now_str)?;
                 }
-                let clear_grant = if more_restrictive { None } else { rec.approval_grant.as_ref() };
-                let grant_json = clear_grant
-                    .map(serde_json::to_string)
-                    .transpose()
-                    .map_err(|e| JournalError::CorruptState { detail: e.to_string() })?;
+                let clear_grant = if more_restrictive {
+                    None
+                } else {
+                    rec.approval_grant.as_ref()
+                };
+                let grant_json =
+                    clear_grant
+                        .map(serde_json::to_string)
+                        .transpose()
+                        .map_err(|e| JournalError::CorruptState {
+                            detail: e.to_string(),
+                        })?;
                 tx.execute(
                     "UPDATE journal_tasks
                      SET effective_mode = ?3,
@@ -3961,7 +4145,9 @@ impl Journal {
         let tracker_str = tracker_id.as_str().to_owned();
         let task_str = task_id.as_str().to_owned();
         self.db
-            .interact(move |conn| set_task_owner_conn(conn, &tracker_str, &task_str, new_owner, now))
+            .interact(move |conn| {
+                set_task_owner_conn(conn, &tracker_str, &task_str, new_owner, now)
+            })
             .await
     }
 
@@ -4237,12 +4423,20 @@ impl Journal {
                     });
                 }
                 let now_str = now.to_rfc3339();
-                let td_confirmed = teardown_receipt.as_ref().map(|r| r.confirmed_at.to_rfc3339());
+                let td_confirmed = teardown_receipt
+                    .as_ref()
+                    .map(|r| r.confirmed_at.to_rfc3339());
                 let td_exit = teardown_receipt.as_ref().and_then(|r| r.exit_status);
                 let td_sig = teardown_receipt.as_ref().and_then(|r| r.signal);
-                let td_disappeared = teardown_receipt.as_ref().map(|r| i64::from(r.group_disappeared));
-                let td_path = teardown_receipt.as_ref().map(|r| r.receipt_path.to_string_lossy().into_owned());
-                let td_sha = teardown_receipt.as_ref().and_then(|r| r.receipt_sha256.clone());
+                let td_disappeared = teardown_receipt
+                    .as_ref()
+                    .map(|r| i64::from(r.group_disappeared));
+                let td_path = teardown_receipt
+                    .as_ref()
+                    .map(|r| r.receipt_path.to_string_lossy().into_owned());
+                let td_sha = teardown_receipt
+                    .as_ref()
+                    .and_then(|r| r.receipt_sha256.clone());
                 tx.execute(
                     "UPDATE journal_generations
                      SET active = 0,
@@ -4283,7 +4477,9 @@ impl Journal {
                     human_attempt_preserved: None,
                 };
                 let learn_json = serde_json::to_string(&learn_state).map_err(|e| {
-                    JournalError::CorruptState { detail: e.to_string() }
+                    JournalError::CorruptState {
+                        detail: e.to_string(),
+                    }
                 })?;
 
                 tx.execute(
@@ -4341,8 +4537,9 @@ impl Journal {
     ) -> Result<(JournalTaskRecord, Option<String>), JournalError> {
         let tracker_str = tracker_id.as_str().to_owned();
         let task_str = task_id.as_str().to_owned();
-        self.db
-            .interact_blocking(move |conn| reveal_learn_hint_conn(conn, &tracker_str, &task_str, now))
+        self.db.interact_blocking(move |conn| {
+            reveal_learn_hint_conn(conn, &tracker_str, &task_str, now)
+        })
     }
 
     /// Submits the human's implementation attempt in `Learn` mode for read-only review and
@@ -4429,12 +4626,20 @@ impl Journal {
                     });
                 }
                 let now_str = now.to_rfc3339();
-                let td_confirmed = teardown_receipt.as_ref().map(|r| r.confirmed_at.to_rfc3339());
+                let td_confirmed = teardown_receipt
+                    .as_ref()
+                    .map(|r| r.confirmed_at.to_rfc3339());
                 let td_exit = teardown_receipt.as_ref().and_then(|r| r.exit_status);
                 let td_sig = teardown_receipt.as_ref().and_then(|r| r.signal);
-                let td_disappeared = teardown_receipt.as_ref().map(|r| i64::from(r.group_disappeared));
-                let td_path = teardown_receipt.as_ref().map(|r| r.receipt_path.to_string_lossy().into_owned());
-                let td_sha = teardown_receipt.as_ref().and_then(|r| r.receipt_sha256.clone());
+                let td_disappeared = teardown_receipt
+                    .as_ref()
+                    .map(|r| i64::from(r.group_disappeared));
+                let td_path = teardown_receipt
+                    .as_ref()
+                    .map(|r| r.receipt_path.to_string_lossy().into_owned());
+                let td_sha = teardown_receipt
+                    .as_ref()
+                    .and_then(|r| r.receipt_sha256.clone());
                 tx.execute(
                     "UPDATE journal_generations
                      SET active = 0,
@@ -4468,7 +4673,9 @@ impl Journal {
                 learn_state.learning_summary = Some(learning_summary);
                 learn_state.human_attempt_preserved = Some(human_attempt_preserved);
                 let learn_json = serde_json::to_string(&learn_state).map_err(|e| {
-                    JournalError::CorruptState { detail: e.to_string() }
+                    JournalError::CorruptState {
+                        detail: e.to_string(),
+                    }
                 })?;
 
                 tx.execute(
@@ -4501,7 +4708,9 @@ impl Journal {
                     rec.turn_id.as_deref(),
                     "info",
                     "learn_review_ready",
-                    &format!("Learn review complete (human_attempt_preserved={human_attempt_preserved})"),
+                    &format!(
+                        "Learn review complete (human_attempt_preserved={human_attempt_preserved})"
+                    ),
                     now,
                 )?;
                 let updated = load_task_record(&tx, &tracker_str, &task_str)?
@@ -4861,7 +5070,9 @@ fn set_task_mode_conn(
                         .as_ref()
                         .map(serde_json::to_string)
                         .transpose()
-                        .map_err(|e| JournalError::CorruptState { detail: e.to_string() })?
+                        .map_err(|e| JournalError::CorruptState {
+                            detail: e.to_string(),
+                        })?
                 };
                 let pending_req_json = if more_restrictive {
                     None
@@ -4870,7 +5081,9 @@ fn set_task_mode_conn(
                         .as_ref()
                         .map(serde_json::to_string)
                         .transpose()
-                        .map_err(|e| JournalError::CorruptState { detail: e.to_string() })?
+                        .map_err(|e| JournalError::CorruptState {
+                            detail: e.to_string(),
+                        })?
                 };
                 let new_rev = rec.journal_revision.saturating_add(1);
                 tx.execute(
@@ -4902,7 +5115,10 @@ fn set_task_mode_conn(
                     None,
                     "info",
                     "mode_changed",
-                    &format!("changed mode `{}` -> `{new_mode}` (immediate)", rec.effective_mode),
+                    &format!(
+                        "changed mode `{}` -> `{new_mode}` (immediate)",
+                        rec.effective_mode
+                    ),
                     now,
                 )?;
                 tx.commit()?;
@@ -4940,7 +5156,13 @@ fn set_task_owner_conn(
                     tracker_id, task_id, state, journal_revision, current_generation,
                     updated_at, last_activity_at, effective_mode, owner
                  ) VALUES (?1, ?2, ?3, 1, 0, ?4, ?4, 'auto', ?5)",
-                params![tracker_str, task_str, state.as_str(), now_str, new_owner.as_str()],
+                params![
+                    tracker_str,
+                    task_str,
+                    state.as_str(),
+                    now_str,
+                    new_owner.as_str()
+                ],
             )?;
             let rec = load_task_record(&tx, tracker_str, task_str)?.expect("inserted task");
             tx.commit()?;
@@ -4994,7 +5216,13 @@ fn set_task_owner_conn(
                      last_activity_at = ?5,
                      updated_at = ?5
                  WHERE tracker_id = ?1 AND task_id = ?2",
-                params![tracker_str, task_str, new_owner.as_str(), next_state.as_str(), now_str],
+                params![
+                    tracker_str,
+                    task_str,
+                    new_owner.as_str(),
+                    next_state.as_str(),
+                    now_str
+                ],
             )?;
             insert_event_tx(
                 &tx,
@@ -5005,7 +5233,10 @@ fn set_task_owner_conn(
                 None,
                 "info",
                 "owner_changed",
-                &format!("transferred edit ownership `{}` -> `{new_owner}`", rec.owner),
+                &format!(
+                    "transferred edit ownership `{}` -> `{new_owner}`",
+                    rec.owner
+                ),
                 now,
             )?;
             let updated = load_task_record(&tx, tracker_str, task_str)?.expect("updated task");
@@ -5082,9 +5313,8 @@ fn resolve_interaction_request_conn(
         });
     };
 
-    let status = InteractionRequestStatus::from_str(&status_s).map_err(|e| {
-        JournalError::CorruptState { detail: e }
-    })?;
+    let status = InteractionRequestStatus::from_str(&status_s)
+        .map_err(|e| JournalError::CorruptState { detail: e })?;
     if status != InteractionRequestStatus::Pending {
         return Err(JournalError::ObsoleteRequest {
             task_id: task_str.to_owned(),
@@ -5119,13 +5349,18 @@ fn resolve_interaction_request_conn(
         .map_err(|e| JournalError::CorruptState { detail: e })?;
 
     match (kind, decision) {
-        (InteractionRequestKind::Approval, InteractionDecision::Approve | InteractionDecision::Reject) => {}
+        (
+            InteractionRequestKind::Approval,
+            InteractionDecision::Approve | InteractionDecision::Reject,
+        ) => {}
         (InteractionRequestKind::Input, InteractionDecision::Answer) => {}
         _ => {
             return Err(JournalError::InvalidTransition {
                 task_id: task_str.to_owned(),
                 from: format!("AwaitingHuman({kind})"),
-                reason: format!("decision `{decision:?}` does not match pending request kind `{kind}`"),
+                reason: format!(
+                    "decision `{decision:?}` does not match pending request kind `{kind}`"
+                ),
             });
         }
     }
@@ -5155,9 +5390,10 @@ fn resolve_interaction_request_conn(
                 note: note.clone(),
                 granted_at: now,
             };
-            let grant_json = serde_json::to_string(&grant).map_err(|e| {
-                JournalError::CorruptState { detail: e.to_string() }
-            })?;
+            let grant_json =
+                serde_json::to_string(&grant).map_err(|e| JournalError::CorruptState {
+                    detail: e.to_string(),
+                })?;
             tx.execute(
                 "UPDATE journal_tasks
                  SET state = 'Queued',
@@ -5179,14 +5415,17 @@ fn resolve_interaction_request_conn(
                 None,
                 "info",
                 "approval_granted",
-                &format!("approved request `{request_id}` bound to rev {bound_journal_rev} -> rev {new_rev}"),
+                &format!(
+                    "approved request `{request_id}` bound to rev {bound_journal_rev} -> rev {new_rev}"
+                ),
                 now,
             )?;
         }
         InteractionDecision::Reject => {
             let reason = format!(
                 "approval rejected for `{request_id}`: {}",
-                note.as_deref().unwrap_or("operator rejected proposed action")
+                note.as_deref()
+                    .unwrap_or("operator rejected proposed action")
             );
             tx.execute(
                 "UPDATE journal_tasks
@@ -5289,16 +5528,19 @@ fn reveal_learn_hint_conn(
             reason: "hints are only available in `learn` mode".to_owned(),
         });
     }
-    let mut learn = rec.learn_state.ok_or_else(|| JournalError::InvalidTransition {
-        task_id: task_str.to_owned(),
-        from: rec.state.to_string(),
-        reason: "Learn explanation has not been generated yet".to_owned(),
-    })?;
+    let mut learn = rec
+        .learn_state
+        .ok_or_else(|| JournalError::InvalidTransition {
+            task_id: task_str.to_owned(),
+            from: rec.state.to_string(),
+            reason: "Learn explanation has not been generated yet".to_owned(),
+        })?;
     if learn.stage != LearnStage::AwaitingHumanAttempt {
         return Err(JournalError::InvalidTransition {
             task_id: task_str.to_owned(),
             from: learn.stage.to_string(),
-            reason: "hints can only be requested during the human implementation attempt".to_owned(),
+            reason: "hints can only be requested during the human implementation attempt"
+                .to_owned(),
         });
     }
     let revealed = learn.reveal_next_hint().map(str::to_owned);
@@ -5359,11 +5601,13 @@ fn submit_learn_attempt_conn(
             reason: "learn submit is only valid in `learn` mode".to_owned(),
         });
     }
-    let mut learn = rec.learn_state.ok_or_else(|| JournalError::InvalidTransition {
-        task_id: task_str.to_owned(),
-        from: rec.state.to_string(),
-        reason: "Learn explanation has not been generated yet".to_owned(),
-    })?;
+    let mut learn = rec
+        .learn_state
+        .ok_or_else(|| JournalError::InvalidTransition {
+            task_id: task_str.to_owned(),
+            from: rec.state.to_string(),
+            reason: "Learn explanation has not been generated yet".to_owned(),
+        })?;
     if learn.stage != LearnStage::AwaitingHumanAttempt {
         return Err(JournalError::InvalidTransition {
             task_id: task_str.to_owned(),
@@ -5577,42 +5821,64 @@ fn insert_event_tx(
     Ok(())
 }
 
+fn store_route_status(
+    conn: &rusqlite::Connection,
+    tracker_id: &str,
+    status: &TaskRouteStatus,
+) -> Result<(), JournalError> {
+    let json = serde_json::to_string(status).map_err(|error| JournalError::CorruptState {
+        detail: format!("failed to serialize route status: {error}"),
+    })?;
+    conn.execute(
+        "INSERT INTO journal_route_statuses (tracker_id, task_id, status_json)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(tracker_id, task_id) DO UPDATE SET status_json = excluded.status_json",
+        params![tracker_id, status.task_id.as_str(), json],
+    )?;
+    Ok(())
+}
+
+fn parse_route_status(json: String) -> rusqlite::Result<TaskRouteStatus> {
+    serde_json::from_str(&json).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+    })
+}
+
+fn load_route_status(
+    conn: &rusqlite::Connection,
+    tracker_id: &TrackerId,
+    task_id: &TaskId,
+) -> Result<Option<TaskRouteStatus>, JournalError> {
+    if !journal_has_routing_columns(conn) {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT status_json FROM journal_route_statuses WHERE tracker_id = ?1 AND task_id = ?2",
+            params![tracker_id.as_str(), task_id.as_str()],
+            |row| parse_route_status(row.get(0)?),
+        )
+        .optional()?)
+}
+
+fn journal_has_routing_columns(conn: &rusqlite::Connection) -> bool {
+    conn.query_row(
+        "SELECT version FROM schema_versions WHERE component = ?1",
+        params![JOURNAL_SCHEMA_COMPONENT],
+        |row| row.get::<_, i64>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some_and(|v| v >= 4)
+}
+
 fn load_task_record(
     conn: &rusqlite::Connection,
     tracker_id: &str,
     task_id: &str,
 ) -> Result<Option<JournalTaskRecord>, JournalError> {
-    let row = conn
-        .query_row(
-            "SELECT tracker_id, task_id, state, journal_revision, current_generation,
-                    claimed_generation, tracker_revision_at_claim, base_commit, worktree_path,
-                    worktree_identity, workflow_digest, cumulative_attempts, task_turns_used,
-                    extra_turns_allowance, active_execution_ms, extra_seconds_allowance,
-                    extra_tokens_allowance, failure_count, operator_retry_budget, retry_due_at,
-                    retry_reason, retry_is_recheck, block_reason, fenced, controller_feedback,
-                    verified_content_digest, evidence_path, session_id, thread_id, turn_id,
-                    known_input_tokens, known_output_tokens, known_total_tokens,
-                    has_unknown_usage, usage_reset_anomaly, last_activity_at, updated_at,
-                    active_hook, active_hook_generation, interrupted_hook, cleanup_state, cleanup_reason,
-                    effective_mode, task_mode_override, pending_mode, owner, parent_task_id,
-                    edit_workspace_key, pending_request_json, approval_grant_json, learn_state_json
-             FROM journal_tasks
-             WHERE tracker_id = ?1 AND task_id = ?2",
-            params![tracker_id, task_id],
-            parse_task_row,
-        )
-        .optional()?;
-    match row {
-        Some(res) => Ok(Some(res?)),
-        None => Ok(None),
-    }
-}
-
-fn load_all_task_records(
-    conn: &rusqlite::Connection,
-    tracker_id: &str,
-) -> Result<Vec<JournalTaskRecord>, JournalError> {
-    let mut stmt = conn.prepare(
+    let sql = if journal_has_routing_columns(conn) {
         "SELECT tracker_id, task_id, state, journal_revision, current_generation,
                 claimed_generation, tracker_revision_at_claim, base_commit, worktree_path,
                 worktree_identity, workflow_digest, cumulative_attempts, task_turns_used,
@@ -5624,11 +5890,80 @@ fn load_all_task_records(
                 has_unknown_usage, usage_reset_anomaly, last_activity_at, updated_at,
                 active_hook, active_hook_generation, interrupted_hook, cleanup_state, cleanup_reason,
                 effective_mode, task_mode_override, pending_mode, owner, parent_task_id,
-                edit_workspace_key, pending_request_json, approval_grant_json, learn_state_json
+                edit_workspace_key, pending_request_json, approval_grant_json, learn_state_json,
+                pinned_route_json,
+                (SELECT status_json FROM journal_route_statuses
+                 WHERE tracker_id = journal_tasks.tracker_id AND task_id = journal_tasks.task_id)
+         FROM journal_tasks
+         WHERE tracker_id = ?1 AND task_id = ?2"
+    } else {
+        "SELECT tracker_id, task_id, state, journal_revision, current_generation,
+                claimed_generation, tracker_revision_at_claim, base_commit, worktree_path,
+                worktree_identity, workflow_digest, cumulative_attempts, task_turns_used,
+                extra_turns_allowance, active_execution_ms, extra_seconds_allowance,
+                extra_tokens_allowance, failure_count, operator_retry_budget, retry_due_at,
+                retry_reason, retry_is_recheck, block_reason, fenced, controller_feedback,
+                verified_content_digest, evidence_path, session_id, thread_id, turn_id,
+                known_input_tokens, known_output_tokens, known_total_tokens,
+                has_unknown_usage, usage_reset_anomaly, last_activity_at, updated_at,
+                active_hook, active_hook_generation, interrupted_hook, cleanup_state, cleanup_reason,
+                effective_mode, task_mode_override, pending_mode, owner, parent_task_id,
+                edit_workspace_key, pending_request_json, approval_grant_json, learn_state_json,
+                NULL, NULL
+         FROM journal_tasks
+         WHERE tracker_id = ?1 AND task_id = ?2"
+    };
+    let row = conn
+        .query_row(sql, params![tracker_id, task_id], parse_task_row)
+        .optional()?;
+    match row {
+        Some(res) => Ok(Some(res?)),
+        None => Ok(None),
+    }
+}
+
+fn load_all_task_records(
+    conn: &rusqlite::Connection,
+    tracker_id: &str,
+) -> Result<Vec<JournalTaskRecord>, JournalError> {
+    let sql = if journal_has_routing_columns(conn) {
+        "SELECT tracker_id, task_id, state, journal_revision, current_generation,
+                claimed_generation, tracker_revision_at_claim, base_commit, worktree_path,
+                worktree_identity, workflow_digest, cumulative_attempts, task_turns_used,
+                extra_turns_allowance, active_execution_ms, extra_seconds_allowance,
+                extra_tokens_allowance, failure_count, operator_retry_budget, retry_due_at,
+                retry_reason, retry_is_recheck, block_reason, fenced, controller_feedback,
+                verified_content_digest, evidence_path, session_id, thread_id, turn_id,
+                known_input_tokens, known_output_tokens, known_total_tokens,
+                has_unknown_usage, usage_reset_anomaly, last_activity_at, updated_at,
+                active_hook, active_hook_generation, interrupted_hook, cleanup_state, cleanup_reason,
+                effective_mode, task_mode_override, pending_mode, owner, parent_task_id,
+                edit_workspace_key, pending_request_json, approval_grant_json, learn_state_json,
+                pinned_route_json,
+                (SELECT status_json FROM journal_route_statuses
+                 WHERE tracker_id = journal_tasks.tracker_id AND task_id = journal_tasks.task_id)
          FROM journal_tasks
          WHERE tracker_id = ?1
-         ORDER BY task_id ASC",
-    )?;
+         ORDER BY task_id ASC"
+    } else {
+        "SELECT tracker_id, task_id, state, journal_revision, current_generation,
+                claimed_generation, tracker_revision_at_claim, base_commit, worktree_path,
+                worktree_identity, workflow_digest, cumulative_attempts, task_turns_used,
+                extra_turns_allowance, active_execution_ms, extra_seconds_allowance,
+                extra_tokens_allowance, failure_count, operator_retry_budget, retry_due_at,
+                retry_reason, retry_is_recheck, block_reason, fenced, controller_feedback,
+                verified_content_digest, evidence_path, session_id, thread_id, turn_id,
+                known_input_tokens, known_output_tokens, known_total_tokens,
+                has_unknown_usage, usage_reset_anomaly, last_activity_at, updated_at,
+                active_hook, active_hook_generation, interrupted_hook, cleanup_state, cleanup_reason,
+                effective_mode, task_mode_override, pending_mode, owner, parent_task_id,
+                edit_workspace_key, pending_request_json, approval_grant_json, learn_state_json,
+                NULL, NULL
+         FROM journal_tasks
+         WHERE tracker_id = ?1
+         ORDER BY task_id ASC"
+    };
+    let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map(params![tracker_id], parse_task_row)?;
     let mut out = Vec::new();
     for row in rows {
@@ -5672,6 +6007,39 @@ fn load_task_events(
             event_kind: row.get(7)?,
             message: row.get(8)?,
             created_at: parse_rfc3339(&created_s),
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn load_all_provider_statuses(
+    conn: &mut rusqlite::Connection,
+) -> Result<Vec<ProviderStatus>, JournalError> {
+    let mut stmt = conn.prepare(
+        "SELECT provider, status, reason, rate_limit_reset_at, updated_at
+         FROM journal_provider_state
+         ORDER BY provider ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        let status_str: String = row.get(1)?;
+        let reset_str: Option<String> = row.get(3)?;
+        let updated_str: String = row.get(4)?;
+        let health = match status_str.as_str() {
+            "ok" => ProviderHealth::Ok,
+            "rate_limited" => ProviderHealth::RateLimited,
+            "suspended" => ProviderHealth::Suspended,
+            _ => ProviderHealth::Suspended,
+        };
+        Ok(ProviderStatus {
+            provider: row.get(0)?,
+            health,
+            reason: row.get(2)?,
+            rate_limit_reset_at: reset_str.as_deref().map(parse_rfc3339),
+            updated_at: parse_rfc3339(&updated_str),
         })
     })?;
     let mut out = Vec::new();
@@ -5741,8 +6109,12 @@ fn load_service_meta_tx(conn: &rusqlite::Connection) -> Result<ServiceMetaRecord
                     last_reload_at: last_reload.as_deref().map(parse_rfc3339),
                     last_reload_error: row.get(5)?,
                     pending_reload_authorization: row.get(6)?,
-                    global_mode: global_mode_s.as_deref().and_then(|s| ExecutionMode::from_str(s).ok()),
-                    project_mode: project_mode_s.as_deref().and_then(|s| ExecutionMode::from_str(s).ok()),
+                    global_mode: global_mode_s
+                        .as_deref()
+                        .and_then(|s| ExecutionMode::from_str(s).ok()),
+                    project_mode: project_mode_s
+                        .as_deref()
+                        .and_then(|s| ExecutionMode::from_str(s).ok()),
                     updated_at: updated.as_deref().map(parse_rfc3339),
                 })
             },
@@ -5848,9 +6220,7 @@ fn parse_task_row(
             .as_deref()
             .and_then(|s| TaskOwner::from_str(s).ok())
             .unwrap_or_default(),
-        parent_task_id: row
-            .get::<_, Option<String>>(46)?
-            .and_then(TaskId::new),
+        parent_task_id: row.get::<_, Option<String>>(46)?.and_then(TaskId::new),
         edit_workspace_key: row.get(47)?,
         pending_request: row
             .get::<_, Option<String>>(48)?
@@ -5862,6 +6232,11 @@ fn parse_task_row(
             .and_then(|s| serde_json::from_str(s).ok()),
         learn_state: row
             .get::<_, Option<String>>(50)?
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok()),
+        pinned_route: read_pinned_route(row, 51)?,
+        route_status: row
+            .get::<_, Option<String>>(52)?
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok()),
     }))
@@ -5905,7 +6280,25 @@ fn parse_generation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GenerationR
         teardown_group_disappeared: row.get::<_, Option<i64>>(19)?.map(|v| v != 0),
         teardown_receipt_path: td_path_s.map(PathBuf::from),
         teardown_receipt_sha256: row.get(21)?,
+        pinned_route: read_pinned_route(row, 22)?,
     })
+}
+
+fn read_pinned_route(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+) -> rusqlite::Result<Option<ResolvedRoute>> {
+    row.get::<_, Option<String>>(index)?
+        .map(|json| {
+            serde_json::from_str(&json).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    index,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })
+        })
+        .transpose()
 }
 
 fn parse_rfc3339(raw: &str) -> DateTime<Utc> {
@@ -6088,4 +6481,16 @@ CREATE TABLE IF NOT EXISTS journal_interaction_requests (
 
 CREATE INDEX IF NOT EXISTS idx_journal_interaction_requests_task
     ON journal_interaction_requests(tracker_id, task_id, created_at DESC);
+"#;
+
+const JOURNAL_SCHEMA_V4: &str = r#"
+ALTER TABLE journal_tasks ADD COLUMN pinned_route_json TEXT;
+ALTER TABLE journal_generations ADD COLUMN pinned_route_json TEXT;
+
+CREATE TABLE journal_route_statuses (
+    tracker_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    status_json TEXT NOT NULL,
+    PRIMARY KEY (tracker_id, task_id)
+);
 "#;

@@ -15,15 +15,20 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use symphony_core::{
-    agent::{Agent, AgentError, RunContext, Session, SessionEvent, UsageCoverage},
+    agent::{
+        AdapterBuildContext, Agent, AgentError, AgentFactory, RunContext, Session, SessionEvent,
+        UsageCoverage,
+    },
+    interaction::ExecutionMode,
     journal::{Journal, JournalError},
     policy::{
-        AccountClass, AccountObservation, AuthorizationError, AuthorizedExecution, Availability,
-        CapabilityStatus, ModelCapability, ModelId, ProfileConfinement, ProfileObservation,
-        authorize_discovery,
+        AccountClass, AccountObservation, ApprovalPolicy, AuthorizationError, AuthorizedExecution,
+        Availability, CapabilityStatus, ModelCapability, ModelId, ProfileConfinement,
+        ProfileObservation, ProviderCapabilities, ProviderId, REQUIRED_PROFILE_NAME,
+        authorize_provider_evidence,
     },
     tracker::BoxFuture,
-    workflow::WorkflowConfig,
+    workflow::{ProviderConfig, WorkflowConfig},
     worktree::{WorktreeConfinementConfig, WorktreeManager, WorktreeRecord, trusted_minimal_env},
 };
 use tempfile::TempDir;
@@ -52,7 +57,7 @@ const GIT_ENV: [(&str, &str); 9] = [
 /// One configured Codex provider. A discovery-only adapter can be bound to one
 /// Milestone C worktree record before opening a session.
 pub struct CodexAgent {
-    config: WorkflowConfig,
+    provider_config: ProviderConfig,
     executable: PathBuf,
     auth_file: Option<PathBuf>,
     worktree: Option<(WorktreeManager, WorktreeRecord)>,
@@ -64,9 +69,20 @@ impl CodexAgent {
     /// An optional operator-authorized Codex auth file is copied into private,
     /// ephemeral storage. The child receives no ambient credentials.
     pub fn new(config: WorkflowConfig, auth_file: Option<PathBuf>) -> Result<Self, AgentError> {
-        let executable = resolve_command(config.codex.command.first().map(String::as_str))?;
+        let provider_config = config
+            .codex()
+            .cloned()
+            .ok_or_else(|| unsupported("workflow does not configure provider `codex`"))?;
+        Self::from_provider_config(provider_config, auth_file)
+    }
+
+    pub fn from_provider_config(
+        provider_config: ProviderConfig,
+        auth_file: Option<PathBuf>,
+    ) -> Result<Self, AgentError> {
+        let executable = resolve_command(provider_config.command.first().map(String::as_str))?;
         Ok(Self {
-            config,
+            provider_config,
             executable,
             auth_file,
             worktree: None,
@@ -101,7 +117,7 @@ impl CodexAgent {
             .map_err(local_io)?;
         let cwd = worktree.map_or(empty, |record| record.worktree_path.clone());
         let confinement = WorktreeConfinementConfig {
-            profile_name: self.config.codex.profile.as_str().to_owned(),
+            profile_name: self.provider_config.profile.as_str().to_owned(),
             git_common_dir: worktree
                 .map_or_else(|| cwd.clone(), |record| record.git_common_dir.clone()),
             extra_read_roots: vec![self.executable.clone()],
@@ -123,7 +139,7 @@ impl CodexAgent {
         }
         let mut command = Command::new(&self.executable);
         command
-            .args(&self.config.codex.command[1..])
+            .args(&self.provider_config.command[1..])
             .current_dir(&cwd)
             .env_clear()
             .envs(trusted_minimal_env(Some(&home), Some(&codex_home)))
@@ -197,28 +213,46 @@ impl CodexAgent {
                 reason: "effective App Server permissions or integrations differ from the private profile".into(),
             }
         };
+        let codex_id = ProviderId::codex();
         let mut availability = Availability {
+            provider: codex_id.clone(),
             account,
             models: Some(models),
             effective_profile,
             app_server_capability: CapabilityStatus::Supported,
+            capabilities: ProviderCapabilities::codex_observed(),
             rate_limit_reset_at: None,
         };
-        let authorized = authorize_discovery(&self.config, &availability).map_err(authorization)?;
+        let authorized = authorize_provider_evidence(
+            &codex_id,
+            &self.provider_config,
+            ExecutionMode::Auto,
+            &availability,
+        )
+        .map_err(authorization)?;
         match stdio.call("account/rateLimits/read", Value::Null).await {
             Ok(value) => {
                 let limits: RateLimits = decode(value, "account/rateLimits/read")?;
                 let (limited, reset_at) = limits.active(Utc::now());
                 if limited {
                     availability.rate_limit_reset_at = reset_at.map(|reset| reset.to_rfc3339());
-                    authorize_discovery(&self.config, &availability).map_err(authorization)?;
+                    authorize_provider_evidence(
+                        &codex_id,
+                        &self.provider_config,
+                        ExecutionMode::Auto,
+                        &availability,
+                    )
+                    .map_err(authorization)?;
                     return Err(AgentError::RateLimited {
                         reset_at,
                         message: "Codex account limit reached".into(),
                     });
                 }
             }
-            Err(AgentError::Unsupported { .. }) => {}
+            Err(AgentError::Unsupported { message }) => {
+                availability.capabilities.rate_limits =
+                    CapabilityStatus::Unsupported { reason: message };
+            }
             Err(error) => return Err(error),
         }
         if stdio.denied_during_discovery() {
@@ -251,10 +285,13 @@ impl CodexAgent {
                     "fresh Codex authorization differs from the run context",
                 ));
             }
+            let effort = authorized
+                .effort
+                .ok_or_else(|| unsupported("Codex requires an explicit reasoning effort"))?;
             let mut thread_start_params = json!({
                 "cwd": policy.cwd, "ephemeral": true, "approvalPolicy": "never",
                 "model": authorized.model, "modelProvider": "openai",
-                "config": {"model_reasoning_effort": authorized.effort}
+                "config": {"model_reasoning_effort": effort}
             });
             if context.read_only
                 && let Some(obj) = thread_start_params.as_object_mut()
@@ -279,7 +316,7 @@ impl CodexAgent {
                 || reply.approval_policy != "never"
                 || reply.model != authorized.model.as_str()
                 || reply.model_provider != "openai"
-                || reply.reasoning_effort != authorized.effort.as_str()
+                || reply.reasoning_effort != effort.as_str()
                 || !sandbox_ok
             {
                 return Err(denied(
@@ -322,6 +359,10 @@ impl CodexAgent {
 }
 
 impl Agent for CodexAgent {
+    fn provider_id(&self) -> ProviderId {
+        ProviderId::codex()
+    }
+
     fn discover(&self) -> BoxFuture<'_, Result<Availability, AgentError>> {
         Box::pin(async {
             let (mut stdio, policy) = self.launch(None)?;
@@ -335,6 +376,61 @@ impl Agent for CodexAgent {
 
     fn open(&self, context: RunContext) -> BoxFuture<'_, Result<Box<dyn Session>, AgentError>> {
         Box::pin(async move { Ok(Box::new(self.open_session(context).await?) as Box<dyn Session>) })
+    }
+}
+
+/// Factory registering the native Codex App Server adapter in `AdapterRegistry`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CodexAgentFactory;
+
+impl AgentFactory for CodexAgentFactory {
+    fn provider_id(&self) -> ProviderId {
+        ProviderId::codex()
+    }
+
+    fn declared_capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities::codex_observed()
+    }
+
+    fn validate_static_policy(&self, config: &ProviderConfig) -> Result<(), AgentError> {
+        if config.account_class != AccountClass::ChatGpt {
+            return Err(AgentError::Authentication {
+                message: format!(
+                    "codex requires `chatgpt` account_class, got `{}`",
+                    config.account_class
+                ),
+            });
+        }
+        if config.effort.is_none() {
+            return Err(unsupported("codex requires an explicit reasoning effort"));
+        }
+        if config.profile.as_str() != REQUIRED_PROFILE_NAME {
+            return Err(denied(format!(
+                "codex profile `{}` does not match required profile `{REQUIRED_PROFILE_NAME}`",
+                config.profile
+            )));
+        }
+        if config.approval_policy != ApprovalPolicy::Never {
+            return Err(denied(format!(
+                "codex approval_policy `{}` must be `never`",
+                config.approval_policy
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_runtime(&self, config: &ProviderConfig) -> Result<(), AgentError> {
+        let _ = resolve_command(config.command.first().map(String::as_str))?;
+        Ok(())
+    }
+
+    fn build(&self, ctx: AdapterBuildContext) -> Result<Box<dyn Agent>, AgentError> {
+        self.validate_static_policy(&ctx.provider_config)?;
+        let mut agent = CodexAgent::from_provider_config(ctx.provider_config, ctx.auth_file)?;
+        if let Some((manager, record)) = ctx.worktree {
+            agent = agent.with_worktree(manager, record);
+        }
+        Ok(Box::new(agent))
     }
 }
 

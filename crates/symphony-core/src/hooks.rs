@@ -247,7 +247,10 @@ pub async fn run_supervised_hook(
     let mut supervisor = match SupervisorProcess::spawn(&req.supervisor_bin, &sup_spec).await {
         Ok(s) => s,
         Err(err) => {
-            let msg = format!("failed to spawn supervisor for hook `{}`: {err}", req.hook_kind);
+            let msg = format!(
+                "failed to spawn supervisor for hook `{}`: {err}",
+                req.hook_kind
+            );
             let _ = journal
                 .record_hook_finished(
                     &req.tracker_id,

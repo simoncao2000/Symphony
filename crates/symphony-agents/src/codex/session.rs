@@ -81,11 +81,17 @@ impl CodexSession {
                 message: "turn requires an idle session and the matching initial or bounded continuation input".into(),
             }),
         };
+        let effort = self
+            .authorized
+            .effort
+            .ok_or_else(|| AgentError::Unsupported {
+                message: "Codex turn requires an explicit reasoning effort".into(),
+            })?;
         // An interrupted RPC leaves the accepted turn unknown. Keep the session terminal.
         self.turn = TurnState::Terminal;
         let params = json!({
             "threadId": self.thread_id, "input": [{"type": "text", "text": text, "text_elements": []}],
-            "model": self.authorized.model, "effort": self.authorized.effort,
+            "model": self.authorized.model, "effort": effort,
             "outputSchema": final_schema()
         });
         let reply: TurnReply = decode(
