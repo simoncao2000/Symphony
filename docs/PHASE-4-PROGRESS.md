@@ -23,7 +23,7 @@
 | 4B Claude Code adapter | `8dc0290` | Done | `codex/gpt-6.2-sol` medium |
 | 4D OpenCode adapter | `4ec5b51` | Done | `antigravity/gemini-4-neon` high |
 | OpenCode Seatbelt hardening (superseded by 4E) | `7bb225b` | Removed in 4E | `codex/gpt-6.2-astra` high (partial); `claudeAgent/claude-opus-5-5` high |
-| 4E Native provider security (strict mode and canary removed; net −2,886 lines) | `9818eb7` | Done; review CHANGES_REQUESTED, fixed, re-review APPROVE | `codex/gpt-6.2-sol` high, fixes medium; reviews `claudeAgent/claude-sonnet-5-5` |
+| 4E Native provider security (strict mode and canary removed; net −2,886 lines) | `7aef0d4` | Done; review CHANGES_REQUESTED, fixed, re-review APPROVE | `codex/gpt-6.2-sol` high, fixes medium; reviews `claudeAgent/claude-sonnet-5-5` |
 
 ## Acceptance checks
 
