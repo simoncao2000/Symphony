@@ -3,6 +3,7 @@
 //! Agent adapters for Symphony.
 
 pub mod acp;
+pub mod claude;
 pub mod codex;
 
 pub use acp::{

@@ -216,6 +216,12 @@ pub trait AdapterContractDriver: Send + Sync {
         })
     }
 
+    /// Opt in to protocol-only coverage when a native tool canary cannot run.
+    /// The suite verifies strict refusal and leaves OS confinement open.
+    fn protocol_only(&self) -> bool {
+        false
+    }
+
     /// Optional hook called after clean session/discovery close to verify EOF/clean exit markers.
     fn verify_clean_eof(&self, _scenario: ContractScenario, _env: &ContractFixtureEnv) {}
 }
@@ -241,20 +247,34 @@ pub async fn run_adapter_contract_suite(driver: &dyn AdapterContractDriver) -> C
     let discover_agent = driver.build_agent(ContractScenario::Discover, &discover_env);
     assert_eq!(discover_agent.provider_id(), provider);
     let provider_cfg = driver.provider_config(&discover_env);
-    let confinement = if provider.is_codex() {
-        None
-    } else {
-        Some(
-            verify_native_sandbox(
+    let protocol_only = driver.protocol_only();
+    let confinement =
+        if provider.is_codex() {
+            assert!(!protocol_only, "Codex uses its own profile contract");
+            None
+        } else {
+            let result = verify_native_sandbox(
                 &*discover_agent,
                 &provider_cfg.security_policy(),
                 Some(&discover_env.context.worktree_path),
                 false,
             )
-            .await
-            .expect("non-Codex contract discovery requires Symphony native sandbox evidence"),
-        )
-    };
+            .await;
+            if protocol_only {
+                assert!(matches!(
+                    discover_agent.native_security().isolation,
+                    CapabilityStatus::Unknown { .. }
+                ));
+                assert!(matches!(result, Err(AgentError::PermissionDenied { .. })));
+                checks_passed.push("strict_native_isolation_refusal");
+                open_checks.push("native_tool_sandbox_unverified");
+                None
+            } else {
+                Some(result.expect(
+                    "non-Codex contract discovery requires Symphony native sandbox evidence",
+                ))
+            }
+        };
     let availability = discover_agent
         .discover()
         .await
@@ -271,9 +291,18 @@ pub async fn run_adapter_contract_suite(driver: &dyn AdapterContractDriver) -> C
         ExecutionMode::Auto,
         &availability,
         confinement.as_ref(),
-    )
-    .expect("discovered availability must authorize against provider config");
-    assert_eq!(authorized, driver.authorized_execution());
+    );
+    if protocol_only {
+        assert!(matches!(
+            authorized,
+            Err(symphony_core::AuthorizationError::ProfileUnavailable { .. })
+        ));
+    } else {
+        assert_eq!(
+            authorized.expect("discovered availability must authorize against provider config"),
+            driver.authorized_execution()
+        );
+    }
     driver.verify_clean_eof(ContractScenario::Discover, &discover_env);
     checks_passed.push("discovery_and_capabilities");
 
@@ -516,7 +545,7 @@ pub async fn run_adapter_contract_suite(driver: &dyn AdapterContractDriver) -> C
 
     // 4c. Confinement probe: block outside-worktree write and network connection from a
     //     tool-like child using a disposable outside canary and live local TCP listener.
-    {
+    if !protocol_only {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind local network canary listener");
@@ -956,7 +985,7 @@ pub async fn run_adapter_contract_suite(driver: &dyn AdapterContractDriver) -> C
     checks_passed.push("drop_in_progress_teardown");
 
     assert!(
-        provider.is_codex() || open_checks.is_empty(),
+        provider.is_codex() || protocol_only || open_checks.is_empty(),
         "non-Codex contract has open confinement checks: {open_checks:?}"
     );
     ContractReport {
