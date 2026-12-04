@@ -88,6 +88,8 @@ pub fn classify_rpc_error(code: i64, message: &str, data: &Value) -> AgentError 
         || normalized.contains("quota")
         || normalized.contains("resource_exhausted")
         || normalized.contains("too many requests")
+        || normalized.contains("free usage limit reached")
+        || normalized.contains("usage limit reached")
     {
         let reset_at = data
             .get("resetAt")
@@ -498,6 +500,18 @@ mod tests {
         assert!(matches!(
             classify_rpc_error(-32099, "Fatal task failure", &Value::Null),
             AgentError::Permanent { .. }
+        ));
+    }
+
+    #[test]
+    fn classifies_opencode_free_usage_limit_as_rate_limited() {
+        assert!(matches!(
+            classify_rpc_error(-32603, "Free usage limit reached", &Value::Null),
+            AgentError::RateLimited { .. }
+        ));
+        assert!(matches!(
+            classify_rpc_error(-32000, "Usage limit reached for this account", &Value::Null),
+            AgentError::RateLimited { .. }
         ));
     }
 }

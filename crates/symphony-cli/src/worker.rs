@@ -128,6 +128,23 @@ impl AutonomousWorker {
                 launch.attempt, launch.task.identifier
             ),
         );
+        if let Some(handoff) = &launch.fallback_handoff {
+            self.logger.write_event(
+                Some(task_id.as_str()),
+                Some(generation),
+                None,
+                None,
+                "info",
+                "fallback_handoff",
+                &format!(
+                    "starting fallback on `{}` after `{}` failed with `{}` (prior attempts: {})",
+                    launch.resolved_route.provider,
+                    handoff.prior_provider,
+                    handoff.trigger_class,
+                    handoff.prior_attempts,
+                ),
+            );
+        }
 
         // Pin this attempt to the exact authorized workflow snapshot active at dispatch time (Phase 2B).
         let workflow = launch

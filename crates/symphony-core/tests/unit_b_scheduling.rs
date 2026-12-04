@@ -7,6 +7,8 @@ use std::time::Duration;
 mod fixture_route;
 #[path = "support/phase5a_fallback.rs"]
 mod phase5a_fallback;
+#[path = "support/phase5b_fallback.rs"]
+mod phase5b_fallback;
 
 use chrono::{DateTime, TimeZone, Utc};
 use symphony_core::{
