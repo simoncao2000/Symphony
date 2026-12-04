@@ -27,6 +27,7 @@ impl AdapterContractDriver for Driver {
             authorized: true,
             max_concurrent_agents: None,
             allowed_modes: None,
+            quota_group: None,
         }
     }
 

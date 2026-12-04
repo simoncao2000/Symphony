@@ -34,6 +34,7 @@ fn base_provider_config(command: Vec<String>) -> ProviderConfig {
         authorized: true,
         max_concurrent_agents: Some(1),
         allowed_modes: None,
+        quota_group: None,
     }
 }
 

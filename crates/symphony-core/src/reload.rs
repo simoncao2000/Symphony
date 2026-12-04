@@ -10,7 +10,7 @@ use crate::domain::WorkflowDigest;
 use crate::interaction::ExecutionMode;
 use crate::policy::ProviderId;
 use crate::tracker::BoxFuture;
-use crate::workflow::{ProviderConfig, WorkflowConfig};
+use crate::workflow::{FallbackPolicyConfig, ProviderConfig, WorkflowConfig};
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -104,6 +104,26 @@ fn permission_expansion(
                 ));
                 providers.insert(default.clone());
             }
+        }
+    }
+
+    let fallback_categories: BTreeSet<_> = old
+        .routing
+        .category_fallbacks
+        .keys()
+        .chain(new.routing.category_fallbacks.keys())
+        .collect();
+    for category in std::iter::once(None).chain(fallback_categories.into_iter().map(Some)) {
+        let old_policy = old.routing.fallback_for(category);
+        let new_policy = new.routing.fallback_for(category);
+        let expanded = expanded_fallback_providers(old_policy, new_policy);
+        if !expanded.is_empty() {
+            let field = category.map_or_else(
+                || "routing.fallback".to_owned(),
+                |category| format!("routing.category_fallbacks.{category}"),
+            );
+            reasons.push(format!("{field} expands fallback authorization"));
+            providers.extend(expanded);
         }
     }
 
@@ -259,6 +279,9 @@ fn check_provider_expansion(
     if old.command != new.command {
         reasons.push(format!("{prefix}.command argv changed"));
     }
+    if old.quota_group.is_some() && old.quota_group != new.quota_group {
+        reasons.push(format!("{prefix}.quota_group changed"));
+    }
     if let Some(old_cap) = old.max_concurrent_agents
         && new
             .max_concurrent_agents
@@ -287,6 +310,21 @@ fn check_provider_expansion(
             newly_allowed.join(", ")
         ));
     }
+}
+
+fn expanded_fallback_providers(
+    old: &FallbackPolicyConfig,
+    new: &FallbackPolicyConfig,
+) -> Vec<ProviderId> {
+    new.alternatives
+        .iter()
+        .filter(|provider| {
+            new.on_failures
+                .iter()
+                .any(|&trigger| !old.permits(trigger) || !old.alternatives.contains(provider))
+        })
+        .cloned()
+        .collect()
 }
 
 fn check_hook_expansion(

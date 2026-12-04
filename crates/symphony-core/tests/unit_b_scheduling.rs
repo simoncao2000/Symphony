@@ -5,6 +5,8 @@ use std::time::Duration;
 
 #[path = "support/fixture_route.rs"]
 mod fixture_route;
+#[path = "support/phase5a_fallback.rs"]
+mod phase5a_fallback;
 
 use chrono::{DateTime, TimeZone, Utc};
 use symphony_core::{
@@ -238,6 +240,7 @@ struct LaunchRecord {
     identifier: String,
     attempt: Attempt,
     launched_at: DateTime<Utc>,
+    route: symphony_core::ResolvedRoute,
 }
 
 enum WorkerBehavior {
@@ -287,6 +290,7 @@ impl<C: Clock + 'static> WorkerSpawner for ScriptedWorker<C> {
             identifier: launch.task.identifier.clone(),
             attempt: launch.attempt,
             launched_at: now,
+            route: launch.resolved_route.clone(),
         });
         self.launch_notify.notify_waiters();
 
@@ -415,6 +419,7 @@ impl<C: Clock + 'static> WorkerSpawner for HoldWorker<C> {
             identifier: launch.task.identifier.clone(),
             attempt: launch.attempt,
             launched_at: now,
+            route: launch.resolved_route.clone(),
         });
         let release = Arc::new(Notify::new());
         self.releases

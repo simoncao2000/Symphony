@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt;
 
 use chrono::{DateTime, Utc};
@@ -5,9 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::domain::TaskId;
 use crate::interaction::ExecutionMode;
+use crate::journal::{ProviderHealth, QuotaCooldown, RoutingProviderStatus};
 use crate::policy::{
-    AccountClass, AuthorizedExecution, ModelId, ProfileName, ProviderId, ReasoningEffort,
-    TaskCategory,
+    AccountClass, AuthorizedExecution, FailureClass, ModelId, ProfileName, ProviderId,
+    QuotaGroupId, ReasoningEffort, TaskCategory,
 };
 use crate::tracker::{BoxFuture, Task};
 use crate::workflow::{ProviderConfig, WorkflowConfig};
@@ -24,6 +26,8 @@ pub enum RouteMatchRule {
     ProjectDefault,
     /// Existing Codex workflow with no routing fields (implicit `codex` route).
     LegacyCodexDefault,
+    /// An explicitly authorized alternative selected before the first claim.
+    OrderedFallback,
 }
 
 impl fmt::Display for RouteMatchRule {
@@ -33,6 +37,7 @@ impl fmt::Display for RouteMatchRule {
             Self::CategoryRoute { category } => write!(f, "category_route({category})"),
             Self::ProjectDefault => f.write_str("project_default"),
             Self::LegacyCodexDefault => f.write_str("legacy_codex_default"),
+            Self::OrderedFallback => f.write_str("ordered_fallback"),
         }
     }
 }
@@ -53,6 +58,26 @@ pub struct ResolvedRoute {
 }
 
 impl ResolvedRoute {
+    pub(crate) fn fallback(provider: ProviderId, config: &WorkflowConfig) -> Self {
+        Self::from_config(provider, RouteMatchRule::OrderedFallback, config)
+    }
+
+    fn from_config(
+        provider: ProviderId,
+        matched_rule: RouteMatchRule,
+        config: &WorkflowConfig,
+    ) -> Self {
+        let cfg = config.provider(&provider);
+        Self {
+            provider,
+            matched_rule,
+            model: cfg.map(|c| c.model.clone()),
+            account_class: cfg.map(|c| c.account_class.clone()),
+            effort: cfg.and_then(|c| c.effort),
+            profile: cfg.map(|c| c.profile.clone()),
+        }
+    }
+
     pub fn matches_config(&self, config: &ProviderConfig) -> bool {
         self.model.as_ref() == Some(&config.model)
             && self.account_class.as_ref() == Some(&config.account_class)
@@ -73,8 +98,11 @@ pub enum RouteIneligibleKind {
     AuthenticationFailed,
     AtCapacity,
     RateLimited,
+    QuotaCooldown,
     Suspended,
     ConfinementFailed,
+    PrimaryProvider,
+    FallbackExhausted,
 }
 
 impl RouteIneligibleKind {
@@ -88,9 +116,227 @@ impl RouteIneligibleKind {
             Self::AuthenticationFailed => "authentication_failed",
             Self::AtCapacity => "at_capacity",
             Self::RateLimited => "rate_limited",
+            Self::QuotaCooldown => "quota_cooldown",
             Self::Suspended => "suspended",
             Self::ConfinementFailed => "confinement_failed",
+            Self::PrimaryProvider => "primary_provider",
+            Self::FallbackExhausted => "fallback_exhausted",
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExcludedCandidate {
+    pub provider: ProviderId,
+    pub kind: RouteIneligibleKind,
+    pub reason: String,
+    pub quota_group: Option<QuotaGroupId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FallbackDecision {
+    pub task_id: TaskId,
+    pub generation: Option<u64>,
+    pub trigger_class: FailureClass,
+    pub trigger_reason: String,
+    pub primary_provider: ProviderId,
+    pub chosen_route: Option<ResolvedRoute>,
+    pub excluded_candidates: Vec<ExcludedCandidate>,
+    pub exhausted: bool,
+    pub stop_reason: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+impl FallbackDecision {
+    pub(crate) fn new(
+        task_id: TaskId,
+        primary_provider: ProviderId,
+        trigger_class: FailureClass,
+        trigger_reason: String,
+        chosen_route: Option<ResolvedRoute>,
+        excluded_candidates: Vec<ExcludedCandidate>,
+        created_at: DateTime<Utc>,
+    ) -> Self {
+        let exhausted = chosen_route.is_none();
+        let stop_reason = exhausted.then(|| {
+            let excluded = excluded_candidates
+                .iter()
+                .map(|candidate| format!("{}: {}", candidate.provider, candidate.reason))
+                .collect::<Vec<_>>()
+                .join("; ");
+            format!(
+                "fallback exhausted for `{primary_provider}` after {trigger_class}: {trigger_reason}. Excluded alternatives: [{excluded}]"
+            )
+        });
+        Self {
+            task_id,
+            generation: None,
+            trigger_class,
+            trigger_reason,
+            primary_provider,
+            chosen_route,
+            excluded_candidates,
+            exhausted,
+            stop_reason,
+            created_at,
+        }
+    }
+}
+
+pub(crate) struct RouteRejection {
+    pub candidate: ExcludedCandidate,
+    pub trigger: Option<FailureClass>,
+}
+
+pub(crate) fn ordered_fallback_routes<'a>(
+    config: &'a WorkflowConfig,
+    task: &Task,
+    primary: &'a ResolvedRoute,
+    trigger: FailureClass,
+) -> Option<impl Iterator<Item = Result<ResolvedRoute, ExcludedCandidate>> + 'a> {
+    let policy = config.routing.fallback_for(task.category.as_ref());
+    policy.permits(trigger).then(|| {
+        policy.alternatives.iter().map(|provider| {
+            if provider == &primary.provider {
+                Err(ExcludedCandidate {
+                    provider: provider.clone(),
+                    kind: RouteIneligibleKind::PrimaryProvider,
+                    reason: "provider is the primary route".to_owned(),
+                    quota_group: None,
+                })
+            } else {
+                Ok(ResolvedRoute::fallback(provider.clone(), config))
+            }
+        })
+    })
+}
+
+impl RouteRejection {
+    pub fn new(
+        route: &ResolvedRoute,
+        kind: RouteIneligibleKind,
+        reason: impl Into<String>,
+    ) -> Self {
+        let trigger = match kind {
+            RouteIneligibleKind::RateLimited | RouteIneligibleKind::QuotaCooldown => {
+                Some(FailureClass::RateLimited)
+            }
+            RouteIneligibleKind::AuthenticationFailed => Some(FailureClass::Authentication),
+            RouteIneligibleKind::ModeUnsupported | RouteIneligibleKind::MissingCapability => {
+                Some(FailureClass::Unsupported)
+            }
+            RouteIneligibleKind::Unavailable => Some(FailureClass::Permanent),
+            _ => None,
+        };
+        Self {
+            candidate: ExcludedCandidate {
+                provider: route.provider.clone(),
+                kind,
+                reason: reason.into(),
+                quota_group: None,
+            },
+            trigger,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RouteAvailability {
+    pub providers: HashMap<String, RoutingProviderStatus>,
+    pub quota_groups: HashMap<QuotaGroupId, QuotaCooldown>,
+}
+
+impl RouteAvailability {
+    pub fn check<'a>(
+        &self,
+        workflow: &'a WorkflowConfig,
+        route: &ResolvedRoute,
+        mode: ExecutionMode,
+        retry_hint: &str,
+    ) -> Result<&'a ProviderConfig, RouteRejection> {
+        use RouteIneligibleKind::*;
+
+        let provider = &route.provider;
+        let rule = &route.matched_rule;
+        let reject = |kind, reason| RouteRejection::new(route, kind, reason);
+        let Some(config) = workflow.provider(provider) else {
+            return Err(reject(
+                Unauthorized,
+                format!(
+                    "provider `{provider}` selected via {rule} is not configured or authorized in workflow{retry_hint}"
+                ),
+            ));
+        };
+        if !config.authorized {
+            return Err(reject(
+                Unauthorized,
+                format!(
+                    "provider `{provider}` selected via {rule} is unauthorized in workflow configuration{retry_hint}"
+                ),
+            ));
+        }
+        if !route.matches_config(config) {
+            return Err(reject(
+                Unauthorized,
+                format!(
+                    "provider `{provider}` no longer authorizes the pinned model, account class, effort, or profile. Run `symphony task retry <ID>` to resolve the route again"
+                ),
+            ));
+        }
+        if !config.allows_mode(mode) {
+            return Err(reject(
+                ModeUnsupported,
+                format!(
+                    "provider `{provider}` is not authorized for operating mode `{mode}`{retry_hint}"
+                ),
+            ));
+        }
+
+        if let Some(record) = self.providers.get(provider.as_str()) {
+            let status = &record.status;
+            match status.health {
+                ProviderHealth::Suspended => {
+                    let mut failure = reject(
+                        Suspended,
+                        status
+                            .reason
+                            .clone()
+                            .unwrap_or_else(|| format!("provider `{provider}` is suspended")),
+                    );
+                    failure.trigger = record.precheck_failure;
+                    return Err(failure);
+                }
+                ProviderHealth::RateLimited => {
+                    let mut reason = format!("provider `{provider}` is rate-limited");
+                    if let Some(reset) = status.rate_limit_reset_at {
+                        reason.push_str(&format!(" until {}", reset.to_rfc3339()));
+                    }
+                    if let Some(detail) = &status.reason {
+                        reason.push_str(&format!(": {detail}"));
+                    }
+                    let mut failure = reject(RateLimited, reason);
+                    failure.candidate.quota_group = config.quota_group.clone();
+                    return Err(failure);
+                }
+                ProviderHealth::Ok => {}
+            }
+        }
+        if let Some(group) = &config.quota_group
+            && let Some(cooldown) = self.quota_groups.get(group)
+        {
+            let mut reason = format!(
+                "quota group `{group}` is in cooldown from `{}`",
+                cooldown.source_provider
+            );
+            if let Some(reset) = cooldown.reset_at {
+                reason.push_str(&format!(" until {}", reset.to_rfc3339()));
+            }
+            reason.push_str(&format!(": {}", cooldown.reason));
+            let mut failure = reject(QuotaCooldown, reason);
+            failure.candidate.quota_group = Some(group.clone());
+            return Err(failure);
+        }
+        Ok(config)
     }
 }
 
@@ -196,7 +442,7 @@ pub trait RoutePrecheck: Send + Sync {
 /// 4. Existing top-level `codex` block when no routing rule matched
 ///
 /// If a route resolves to an unconfigured or unauthorized provider, that provider is still
-/// returned with its matched rule so pre-dispatch rejects it without falling back.
+/// returned with its matched rule for pre-dispatch eligibility checks.
 pub fn resolve_task_route(task: &Task, config: &WorkflowConfig) -> Result<ResolvedRoute, String> {
     let (provider, matched_rule) = if let Some(selected) = &task.provider {
         (selected.clone(), RouteMatchRule::TaskSelection)
@@ -223,13 +469,5 @@ pub fn resolve_task_route(task: &Task, config: &WorkflowConfig) -> Result<Resolv
         return Err(detail);
     };
 
-    let cfg = config.provider(&provider);
-    Ok(ResolvedRoute {
-        provider,
-        matched_rule,
-        model: cfg.map(|c| c.model.clone()),
-        account_class: cfg.map(|c| c.account_class.clone()),
-        effort: cfg.and_then(|c| c.effort),
-        profile: cfg.map(|c| c.profile.clone()),
-    })
+    Ok(ResolvedRoute::from_config(provider, matched_rule, config))
 }

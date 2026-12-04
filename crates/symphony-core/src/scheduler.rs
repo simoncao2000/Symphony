@@ -23,17 +23,18 @@ use crate::interaction::{
 };
 use crate::journal::{
     CancelOutcome, Journal, JournalError, JournalState, JournalTaskRecord, OperatorRetryRequest,
-    ProviderHealth, ProviderStatus, ReconciliationReport, ServiceMetaRecord,
-    compute_failure_backoff_seconds,
+    ProviderHealth, ProviderStatus, QuotaCooldown, ReconciliationReport, RoutingProviderStatus,
+    ServiceMetaRecord, compute_failure_backoff_seconds,
 };
-use crate::policy::ProviderId;
+use crate::policy::{AuthorizedExecution, FailureClass, ProviderId, QuotaGroupId};
 use crate::reload::{
     FailClosedReloadAuthorizer, PermissionChange, ReloadAuthorizer, ReloadOutcome,
     check_permission_expansion, reload_providers_to_check,
 };
 use crate::routing::{
-    ResolvedRoute, RouteCheckOutcome, RouteIneligibleKind, RouteMatchRule, RoutePrecheck,
-    TaskRouteStatus, resolve_task_route,
+    ExcludedCandidate, FallbackDecision, ResolvedRoute, RouteAvailability, RouteCheckOutcome,
+    RouteIneligibleKind, RouteMatchRule, RoutePrecheck, RouteRejection, TaskRouteStatus,
+    ordered_fallback_routes, resolve_task_route,
 };
 use crate::supervisor::{RecoveryPaths, reconcile_startup_from_disk};
 use crate::tracker::{Task, Tracker, TrackerState};
@@ -593,6 +594,7 @@ struct ActiveWorker {
     tracker_state: TrackerState,
     generation: u64,
     route: ResolvedRoute,
+    quota_group: Option<QuotaGroupId>,
     mode: ExecutionMode,
     started_at: Instant,
     last_activity: Instant,
@@ -617,6 +619,21 @@ struct DiscoveryCooldown {
 struct CheckedRoute {
     outcome: RouteCheckOutcome,
     expires_at: Option<Instant>,
+}
+
+enum DispatchRouteCheck {
+    Pending,
+    Eligible(Option<AuthorizedExecution>),
+    Ineligible(RouteRejection),
+}
+
+struct PendingFallback {
+    task_revision: u64,
+    primary: ResolvedRoute,
+    mode: ExecutionMode,
+    trigger: FailureClass,
+    trigger_reason: String,
+    excluded: Vec<ExcludedCandidate>,
 }
 
 #[derive(Default)]
@@ -656,6 +673,7 @@ pub struct Scheduler<T: Tracker, W: WorkerSpawner, C: Clock = SystemClock> {
     progress_rx: mpsc::Receiver<ProgressEvent>,
     active_workers: HashMap<TaskId, ActiveWorker>,
     route_diagnostics: HashMap<TaskId, TaskRouteStatus>,
+    pending_fallbacks: HashMap<TaskId, PendingFallback>,
     shutting_down: bool,
     poll_count: u64,
     last_poll_at: Option<DateTime<Utc>>,
@@ -730,6 +748,7 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
             progress_rx,
             active_workers: HashMap::new(),
             route_diagnostics: HashMap::new(),
+            pending_fallbacks: HashMap::new(),
             shutting_down: false,
             poll_count: 0,
             last_poll_at: None,
@@ -1197,6 +1216,7 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
         }
 
         self.route_diagnostics.clear();
+        self.pending_fallbacks.clear();
         if !rechecked.is_empty()
             && let Ok(statuses) = self.journal.list_provider_statuses().await
         {
@@ -1348,6 +1368,312 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
         }
     }
 
+    async fn select_dispatch_route(
+        &mut self,
+        task: &Task,
+        primary: ResolvedRoute,
+        journal_record: Option<&JournalTaskRecord>,
+        mode: ExecutionMode,
+        availability: &mut RouteAvailability,
+    ) -> Option<(
+        ResolvedRoute,
+        Option<AuthorizedExecution>,
+        Option<FallbackDecision>,
+    )> {
+        let pinned = journal_record.is_some_and(|record| record.pinned_route.is_some());
+        let config = self.config.clone();
+        let pending = self.pending_fallbacks.remove(&task.id).filter(|pending| {
+            !pinned
+                && pending.task_revision == task.revision
+                && pending.primary == primary
+                && pending.mode == mode
+        });
+        let mut evaluation = if let Some(pending) = pending {
+            pending
+        } else {
+            let failure = match self
+                .check_dispatch_route(
+                    task,
+                    &primary,
+                    mode,
+                    pinned_route_retry_hint(journal_record),
+                    availability,
+                )
+                .await
+            {
+                DispatchRouteCheck::Pending => return None,
+                DispatchRouteCheck::Eligible(execution) => return Some((primary, execution, None)),
+                DispatchRouteCheck::Ineligible(failure) => failure,
+            };
+            let policy = config.routing.fallback_for(task.category.as_ref());
+            // A task-level pin survives automatic retries and restart, even when no worker is active.
+            let Some(trigger) = failure
+                .trigger
+                .filter(|&trigger| !pinned && policy.permits(trigger))
+            else {
+                self.record_ineligible_route(TaskRouteStatus::ineligible(
+                    task.id.clone(),
+                    task.identifier.clone(),
+                    Some(&primary),
+                    failure.candidate.kind,
+                    failure.candidate.reason,
+                    self.clock.now_utc(),
+                ))
+                .await;
+                return None;
+            };
+            let trigger_reason = if failure.candidate.kind == RouteIneligibleKind::RateLimited {
+                availability
+                    .providers
+                    .get(primary.provider.as_str())
+                    .and_then(|record| record.status.reason.clone())
+                    .unwrap_or(failure.candidate.reason)
+            } else {
+                failure.candidate.reason
+            };
+            PendingFallback {
+                task_revision: task.revision,
+                primary: primary.clone(),
+                mode,
+                trigger,
+                trigger_reason,
+                excluded: Vec::new(),
+            }
+        };
+
+        let routes = ordered_fallback_routes(&config, task, &primary, evaluation.trigger)?;
+        let mut chosen = None;
+        for candidate in routes.skip(evaluation.excluded.len()) {
+            let route = match candidate {
+                Ok(route) => route,
+                Err(primary) => {
+                    evaluation.excluded.push(primary);
+                    continue;
+                }
+            };
+            match self
+                .check_dispatch_route(task, &route, mode, "", availability)
+                .await
+            {
+                // Keep observed exclusions while discovery spans ticks. Rechecking them could
+                // discard a later provider's fresh result when an earlier probe's cache expires.
+                DispatchRouteCheck::Pending => {
+                    self.pending_fallbacks.insert(task.id.clone(), evaluation);
+                    return None;
+                }
+                DispatchRouteCheck::Ineligible(failure) => {
+                    evaluation.excluded.push(failure.candidate)
+                }
+                DispatchRouteCheck::Eligible(execution) => {
+                    chosen = Some((route, execution));
+                    break;
+                }
+            }
+        }
+
+        let now = self.clock.now_utc();
+        let decision = FallbackDecision::new(
+            task.id.clone(),
+            primary.provider.clone(),
+            evaluation.trigger,
+            evaluation.trigger_reason,
+            chosen.as_ref().map(|(route, _)| route.clone()),
+            evaluation.excluded,
+            now,
+        );
+        if let Some((route, execution)) = chosen {
+            return Some((route, execution, Some(decision)));
+        }
+        let status = TaskRouteStatus::ineligible(
+            task.id.clone(),
+            task.identifier.clone(),
+            Some(&primary),
+            RouteIneligibleKind::FallbackExhausted,
+            decision
+                .stop_reason
+                .clone()
+                .expect("exhausted fallback has a stop reason"),
+            now,
+        );
+        if let Err(error) = self
+            .journal
+            .record_fallback_exhaustion(self.tracker_id(), status.clone(), decision)
+            .await
+        {
+            warn!(task_id = %task.id, %error, "failed to persist exhausted fallback");
+        }
+        self.route_diagnostics.insert(task.id.clone(), status);
+        None
+    }
+
+    async fn check_dispatch_route(
+        &mut self,
+        task: &Task,
+        route: &ResolvedRoute,
+        mode: ExecutionMode,
+        retry_hint: &str,
+        availability: &mut RouteAvailability,
+    ) -> DispatchRouteCheck {
+        let provider = match availability.check(&self.config, route, mode, retry_hint) {
+            Ok(config) => config,
+            Err(failure) => return DispatchRouteCheck::Ineligible(failure),
+        };
+        if let Some(reason) = self.route_capacity_reason(task, route, provider) {
+            return DispatchRouteCheck::Ineligible(RouteRejection::new(
+                route,
+                RouteIneligibleKind::AtCapacity,
+                reason,
+            ));
+        }
+        let quota_group = provider.quota_group.clone();
+        let Some(outcome) = self.route_check(&route.provider, provider.clone(), mode) else {
+            return DispatchRouteCheck::Pending;
+        };
+        match outcome {
+            RouteCheckOutcome::Eligible { execution } => DispatchRouteCheck::Eligible(execution),
+            RouteCheckOutcome::Transient { reason } => {
+                let mut failure =
+                    RouteRejection::new(route, RouteIneligibleKind::Unavailable, reason);
+                failure.trigger = Some(FailureClass::Transient);
+                DispatchRouteCheck::Ineligible(failure)
+            }
+            RouteCheckOutcome::Ineligible {
+                kind,
+                reason,
+                rate_limit_reset_at,
+                suspend_provider,
+            } => {
+                let mut failure = RouteRejection::new(route, kind, reason);
+                let now = self.clock.now_utc();
+                let result = if kind == RouteIneligibleKind::RateLimited {
+                    failure.candidate.quota_group = quota_group.clone();
+                    self.record_rate_limit(
+                        &route.provider,
+                        quota_group,
+                        &failure.candidate.reason,
+                        rate_limit_reset_at,
+                        now,
+                    )
+                    .await
+                } else if suspend_provider {
+                    let status = ProviderStatus {
+                        provider: route.provider.as_str().to_owned(),
+                        health: ProviderHealth::Suspended,
+                        reason: Some(failure.candidate.reason.clone()),
+                        rate_limit_reset_at: None,
+                        updated_at: now,
+                    };
+                    self.journal
+                        .store_provider_status(status.clone(), failure.trigger, None)
+                        .await
+                        .map(|()| (status, None))
+                } else {
+                    return DispatchRouteCheck::Ineligible(failure);
+                };
+                match result {
+                    Ok((status, cooldown)) => {
+                        availability.providers.insert(
+                            status.provider.clone(),
+                            RoutingProviderStatus {
+                                status,
+                                precheck_failure: failure.trigger,
+                            },
+                        );
+                        if let Some(cooldown) = cooldown
+                            && cooldown.reset_at.is_none_or(|reset| reset > now)
+                        {
+                            availability
+                                .quota_groups
+                                .insert(cooldown.quota_group.clone(), cooldown);
+                        }
+                    }
+                    Err(error) => {
+                        warn!(provider = %route.provider, %error, "failed to persist pre-dispatch provider status");
+                        return DispatchRouteCheck::Pending;
+                    }
+                }
+                DispatchRouteCheck::Ineligible(failure)
+            }
+        }
+    }
+
+    fn route_capacity_reason(
+        &self,
+        task: &Task,
+        route: &ResolvedRoute,
+        config: &ProviderConfig,
+    ) -> Option<String> {
+        if self.active_workers.len() >= self.config.agent.max_concurrent_agents as usize {
+            return Some(format!(
+                "global concurrency capacity reached ({}/{})",
+                self.active_workers.len(),
+                self.config.agent.max_concurrent_agents,
+            ));
+        }
+        if let Some(limit) = config.max_concurrent_agents {
+            let active = self
+                .active_workers
+                .values()
+                .filter(|worker| worker.route.provider == route.provider)
+                .count();
+            if active >= limit as usize {
+                return Some(format!(
+                    "provider `{}` is at capacity ({active}/{limit})",
+                    route.provider
+                ));
+            }
+        }
+        if let Some(&limit) = self
+            .config
+            .agent
+            .max_concurrent_agents_by_state
+            .get(task.state.as_str())
+        {
+            let active = self
+                .active_workers
+                .values()
+                .filter(|worker| worker.tracker_state == task.state)
+                .count();
+            if active >= limit as usize {
+                return Some(format!(
+                    "state `{}` concurrency capacity reached ({active}/{limit})",
+                    task.state
+                ));
+            }
+        }
+        None
+    }
+
+    async fn record_rate_limit(
+        &self,
+        provider: &ProviderId,
+        quota_group: Option<QuotaGroupId>,
+        reason: &str,
+        reset_at: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Result<(ProviderStatus, Option<QuotaCooldown>), JournalError> {
+        let reset_at = reset_at
+            .unwrap_or_else(|| now + ChronoDuration::seconds(UNKNOWN_RATE_LIMIT_RECHECK_SECS));
+        let status = ProviderStatus {
+            provider: provider.as_str().to_owned(),
+            health: ProviderHealth::RateLimited,
+            reason: Some(reason.to_owned()),
+            rate_limit_reset_at: Some(reset_at),
+            updated_at: now,
+        };
+        let cooldown = quota_group.map(|quota_group| QuotaCooldown {
+            quota_group,
+            source_provider: provider.clone(),
+            reason: reason.to_owned(),
+            reset_at: Some(reset_at),
+            updated_at: now,
+        });
+        self.journal
+            .store_provider_status(status.clone(), None, cooldown.clone())
+            .await?;
+        Ok((status, cooldown))
+    }
+
     fn route_check(
         &mut self,
         provider: &ProviderId,
@@ -1454,9 +1780,10 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
         let now = self.clock.now_utc();
 
         // Load per-provider health/cooldown statuses and expire elapsed cooldowns independently.
-        let mut provider_health_map: HashMap<String, ProviderStatus> = HashMap::new();
-        if let Ok(statuses) = self.journal.list_provider_statuses().await {
-            for mut ps in statuses {
+        let mut availability = RouteAvailability::default();
+        if let Ok(statuses) = self.journal.list_routing_provider_statuses().await {
+            for mut record in statuses {
+                let ps = &mut record.status;
                 if ps.health == ProviderHealth::RateLimited
                     && let Some(reset_at) = ps.rate_limit_reset_at
                     && now >= reset_at
@@ -1470,7 +1797,27 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                     ps.rate_limit_reset_at = None;
                     ps.updated_at = now;
                 }
-                provider_health_map.insert(ps.provider.clone(), ps);
+                availability.providers.insert(ps.provider.clone(), record);
+            }
+        }
+
+        if self
+            .config
+            .providers
+            .values()
+            .any(|provider| provider.quota_group.is_some())
+        {
+            match self.journal.list_active_quota_cooldowns(now).await {
+                Ok(cooldowns) => {
+                    availability.quota_groups = cooldowns
+                        .into_iter()
+                        .map(|cooldown| (cooldown.quota_group.clone(), cooldown))
+                        .collect();
+                }
+                Err(error) => {
+                    warn!(%error, "failed to read shared quota cooldowns");
+                    return;
+                }
             }
         }
 
@@ -1531,6 +1878,8 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
         let candidate_ids: HashSet<TaskId> = eligible.iter().map(|(t, _)| t.id.clone()).collect();
         self.route_diagnostics
             .retain(|task_id, _| candidate_ids.contains(task_id));
+        self.pending_fallbacks
+            .retain(|task_id, _| candidate_ids.contains(task_id));
 
         // Deterministic ranking (priority 1..4 -> None, oldest created_at -> missing last, identifier asc).
         eligible.sort_by(|(a, _), (b, _)| compare_candidate_rank(a, b));
@@ -1541,7 +1890,7 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
             let journal_rec = journal_map.get(&task.id);
 
             // 1. Resolve route deterministically or keep the attempt's pinned route across
-            //    retries, continuations, and restarts. Never fall back to another provider.
+            //    retries, continuations, and restarts.
             let route = if let Some(pinned) = journal_rec.and_then(|r| r.pinned_route.as_ref()) {
                 pinned.clone()
             } else {
@@ -1562,61 +1911,6 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                 }
             };
 
-            // 2. Check project authorization before touching any adapter or process.
-            let Some(provider_cfg) = self.config.provider(&route.provider).cloned() else {
-                self.record_ineligible_route(TaskRouteStatus::ineligible(
-                    task.id.clone(),
-                    task.identifier.clone(),
-                    Some(&route),
-                    RouteIneligibleKind::Unauthorized,
-                    format!(
-                        "provider `{}` selected via {} is not configured or authorized in workflow{}",
-                        route.provider,
-                        route.matched_rule,
-                        pinned_route_retry_hint(journal_rec),
-                    ),
-                    now,
-                ))
-                .await;
-                continue;
-            };
-            if !provider_cfg.authorized {
-                self.record_ineligible_route(TaskRouteStatus::ineligible(
-                    task.id.clone(),
-                    task.identifier.clone(),
-                    Some(&route),
-                    RouteIneligibleKind::Unauthorized,
-                    format!(
-                        "provider `{}` selected via {} is unauthorized in workflow configuration{}",
-                        route.provider,
-                        route.matched_rule,
-                        pinned_route_retry_hint(journal_rec),
-                    ),
-                    now,
-                ))
-                .await;
-                continue;
-            }
-
-            if !route.matches_config(&provider_cfg) {
-                self.record_ineligible_route(
-                    TaskRouteStatus::ineligible(
-                        task.id.clone(),
-                        task.identifier.clone(),
-                        Some(&route),
-                        RouteIneligibleKind::Unauthorized,
-                        format!(
-                            "provider `{}` no longer authorizes the pinned model, account class, effort, or profile. Run `symphony task retry <ID>` to resolve the route again",
-                            route.provider
-                        ),
-                        now,
-                    ),
-                )
-                .await;
-                continue;
-            }
-
-            // 3. Resolve operating mode and verify provider mode authorization.
             let resolved_mode = resolve_effective_mode(
                 journal_rec.and_then(|r| r.task_mode_override),
                 meta.project_mode.or(self.config.interaction.mode),
@@ -1629,237 +1923,14 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
             } else {
                 resolved_mode.mode
             };
-            if !provider_cfg.allows_mode(effective_mode) {
-                self.record_ineligible_route(TaskRouteStatus::ineligible(
-                    task.id.clone(),
-                    task.identifier.clone(),
-                    Some(&route),
-                    RouteIneligibleKind::ModeUnsupported,
-                    format!(
-                        "provider `{}` is not authorized for operating mode `{effective_mode}`{}",
-                        route.provider,
-                        pinned_route_retry_hint(journal_rec),
-                    ),
-                    now,
-                ))
-                .await;
-                continue;
-            }
-
-            // 4. Check known provider limits / suspension for THIS provider ONLY so one
-            //    provider's cooldown never blocks another provider's tasks.
-            if let Some(ps) = provider_health_map.get(route.provider.as_str()) {
-                match ps.health {
-                    ProviderHealth::Suspended => {
-                        let reason = ps.reason.clone().unwrap_or_else(|| {
-                            format!("provider `{}` is suspended", route.provider)
-                        });
-                        self.record_ineligible_route(TaskRouteStatus::ineligible(
-                            task.id.clone(),
-                            task.identifier.clone(),
-                            Some(&route),
-                            RouteIneligibleKind::Suspended,
-                            reason,
-                            now,
-                        ))
-                        .await;
-                        continue;
-                    }
-                    ProviderHealth::RateLimited => {
-                        let reason = match (ps.rate_limit_reset_at, &ps.reason) {
-                            (Some(reset), Some(detail)) => format!(
-                                "provider `{}` is rate-limited until {}: {detail}",
-                                route.provider,
-                                reset.to_rfc3339()
-                            ),
-                            (Some(reset), None) => format!(
-                                "provider `{}` is rate-limited until {}",
-                                route.provider,
-                                reset.to_rfc3339()
-                            ),
-                            (None, Some(detail)) => {
-                                format!("provider `{}` is rate-limited: {detail}", route.provider)
-                            }
-                            (None, None) => {
-                                format!("provider `{}` is rate-limited", route.provider)
-                            }
-                        };
-                        self.record_ineligible_route(TaskRouteStatus::ineligible(
-                            task.id.clone(),
-                            task.identifier.clone(),
-                            Some(&route),
-                            RouteIneligibleKind::RateLimited,
-                            reason,
-                            now,
-                        ))
-                        .await;
-                        continue;
-                    }
-                    ProviderHealth::Ok => {}
-                }
-            }
-
-            // 5. Capacity checks (slot contention consumes 0 retries; per-provider capacity
-            //    never blocks tasks routed to other providers).
-            if self.active_workers.len() >= self.config.agent.max_concurrent_agents as usize {
-                self.record_ineligible_route(TaskRouteStatus::ineligible(
-                    task.id.clone(),
-                    task.identifier.clone(),
-                    Some(&route),
-                    RouteIneligibleKind::AtCapacity,
-                    format!(
-                        "global concurrency capacity reached ({}/{})",
-                        self.active_workers.len(),
-                        self.config.agent.max_concurrent_agents
-                    ),
-                    now,
-                ))
-                .await;
-                continue;
-            }
-
-            if let Some(provider_limit) = provider_cfg.max_concurrent_agents {
-                let active_for_provider = self
-                    .active_workers
-                    .values()
-                    .filter(|w| w.route.provider == route.provider)
-                    .count();
-                if active_for_provider >= provider_limit as usize {
-                    self.record_ineligible_route(TaskRouteStatus::ineligible(
-                        task.id.clone(),
-                        task.identifier.clone(),
-                        Some(&route),
-                        RouteIneligibleKind::AtCapacity,
-                        format!(
-                            "provider `{}` is at capacity ({active_for_provider}/{provider_limit})",
-                            route.provider
-                        ),
-                        now,
-                    ))
-                    .await;
-                    continue;
-                }
-            }
-
-            if let Some(&state_limit) = self
-                .config
-                .agent
-                .max_concurrent_agents_by_state
-                .get(task.state.as_str())
-            {
-                let active_in_state = self
-                    .active_workers
-                    .values()
-                    .filter(|w| w.tracker_state == task.state)
-                    .count();
-                if active_in_state >= state_limit as usize {
-                    self.record_ineligible_route(
-                        TaskRouteStatus::ineligible(
-                            task.id.clone(),
-                            task.identifier.clone(),
-                            Some(&route),
-                            RouteIneligibleKind::AtCapacity,
-                            format!(
-                                "state `{}` concurrency capacity reached ({active_in_state}/{state_limit})",
-                                task.state
-                            ),
-                            now,
-                        ),
-                    )
-                    .await;
-                    continue;
-                }
-            }
-
-            // 6. Provider availability, capability, authentication, and confinement precheck
-            //    OUTSIDE any SQLite transaction. Failure leaves the task on this route without
-            //    starting a session or consuming retries.
-            let Some(outcome) = self.route_check(&route.provider, provider_cfg, effective_mode)
+            let Some((route, prechecked_execution, fallback)) = self
+                .select_dispatch_route(&task, route, journal_rec, effective_mode, &mut availability)
+                .await
             else {
                 continue;
             };
-            let prechecked_execution = match outcome {
-                RouteCheckOutcome::Eligible { execution, .. } => execution,
-                RouteCheckOutcome::Transient { reason } => {
-                    self.record_ineligible_route(TaskRouteStatus::ineligible(
-                        task.id.clone(),
-                        task.identifier.clone(),
-                        Some(&route),
-                        RouteIneligibleKind::Unavailable,
-                        reason,
-                        now,
-                    ))
-                    .await;
-                    continue;
-                }
-                RouteCheckOutcome::Ineligible {
-                    kind,
-                    reason,
-                    rate_limit_reset_at,
-                    suspend_provider,
-                } => {
-                    let check_now = self.clock.now_utc();
-                    if kind == RouteIneligibleKind::RateLimited {
-                        let effective_reset = rate_limit_reset_at.unwrap_or_else(|| {
-                            check_now + ChronoDuration::seconds(UNKNOWN_RATE_LIMIT_RECHECK_SECS)
-                        });
-                        let _ = self
-                            .journal
-                            .set_provider_status(
-                                route.provider.as_str(),
-                                ProviderHealth::RateLimited,
-                                Some(reason.clone()),
-                                Some(effective_reset),
-                                check_now,
-                            )
-                            .await;
-                        provider_health_map.insert(
-                            route.provider.as_str().to_owned(),
-                            ProviderStatus {
-                                provider: route.provider.as_str().to_owned(),
-                                health: ProviderHealth::RateLimited,
-                                reason: Some(reason.clone()),
-                                rate_limit_reset_at: Some(effective_reset),
-                                updated_at: check_now,
-                            },
-                        );
-                    } else if suspend_provider {
-                        let _ = self
-                            .journal
-                            .set_provider_status(
-                                route.provider.as_str(),
-                                ProviderHealth::Suspended,
-                                Some(reason.clone()),
-                                None,
-                                check_now,
-                            )
-                            .await;
-                        provider_health_map.insert(
-                            route.provider.as_str().to_owned(),
-                            ProviderStatus {
-                                provider: route.provider.as_str().to_owned(),
-                                health: ProviderHealth::Suspended,
-                                reason: Some(reason.clone()),
-                                rate_limit_reset_at: None,
-                                updated_at: check_now,
-                            },
-                        );
-                    }
-                    self.record_ineligible_route(TaskRouteStatus::ineligible(
-                        task.id.clone(),
-                        task.identifier.clone(),
-                        Some(&route),
-                        kind,
-                        reason,
-                        check_now,
-                    ))
-                    .await;
-                    continue;
-                }
-            };
 
-            // 7. Commit claim atomically with local tracker revision + admission revalidation
-            //    and pin the resolved route to this generation.
+            // Commit the fallback decision with the claim so its generation identifies a real attempt.
             let claim_req = crate::journal::ClaimRequest {
                 tracker_id: self.tracker_id().clone(),
                 task_id: task.id.clone(),
@@ -1875,7 +1946,7 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
 
             let receipt = match self
                 .journal
-                .claim_task_atomic(claim_req, self.tracker.local_tx_hook())
+                .claim_routed_task_atomic(claim_req, self.tracker.local_tx_hook(), fallback)
                 .await
             {
                 Ok(receipt) => receipt,
@@ -1914,6 +1985,10 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                     tracker_state: task.state,
                     generation: receipt.generation,
                     route: route.clone(),
+                    quota_group: self
+                        .config
+                        .provider(&route.provider)
+                        .and_then(|config| config.quota_group.clone()),
                     mode: effective_mode,
                     started_at: now_inst,
                     last_activity: now_inst,
@@ -2370,20 +2445,18 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                     warn!(task_id = %envelope.task_id, "rate-limit event for inactive worker ignored");
                     return true;
                 };
-                let provider_name = worker.route.provider.as_str().to_owned();
-                let effective_reset = reset_at.unwrap_or_else(|| {
-                    now_utc + ChronoDuration::seconds(UNKNOWN_RATE_LIMIT_RECHECK_SECS)
-                });
-                let _ = self
-                    .journal
-                    .set_provider_status(
-                        &provider_name,
-                        ProviderHealth::RateLimited,
-                        Some(detail),
-                        Some(effective_reset),
+                if let Err(error) = self
+                    .record_rate_limit(
+                        &worker.route.provider,
+                        worker.quota_group.clone(),
+                        &detail,
+                        reset_at,
                         now_utc,
                     )
-                    .await;
+                    .await
+                {
+                    warn!(provider = %worker.route.provider, %error, "failed to persist worker rate limit");
+                }
                 false
             }
             WorkerEvent::Failed {
@@ -2760,7 +2833,9 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
             warn!(%task_id, "worker failure for inactive worker ignored");
             return;
         };
-        let provider_name = worker.route.provider.as_str().to_owned();
+        let provider = worker.route.provider.clone();
+        let provider_name = provider.as_str();
+        let quota_group = worker.quota_group.clone();
         let elapsed_ms = self.remove_worker_elapsed_ms(&task_id, now_inst);
         match error {
             AgentError::Transient { message } => {
@@ -2784,16 +2859,18 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                 let effective_reset = reset_at.unwrap_or_else(|| {
                     now_utc + ChronoDuration::seconds(UNKNOWN_RATE_LIMIT_RECHECK_SECS)
                 });
-                let _ = self
-                    .journal
-                    .set_provider_status(
-                        &provider_name,
-                        ProviderHealth::RateLimited,
-                        Some(message.clone()),
+                if let Err(error) = self
+                    .record_rate_limit(
+                        &provider,
+                        quota_group,
+                        &message,
                         Some(effective_reset),
                         now_utc,
                     )
-                    .await;
+                    .await
+                {
+                    warn!(%provider, %error, "failed to persist worker rate limit");
+                }
                 // Rate limit is provider-wide and consumes 0 task failure retries.
                 let _ = self
                     .journal
@@ -2817,7 +2894,7 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                 let _ = self
                     .journal
                     .set_provider_status(
-                        &provider_name,
+                        provider_name,
                         ProviderHealth::Suspended,
                         Some(message.clone()),
                         None,
@@ -2928,6 +3005,7 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                     .await;
                 if res.is_ok() {
                     self.route_diagnostics.remove(&task_id);
+                    self.pending_fallbacks.remove(&task_id);
                     if let Ok(tasks) = self.tracker.by_ids(std::slice::from_ref(&task_id)).await
                         && let Some(task) = tasks.iter().find(|task| task.id == task_id)
                         && let Ok(route) = resolve_task_route(task, &self.config)

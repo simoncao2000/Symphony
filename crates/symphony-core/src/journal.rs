@@ -17,11 +17,12 @@ use crate::interaction::{
     InteractionRequestKind, InteractionRequestStatus, LearnStage, LearnState, ModeChangeReceipt,
     ModeChangeTiming, TaskOwner,
 };
-use crate::routing::{ResolvedRoute, TaskRouteStatus};
+use crate::policy::{FailureClass, ProviderId, QuotaGroupId};
+use crate::routing::{FallbackDecision, ResolvedRoute, TaskRouteStatus};
 use crate::tracker::{LocalTrackerTxHook, TrackerError};
 
 const JOURNAL_SCHEMA_COMPONENT: &str = "journal";
-const JOURNAL_SCHEMA_VERSION: i64 = 4;
+const JOURNAL_SCHEMA_VERSION: i64 = 5;
 const MAX_EVENTS_PER_TASK: i64 = 500;
 
 /// Full durable lifecycle states owned by the Symphony runtime journal.
@@ -315,6 +316,20 @@ pub struct ProviderStatus {
     pub updated_at: DateTime<Utc>,
 }
 
+pub(crate) struct RoutingProviderStatus {
+    pub status: ProviderStatus,
+    pub precheck_failure: Option<FailureClass>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaCooldown {
+    pub quota_group: QuotaGroupId,
+    pub source_provider: ProviderId,
+    pub reason: String,
+    pub reset_at: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ServiceMetaRecord {
     pub workflow_digest: Option<String>,
@@ -449,6 +464,9 @@ impl Journal {
                 }
                 if current < 4 {
                     tx.execute_batch(JOURNAL_SCHEMA_V4)?;
+                }
+                if current < 5 {
+                    tx.execute_batch(JOURNAL_SCHEMA_V5)?;
                 }
                 Ok(())
             },
@@ -726,6 +744,15 @@ impl Journal {
         req: ClaimRequest,
         tx_hook: Option<Arc<dyn LocalTrackerTxHook>>,
     ) -> Result<ClaimReceipt, JournalError> {
+        self.claim_routed_task_atomic(req, tx_hook, None).await
+    }
+
+    pub(crate) async fn claim_routed_task_atomic(
+        &self,
+        req: ClaimRequest,
+        tx_hook: Option<Arc<dyn LocalTrackerTxHook>>,
+        fallback: Option<FallbackDecision>,
+    ) -> Result<ClaimReceipt, JournalError> {
         self.db
             .interact(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -965,6 +992,11 @@ impl Journal {
                         });
                     }
                     return Err(JournalError::Sqlite(err));
+                }
+
+                if let Some(mut decision) = fallback {
+                    decision.generation = Some(next_gen);
+                    store_fallback_decision(&tx, &decision)?;
                 }
 
                 insert_event_tx(
@@ -3567,10 +3599,37 @@ impl Journal {
         rate_limit_reset_at: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> Result<(), JournalError> {
-        let provider = provider.to_owned();
+        self.store_provider_status(
+            ProviderStatus {
+                provider: provider.to_owned(),
+                health,
+                reason,
+                rate_limit_reset_at,
+                updated_at: now,
+            },
+            None,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn store_provider_status(
+        &self,
+        status: ProviderStatus,
+        precheck_failure: Option<FailureClass>,
+        cooldown: Option<QuotaCooldown>,
+    ) -> Result<(), JournalError> {
         self.db
             .interact(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                // Preserve the exact precheck trigger across restart. Legacy suspensions have no class.
+                let health = if let (ProviderHealth::Suspended, Some(failure)) =
+                    (status.health, precheck_failure)
+                {
+                    format!("suspended:{failure}")
+                } else {
+                    status.health.as_str().to_owned()
+                };
                 tx.execute(
                     "INSERT INTO journal_provider_state (provider, status, reason, rate_limit_reset_at, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5)
@@ -3580,16 +3639,127 @@ impl Journal {
                          rate_limit_reset_at = excluded.rate_limit_reset_at,
                          updated_at = excluded.updated_at",
                     params![
-                        provider,
-                        health.as_str(),
-                        reason,
-                        rate_limit_reset_at.map(|ts| ts.to_rfc3339()),
-                        now.to_rfc3339(),
+                        status.provider,
+                        health,
+                        status.reason,
+                        status.rate_limit_reset_at.map(|ts| ts.to_rfc3339()),
+                        status.updated_at.to_rfc3339(),
                     ],
                 )?;
+                if let Some(cooldown) = &cooldown {
+                    store_quota_cooldown(&tx, cooldown)?;
+                }
                 tx.commit()?;
                 Ok(())
             })
+            .await
+    }
+
+    pub async fn set_quota_cooldown(&self, cooldown: QuotaCooldown) -> Result<(), JournalError> {
+        self.db
+            .interact(move |conn| store_quota_cooldown(conn, &cooldown))
+            .await
+    }
+
+    pub async fn clear_quota_cooldown(
+        &self,
+        quota_group: &QuotaGroupId,
+    ) -> Result<(), JournalError> {
+        let quota_group = quota_group.clone();
+        self.db
+            .interact(move |conn| {
+                conn.execute(
+                    "DELETE FROM journal_quota_cooldowns WHERE quota_group = ?1",
+                    [quota_group.as_str()],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    pub async fn list_active_quota_cooldowns(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<QuotaCooldown>, JournalError> {
+        self.db
+            .interact(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT quota_group, source_provider, reason, reset_at_unix, updated_at_unix
+                     FROM journal_quota_cooldowns
+                     WHERE reset_at_unix IS NULL OR reset_at_unix > ?1 ORDER BY quota_group",
+                )?;
+                let rows = stmt.query_map([now.timestamp()], |row| {
+                    Ok(QuotaCooldown {
+                        quota_group: parse_typed_text(row, 0)?,
+                        source_provider: parse_typed_text(row, 1)?,
+                        reason: row.get(2)?,
+                        reset_at: row
+                            .get::<_, Option<i64>>(3)?
+                            .map(|value| parse_unix(value, 3))
+                            .transpose()?,
+                        updated_at: parse_unix(row.get(4)?, 4)?,
+                    })
+                })?;
+                Ok(rows.collect::<Result<_, _>>()?)
+            })
+            .await
+    }
+
+    pub async fn record_fallback_decision(
+        &self,
+        decision: FallbackDecision,
+    ) -> Result<(), JournalError> {
+        self.db
+            .interact(move |conn| store_fallback_decision(conn, &decision))
+            .await
+    }
+
+    pub(crate) async fn record_fallback_exhaustion(
+        &self,
+        tracker_id: &TrackerId,
+        status: TaskRouteStatus,
+        decision: FallbackDecision,
+    ) -> Result<(), JournalError> {
+        let tracker_id = tracker_id.clone();
+        self.db
+            .interact(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let previous = latest_fallback_decision(&tx, &decision.task_id)?;
+                let already_recorded = previous.is_some_and(|mut previous| {
+                    previous.created_at = decision.created_at;
+                    previous == decision
+                });
+                if !already_recorded {
+                    store_fallback_decision(&tx, &decision)?;
+                }
+                store_route_status(&tx, tracker_id.as_str(), &status)?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+    }
+
+    pub async fn list_fallback_decisions_for_task(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Vec<FallbackDecision>, JournalError> {
+        let task_id = task_id.clone();
+        self.db
+            .interact(move |conn| {
+                let mut stmt = conn.prepare(&format!("{SELECT_FALLBACK_DECISIONS} ORDER BY id"))?;
+                let rows = stmt.query_map([task_id.as_str()], parse_fallback_decision)?;
+                Ok(rows.collect::<Result<_, _>>()?)
+            })
+            .await
+    }
+
+    pub async fn latest_fallback_decision(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Option<FallbackDecision>, JournalError> {
+        let task_id = task_id.clone();
+        self.db
+            .interact(move |conn| latest_fallback_decision(conn, &task_id))
             .await
     }
 
@@ -3617,6 +3787,12 @@ impl Journal {
     /// Lists all recorded per-provider health/cooldown rows ordered by provider id.
     pub async fn list_provider_statuses(&self) -> Result<Vec<ProviderStatus>, JournalError> {
         self.db.interact(load_all_provider_statuses).await
+    }
+
+    pub(crate) async fn list_routing_provider_statuses(
+        &self,
+    ) -> Result<Vec<RoutingProviderStatus>, JournalError> {
+        self.db.interact(load_routing_provider_statuses).await
     }
 
     /// Synchronous variant of `list_provider_statuses` for offline CLI `status`.
@@ -5864,6 +6040,131 @@ fn store_route_status(
     Ok(())
 }
 
+fn store_quota_cooldown(
+    conn: &rusqlite::Connection,
+    cooldown: &QuotaCooldown,
+) -> Result<(), JournalError> {
+    // A later observation cannot shorten an active group's known cooldown.
+    conn.execute(
+        "INSERT INTO journal_quota_cooldowns (quota_group, source_provider, reason, reset_at_unix, updated_at_unix)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(quota_group) DO UPDATE SET source_provider = excluded.source_provider,
+             reason = excluded.reason, reset_at_unix = excluded.reset_at_unix, updated_at_unix = excluded.updated_at_unix
+         WHERE excluded.updated_at_unix >= journal_quota_cooldowns.updated_at_unix
+             AND (excluded.reset_at_unix IS NULL OR excluded.reset_at_unix >= journal_quota_cooldowns.reset_at_unix)",
+        params![
+            cooldown.quota_group.as_str(),
+            cooldown.source_provider.as_str(),
+            cooldown.reason,
+            cooldown.reset_at.map(|ts| ts.timestamp()),
+            cooldown.updated_at.timestamp(),
+        ],
+    )?;
+    Ok(())
+}
+
+const SELECT_FALLBACK_DECISIONS: &str = "SELECT task_id, generation, trigger_class, trigger_reason,
+    primary_provider, chosen_route_json, excluded_candidates_json, exhausted, stop_reason, created_at_unix
+    FROM journal_fallback_decisions WHERE task_id = ?1";
+
+fn store_fallback_decision(
+    conn: &rusqlite::Connection,
+    decision: &FallbackDecision,
+) -> Result<(), JournalError> {
+    let encode_error = |error| JournalError::CorruptState {
+        detail: format!("failed to serialize fallback decision: {error}"),
+    };
+    let chosen_route = decision
+        .chosen_route
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(encode_error)?;
+    let excluded = serde_json::to_string(&decision.excluded_candidates).map_err(encode_error)?;
+    conn.execute(
+        "INSERT INTO journal_fallback_decisions (task_id, generation, trigger_class, trigger_reason,
+             primary_provider, chosen_provider, chosen_route_json, excluded_candidates_json, exhausted,
+             stop_reason, created_at_unix) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            decision.task_id.as_str(), decision.generation, decision.trigger_class.to_string(), decision.trigger_reason,
+            decision.primary_provider.as_str(), decision.chosen_route.as_ref().map(|route| route.provider.as_str()),
+            chosen_route, excluded, decision.exhausted, decision.stop_reason, decision.created_at.timestamp(),
+        ],
+    )?;
+    Ok(())
+}
+
+fn latest_fallback_decision(
+    conn: &rusqlite::Connection,
+    task_id: &TaskId,
+) -> Result<Option<FallbackDecision>, JournalError> {
+    Ok(conn
+        .query_row(
+            &format!("{SELECT_FALLBACK_DECISIONS} ORDER BY id DESC LIMIT 1"),
+            [task_id.as_str()],
+            parse_fallback_decision,
+        )
+        .optional()?)
+}
+
+fn parse_fallback_decision(row: &rusqlite::Row<'_>) -> rusqlite::Result<FallbackDecision> {
+    use rusqlite::types::Type;
+    let task_id = TaskId::new(row.get::<_, String>(0)?)
+        .ok_or_else(|| invalid_column(0, Type::Text, "empty fallback task ID"))?;
+    let chosen_route = row
+        .get::<_, Option<String>>(5)?
+        .map(|json| {
+            serde_json::from_str(&json).map_err(|error| invalid_column(5, Type::Text, error))
+        })
+        .transpose()?;
+    let excluded_candidates = serde_json::from_str(&row.get::<_, String>(6)?)
+        .map_err(|error| invalid_column(6, Type::Text, error))?;
+    Ok(FallbackDecision {
+        task_id,
+        generation: row.get(1)?,
+        trigger_class: parse_failure_class(row.get(2)?)
+            .map_err(|error| invalid_column(2, Type::Text, error))?,
+        trigger_reason: row.get(3)?,
+        primary_provider: parse_typed_text(row, 4)?,
+        chosen_route,
+        excluded_candidates,
+        exhausted: row.get(7)?,
+        stop_reason: row.get(8)?,
+        created_at: parse_unix(row.get(9)?, 9)?,
+    })
+}
+
+fn parse_failure_class(value: String) -> serde_json::Result<FailureClass> {
+    serde_json::from_value(serde_json::Value::String(value))
+}
+
+fn parse_typed_text<T: FromStr<Err = String>>(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+) -> rusqlite::Result<T> {
+    row.get::<_, String>(column)?
+        .parse()
+        .map_err(|error| invalid_column(column, rusqlite::types::Type::Text, error))
+}
+
+fn parse_unix(value: i64, column: usize) -> rusqlite::Result<DateTime<Utc>> {
+    DateTime::from_timestamp(value, 0).ok_or_else(|| {
+        invalid_column(
+            column,
+            rusqlite::types::Type::Integer,
+            "timestamp out of range",
+        )
+    })
+}
+
+fn invalid_column(
+    column: usize,
+    data_type: rusqlite::types::Type,
+    error: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(column, data_type, error.into())
+}
+
 fn parse_route_status(json: String) -> rusqlite::Result<TaskRouteStatus> {
     serde_json::from_str(&json).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
@@ -6045,67 +6346,58 @@ fn load_task_events(
 fn load_all_provider_statuses(
     conn: &mut rusqlite::Connection,
 ) -> Result<Vec<ProviderStatus>, JournalError> {
+    Ok(load_routing_provider_statuses(conn)?
+        .into_iter()
+        .map(|record| record.status)
+        .collect())
+}
+
+fn load_routing_provider_statuses(
+    conn: &mut rusqlite::Connection,
+) -> Result<Vec<RoutingProviderStatus>, JournalError> {
     let mut stmt = conn.prepare(
         "SELECT provider, status, reason, rate_limit_reset_at, updated_at
          FROM journal_provider_state
          ORDER BY provider ASC",
     )?;
-    let rows = stmt.query_map([], |row| {
-        let status_str: String = row.get(1)?;
-        let reset_str: Option<String> = row.get(3)?;
-        let updated_str: String = row.get(4)?;
-        let health = match status_str.as_str() {
-            "ok" => ProviderHealth::Ok,
-            "rate_limited" => ProviderHealth::RateLimited,
-            "suspended" => ProviderHealth::Suspended,
-            _ => ProviderHealth::Suspended,
-        };
-        Ok(ProviderStatus {
-            provider: row.get(0)?,
-            health,
-            reason: row.get(2)?,
-            rate_limit_reset_at: reset_str.as_deref().map(parse_rfc3339),
-            updated_at: parse_rfc3339(&updated_str),
-        })
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row?);
-    }
-    Ok(out)
+    let rows = stmt.query_map([], parse_provider_status)?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 fn load_provider_status(
     conn: &rusqlite::Connection,
     provider: &str,
 ) -> Result<Option<ProviderStatus>, JournalError> {
-    let row = conn
+    Ok(conn
         .query_row(
             "SELECT provider, status, reason, rate_limit_reset_at, updated_at
-             FROM journal_provider_state
-             WHERE provider = ?1",
-            params![provider],
-            |row| {
-                let status_str: String = row.get(1)?;
-                let reset_str: Option<String> = row.get(3)?;
-                let updated_str: String = row.get(4)?;
-                let health = match status_str.as_str() {
-                    "ok" => ProviderHealth::Ok,
-                    "rate_limited" => ProviderHealth::RateLimited,
-                    "suspended" => ProviderHealth::Suspended,
-                    _ => ProviderHealth::Suspended,
-                };
-                Ok(ProviderStatus {
-                    provider: row.get(0)?,
-                    health,
-                    reason: row.get(2)?,
-                    rate_limit_reset_at: reset_str.as_deref().map(parse_rfc3339),
-                    updated_at: parse_rfc3339(&updated_str),
-                })
-            },
+             FROM journal_provider_state WHERE provider = ?1",
+            [provider],
+            |row| Ok(parse_provider_status(row)?.status),
         )
-        .optional()?;
-    Ok(row)
+        .optional()?)
+}
+
+fn parse_provider_status(row: &rusqlite::Row<'_>) -> rusqlite::Result<RoutingProviderStatus> {
+    let status: String = row.get(1)?;
+    let reset: Option<String> = row.get(3)?;
+    let updated: String = row.get(4)?;
+    Ok(RoutingProviderStatus {
+        status: ProviderStatus {
+            provider: row.get(0)?,
+            health: match status.as_str() {
+                "ok" => ProviderHealth::Ok,
+                "rate_limited" => ProviderHealth::RateLimited,
+                _ => ProviderHealth::Suspended,
+            },
+            reason: row.get(2)?,
+            rate_limit_reset_at: reset.as_deref().map(parse_rfc3339),
+            updated_at: parse_rfc3339(&updated),
+        },
+        precheck_failure: status
+            .strip_prefix("suspended:")
+            .and_then(|class| parse_failure_class(class.to_owned()).ok()),
+    })
 }
 
 fn load_service_meta(conn: &mut rusqlite::Connection) -> Result<ServiceMetaRecord, JournalError> {
@@ -6519,4 +6811,32 @@ CREATE TABLE journal_route_statuses (
     status_json TEXT NOT NULL,
     PRIMARY KEY (tracker_id, task_id)
 );
+"#;
+
+const JOURNAL_SCHEMA_V5: &str = r#"
+CREATE TABLE IF NOT EXISTS journal_quota_cooldowns (
+    quota_group TEXT PRIMARY KEY,
+    source_provider TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    reset_at_unix INTEGER,
+    updated_at_unix INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS journal_fallback_decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL,
+    generation INTEGER,
+    trigger_class TEXT NOT NULL,
+    trigger_reason TEXT NOT NULL,
+    primary_provider TEXT NOT NULL,
+    chosen_provider TEXT,
+    chosen_route_json TEXT,
+    excluded_candidates_json TEXT NOT NULL,
+    exhausted INTEGER NOT NULL,
+    stop_reason TEXT,
+    created_at_unix INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_journal_fallback_decisions_task
+    ON journal_fallback_decisions(task_id, id);
 "#;
