@@ -11,8 +11,8 @@ use tokio::time::{Instant, sleep_until};
 use tracing::{debug, info, warn};
 
 use crate::agent::{
-    AgentError, FinalResultStatus, ProgressEvent, TurnOutcome, WorkerCommand, WorkerEvent,
-    WorkerEventEnvelope, WorkerLaunch, WorkerSpawner,
+    AgentError, FallbackHandoff, FinalResultStatus, MAX_HANDOFF_REASON_BYTES, ProgressEvent,
+    TurnOutcome, WorkerCommand, WorkerEvent, WorkerEventEnvelope, WorkerLaunch, WorkerSpawner,
 };
 use crate::cleanup::{CleanupContext, CleanupReport, reconcile_terminal_worktrees};
 use crate::clock::{Clock, SystemClock};
@@ -26,15 +26,17 @@ use crate::journal::{
     ProviderHealth, ProviderStatus, QuotaCooldown, ReconciliationReport, RoutingProviderStatus,
     ServiceMetaRecord, compute_failure_backoff_seconds,
 };
-use crate::policy::{AuthorizedExecution, FailureClass, ProviderId, QuotaGroupId};
+use crate::policy::{AuthorizedExecution, FailureClass, ProviderId, QuotaGroupId, TaskCategory};
+use crate::redaction::redact_and_bound;
 use crate::reload::{
     FailClosedReloadAuthorizer, PermissionChange, ReloadAuthorizer, ReloadOutcome,
     check_permission_expansion, reload_providers_to_check,
 };
 use crate::routing::{
-    ExcludedCandidate, FallbackDecision, ResolvedRoute, RouteAvailability, RouteCheckOutcome,
-    RouteIneligibleKind, RouteMatchRule, RoutePrecheck, RouteRejection, TaskRouteStatus,
-    ordered_fallback_routes, resolve_task_route,
+    ExcludedCandidate, FallbackDecision, PendingFallbackTransfer, ResolvedRoute, RouteAvailability,
+    RouteCheckOutcome, RouteIneligibleKind, RouteMatchRule, RoutePrecheck, RouteRejection,
+    TaskRouteStatus, ordered_fallback_routes, resolve_task_route,
+    route_ineligible_kind_for_failure,
 };
 use crate::supervisor::{RecoveryPaths, reconcile_startup_from_disk};
 use crate::tracker::{Task, Tracker, TrackerState};
@@ -592,6 +594,7 @@ struct ActiveWorker {
     task_id: TaskId,
     identifier: String,
     tracker_state: TrackerState,
+    category: Option<TaskCategory>,
     generation: u64,
     route: ResolvedRoute,
     quota_group: Option<QuotaGroupId>,
@@ -634,6 +637,7 @@ struct PendingFallback {
     trigger: FailureClass,
     trigger_reason: String,
     excluded: Vec<ExcludedCandidate>,
+    transfer: Option<PendingFallbackTransfer>,
 }
 
 #[derive(Default)]
@@ -918,12 +922,20 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
             earliest = Some(earliest.map_or(inst, |cur| cur.min(inst)));
         }
 
-        // 2. Earliest active rate-limit reset time across all providers.
+        // 2. Earliest active rate-limit reset time across all providers and quota groups.
         if let Ok(statuses) = self.journal.list_provider_statuses().await {
             for ps in statuses {
                 if ps.health == ProviderHealth::RateLimited
                     && let Some(reset_at) = ps.rate_limit_reset_at
                 {
+                    let inst = utc_to_instant(reset_at, now_utc, now_inst);
+                    earliest = Some(earliest.map_or(inst, |cur| cur.min(inst)));
+                }
+            }
+        }
+        if let Ok(cooldowns) = self.journal.list_active_quota_cooldowns(now_utc).await {
+            for cooldown in cooldowns {
+                if let Some(reset_at) = cooldown.reset_at {
                     let inst = utc_to_instant(reset_at, now_utc, now_inst);
                     earliest = Some(earliest.map_or(inst, |cur| cur.min(inst)));
                 }
@@ -1379,17 +1391,53 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
         ResolvedRoute,
         Option<AuthorizedExecution>,
         Option<FallbackDecision>,
+        Option<FallbackHandoff>,
     )> {
         let pinned = journal_record.is_some_and(|record| record.pinned_route.is_some());
+        let durable_transfer =
+            journal_record.and_then(|record| record.pending_fallback_transfer.as_ref());
         let config = self.config.clone();
         let pending = self.pending_fallbacks.remove(&task.id).filter(|pending| {
-            !pinned
+            let transfer_matches = match (pending.transfer.as_ref(), durable_transfer) {
+                (Some(a), Some(b)) => a.failed_generation == b.failed_generation,
+                (None, None) => !pinned,
+                _ => false,
+            };
+            transfer_matches
                 && pending.task_revision == task.revision
-                && pending.primary == primary
                 && pending.mode == mode
+                && (durable_transfer.is_some() || pending.primary == primary)
         });
         let mut evaluation = if let Some(pending) = pending {
             pending
+        } else if let Some(transfer) = durable_transfer {
+            let policy = config.routing.fallback_for(task.category.as_ref());
+            if !policy.permits(transfer.trigger_class) {
+                self.record_ineligible_route(TaskRouteStatus::ineligible(
+                    task.id.clone(),
+                    task.identifier.clone(),
+                    Some(&transfer.failed_route),
+                    RouteIneligibleKind::Unauthorized,
+                    format!(
+                        "workflow configuration no longer permits fallback for `{}` after `{}`{}",
+                        transfer.failed_route.provider,
+                        transfer.trigger_class,
+                        pinned_route_retry_hint(journal_record),
+                    ),
+                    self.clock.now_utc(),
+                ))
+                .await;
+                return None;
+            }
+            PendingFallback {
+                task_revision: task.revision,
+                primary: transfer.primary_route.clone(),
+                mode,
+                trigger: transfer.trigger_class,
+                trigger_reason: transfer.trigger_reason.clone(),
+                excluded: Vec::new(),
+                transfer: Some(transfer.clone()),
+            }
         } else {
             let failure = match self
                 .check_dispatch_route(
@@ -1402,7 +1450,9 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                 .await
             {
                 DispatchRouteCheck::Pending => return None,
-                DispatchRouteCheck::Eligible(execution) => return Some((primary, execution, None)),
+                DispatchRouteCheck::Eligible(execution) => {
+                    return Some((primary, execution, None, None));
+                }
                 DispatchRouteCheck::Ineligible(failure) => failure,
             };
             let policy = config.routing.fallback_for(task.category.as_ref());
@@ -1438,19 +1488,31 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                 trigger,
                 trigger_reason,
                 excluded: Vec::new(),
+                transfer: None,
             }
         };
 
-        let routes = ordered_fallback_routes(&config, task, &primary, evaluation.trigger)?;
+        let evaluation_primary = evaluation.primary.clone();
+        let routes =
+            ordered_fallback_routes(&config, task, &evaluation_primary, evaluation.trigger)?;
         let mut chosen = None;
         for candidate in routes.skip(evaluation.excluded.len()) {
             let route = match candidate {
                 Ok(route) => route,
-                Err(primary) => {
-                    evaluation.excluded.push(primary);
+                Err(primary_excluded) => {
+                    evaluation.excluded.push(primary_excluded);
                     continue;
                 }
             };
+            if let Some(prior_failure) = evaluation.transfer.as_ref().and_then(|transfer| {
+                transfer
+                    .failed_providers
+                    .iter()
+                    .find(|failed| failed.provider == route.provider)
+            }) {
+                evaluation.excluded.push(prior_failure.clone());
+                continue;
+            }
             match self
                 .check_dispatch_route(task, &route, mode, "", availability)
                 .await
@@ -1472,22 +1534,35 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
         }
 
         let now = self.clock.now_utc();
+        let failed_provider_route = evaluation
+            .transfer
+            .as_ref()
+            .map_or(&evaluation.primary, |transfer| &transfer.failed_route);
         let decision = FallbackDecision::new(
             task.id.clone(),
-            primary.provider.clone(),
+            failed_provider_route.provider.clone(),
             evaluation.trigger,
-            evaluation.trigger_reason,
+            evaluation.trigger_reason.clone(),
             chosen.as_ref().map(|(route, _)| route.clone()),
             evaluation.excluded,
             now,
         );
         if let Some((route, execution)) = chosen {
-            return Some((route, execution, Some(decision)));
+            let handoff = evaluation.transfer.as_ref().map(|transfer| {
+                FallbackHandoff::new(
+                    transfer.failed_route.provider.clone(),
+                    transfer.trigger_class,
+                    &transfer.trigger_reason,
+                    transfer.prior_attempts,
+                    transfer.failed_generation,
+                )
+            });
+            return Some((route, execution, Some(decision), handoff));
         }
         let status = TaskRouteStatus::ineligible(
             task.id.clone(),
             task.identifier.clone(),
-            Some(&primary),
+            Some(failed_provider_route),
             RouteIneligibleKind::FallbackExhausted,
             decision
                 .stop_reason
@@ -1923,7 +1998,7 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
             } else {
                 resolved_mode.mode
             };
-            let Some((route, prechecked_execution, fallback)) = self
+            let Some((route, prechecked_execution, fallback, fallback_handoff)) = self
                 .select_dispatch_route(&task, route, journal_rec, effective_mode, &mut availability)
                 .await
             else {
@@ -1983,6 +2058,7 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                     task_id: task.id.clone(),
                     identifier: task.identifier.clone(),
                     tracker_state: task.state,
+                    category: task.category.clone(),
                     generation: receipt.generation,
                     route: route.clone(),
                     quota_group: self
@@ -2000,6 +2076,21 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                 },
             );
 
+            let controller_feedback = match (
+                fallback_handoff
+                    .as_ref()
+                    .map(FallbackHandoff::format_feedback),
+                receipt.record.controller_feedback.as_deref(),
+            ) {
+                (Some(handoff_text), Some(existing)) => Some(redact_and_bound(
+                    &format!("{handoff_text}\n\n{}", redact_and_bound(existing, 2048)),
+                    4096,
+                )),
+                (Some(handoff_text), None) => Some(handoff_text),
+                (None, Some(existing)) => Some(existing.to_owned()),
+                (None, None) => None,
+            };
+
             let launch = WorkerLaunch {
                 tracker_id: self.tracker_id().clone(),
                 task_id: task.id.clone(),
@@ -2011,7 +2102,7 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                 base_commit: receipt.record.base_commit.clone(),
                 worktree_path: receipt.record.worktree_path.clone(),
                 worktree_identity: receipt.record.worktree_identity.clone(),
-                controller_feedback: receipt.record.controller_feedback.clone(),
+                controller_feedback,
                 remaining_task_turns,
                 session_max_turns: self.config.agent.max_turns,
                 inactivity_timeout,
@@ -2023,6 +2114,7 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                 learn_state: receipt.record.learn_state.clone(),
                 resolved_route: route.clone(),
                 prechecked_execution,
+                fallback_handoff,
             };
 
             info!(
@@ -2833,10 +2925,155 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
             warn!(%task_id, "worker failure for inactive worker ignored");
             return;
         };
-        let provider = worker.route.provider.clone();
-        let provider_name = provider.as_str();
+        let failed_route = worker.route.clone();
+        let provider = failed_route.provider.clone();
         let quota_group = worker.quota_group.clone();
+        let category = worker.category.clone();
         let elapsed_ms = self.remove_worker_elapsed_ms(&task_id, now_inst);
+
+        let Some(failure_class) = error.failure_class() else {
+            // `TeardownUnconfirmed` MUST NEVER trigger fallback; always fence and block.
+            let _ = self
+                .journal
+                .enter_blocked(
+                    &tracker_id,
+                    &task_id,
+                    Some(generation),
+                    redact_and_bound(error.message(), MAX_HANDOFF_REASON_BYTES),
+                    true,
+                    elapsed_ms,
+                    None,
+                    now_utc,
+                )
+                .await;
+            return;
+        };
+
+        let clean_message = redact_and_bound(error.message(), MAX_HANDOFF_REASON_BYTES);
+        let effective_rate_limit_reset = match &error {
+            AgentError::RateLimited { reset_at, .. } => {
+                let effective_reset = reset_at.unwrap_or_else(|| {
+                    now_utc + ChronoDuration::seconds(UNKNOWN_RATE_LIMIT_RECHECK_SECS)
+                });
+                if let Err(err) = self
+                    .record_rate_limit(
+                        &provider,
+                        quota_group.clone(),
+                        &clean_message,
+                        Some(effective_reset),
+                        now_utc,
+                    )
+                    .await
+                {
+                    warn!(%provider, error = %err, "failed to persist worker rate limit");
+                }
+                Some(effective_reset)
+            }
+            AgentError::Authentication { .. }
+            | AgentError::Unsupported { .. }
+            | AgentError::ProtocolMismatch { .. } => {
+                let status = ProviderStatus {
+                    provider: provider.as_str().to_owned(),
+                    health: ProviderHealth::Suspended,
+                    reason: Some(clean_message.clone()),
+                    rate_limit_reset_at: None,
+                    updated_at: now_utc,
+                };
+                if let Err(err) = self
+                    .journal
+                    .store_provider_status(status, Some(failure_class), None)
+                    .await
+                {
+                    warn!(%provider, error = %err, "failed to persist suspended provider status");
+                }
+                None
+            }
+            AgentError::Transient { .. }
+            | AgentError::PermissionDenied { .. }
+            | AgentError::Permanent { .. }
+            | AgentError::TeardownUnconfirmed { .. } => None,
+        };
+
+        let fallback_permitted = self
+            .config
+            .routing
+            .fallback_for(category.as_ref())
+            .permits(failure_class);
+
+        if fallback_permitted {
+            let charge_failure = matches!(
+                failure_class,
+                FailureClass::Transient | FailureClass::Permanent
+            );
+            let failed_candidate = ExcludedCandidate {
+                provider: provider.clone(),
+                kind: route_ineligible_kind_for_failure(failure_class),
+                reason: clean_message.clone(),
+                quota_group: if failure_class == FailureClass::RateLimited {
+                    quota_group
+                } else {
+                    None
+                },
+            };
+            match self
+                .journal
+                .record_fallback_transfer(
+                    &tracker_id,
+                    &task_id,
+                    generation,
+                    failed_route,
+                    failure_class,
+                    clean_message,
+                    failed_candidate,
+                    charge_failure,
+                    self.config.agent.max_failure_retries,
+                    elapsed_ms,
+                    teardown_receipt,
+                    now_utc,
+                )
+                .await
+            {
+                Ok(_) => return,
+                Err(JournalError::Fenced { reason, .. }) => {
+                    let _ = self
+                        .journal
+                        .enter_blocked(
+                            &tracker_id,
+                            &task_id,
+                            Some(generation),
+                            reason,
+                            true,
+                            elapsed_ms,
+                            None,
+                            now_utc,
+                        )
+                        .await;
+                    return;
+                }
+                Err(err) => {
+                    warn!(%task_id, generation, error = %err, "failed to persist fallback transfer; fencing task");
+                    let _ = self
+                        .journal
+                        .enter_blocked(
+                            &tracker_id,
+                            &task_id,
+                            Some(generation),
+                            format!(
+                                "failed to persist teardown-confirmed fallback transfer: {err}"
+                            ),
+                            true,
+                            elapsed_ms,
+                            None,
+                            now_utc,
+                        )
+                        .await;
+                    return;
+                }
+            }
+        }
+
+        // Fallback not permitted: preserve exact Phase 4 pinned-route behavior.
+        let provider_name = provider.as_str();
         match error {
             AgentError::Transient { message } => {
                 let _ = self
@@ -2855,22 +3092,10 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                     )
                     .await;
             }
-            AgentError::RateLimited { reset_at, message } => {
-                let effective_reset = reset_at.unwrap_or_else(|| {
+            AgentError::RateLimited { message, .. } => {
+                let effective_reset = effective_rate_limit_reset.unwrap_or_else(|| {
                     now_utc + ChronoDuration::seconds(UNKNOWN_RATE_LIMIT_RECHECK_SECS)
                 });
-                if let Err(error) = self
-                    .record_rate_limit(
-                        &provider,
-                        quota_group,
-                        &message,
-                        Some(effective_reset),
-                        now_utc,
-                    )
-                    .await
-                {
-                    warn!(%provider, %error, "failed to persist worker rate limit");
-                }
                 // Rate limit is provider-wide and consumes 0 task failure retries.
                 let _ = self
                     .journal
@@ -2893,16 +3118,6 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
             | AgentError::ProtocolMismatch { message } => {
                 let _ = self
                     .journal
-                    .set_provider_status(
-                        provider_name,
-                        ProviderHealth::Suspended,
-                        Some(message.clone()),
-                        None,
-                        now_utc,
-                    )
-                    .await;
-                let _ = self
-                    .journal
                     .release_to_queued(
                         &tracker_id,
                         &task_id,
@@ -2910,21 +3125,6 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                         format!("provider `{provider_name}` suspended: {message}"),
                         elapsed_ms,
                         teardown_receipt,
-                        now_utc,
-                    )
-                    .await;
-            }
-            AgentError::TeardownUnconfirmed { message } => {
-                let _ = self
-                    .journal
-                    .enter_blocked(
-                        &tracker_id,
-                        &task_id,
-                        Some(generation),
-                        message,
-                        true,
-                        elapsed_ms,
-                        None,
                         now_utc,
                     )
                     .await;
@@ -2944,6 +3144,7 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                     )
                     .await;
             }
+            AgentError::TeardownUnconfirmed { .. } => unreachable!("handled above"),
         }
     }
 

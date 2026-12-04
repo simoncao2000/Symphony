@@ -18,12 +18,15 @@ use crate::interaction::{
     ModeChangeTiming, TaskOwner,
 };
 use crate::policy::{FailureClass, ProviderId, QuotaGroupId};
-use crate::routing::{FallbackDecision, ResolvedRoute, TaskRouteStatus};
+use crate::routing::{
+    ExcludedCandidate, FallbackDecision, PendingFallbackTransfer, ResolvedRoute, TaskRouteStatus,
+};
 use crate::tracker::{LocalTrackerTxHook, TrackerError};
 
 const JOURNAL_SCHEMA_COMPONENT: &str = "journal";
-const JOURNAL_SCHEMA_VERSION: i64 = 5;
+const JOURNAL_SCHEMA_VERSION: i64 = 6;
 const MAX_EVENTS_PER_TASK: i64 = 500;
+const MAX_FALLBACK_DECISIONS_PER_TASK: i64 = 100;
 
 /// Full durable lifecycle states owned by the Symphony runtime journal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -243,6 +246,8 @@ pub struct JournalTaskRecord {
     pub pinned_route: Option<ResolvedRoute>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_status: Option<TaskRouteStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_fallback_transfer: Option<PendingFallbackTransfer>,
 }
 
 /// Durable history row for one monotonic attempt generation.
@@ -467,6 +472,9 @@ impl Journal {
                 }
                 if current < 5 {
                     tx.execute_batch(JOURNAL_SCHEMA_V5)?;
+                }
+                if current < 6 {
+                    tx.execute_batch(JOURNAL_SCHEMA_V6)?;
                 }
                 Ok(())
             },
@@ -774,6 +782,7 @@ impl Journal {
                 // 2. Load existing journal row (if any) and enforce admission rules.
                 let existing = load_task_record(&tx, tracker_str, task_str)?;
                 let mut native_grant_current = false;
+                let mut fallback_transfer_active = false;
                 let (
                     prev_gen,
                     cumulative_attempts,
@@ -856,14 +865,42 @@ impl Journal {
                             }
                         }
 
-                        if rec.pinned_route.is_some() && rec.pinned_route != req.resolved_route {
+                        if let Some(transfer) = rec.pending_fallback_transfer.as_ref() {
+                            let valid_decision = fallback.as_ref().is_some_and(|decision| {
+                                !decision.exhausted && decision.chosen_route == req.resolved_route
+                            });
+                            if !valid_decision {
+                                return Err(JournalError::NotAdmissible {
+                                    task_id: task_str.to_owned(),
+                                    reason: "pending fallback transfer requires a matching authorized fallback decision".to_owned(),
+                                });
+                            }
+                            if !generation_teardown_confirmed(
+                                &tx,
+                                tracker_str,
+                                task_str,
+                                transfer.failed_generation,
+                            )? {
+                                return Err(JournalError::Fenced {
+                                    task_id: task_str.to_owned(),
+                                    reason: format!(
+                                        "cannot transfer from generation {} without confirmed teardown receipt",
+                                        transfer.failed_generation
+                                    ),
+                                });
+                            }
+                            fallback_transfer_active = true;
+                        } else if rec.pinned_route.is_some()
+                            && rec.pinned_route != req.resolved_route
+                        {
                             return Err(JournalError::NotAdmissible {
                                 task_id: task_str.to_owned(),
                                 reason: "claim does not match the pinned route".to_owned(),
                             });
                         }
 
-                        native_grant_current = rec.workflow_digest.as_ref() == Some(&req.workflow_digest)
+                        native_grant_current = !fallback_transfer_active
+                            && rec.workflow_digest.as_ref() == Some(&req.workflow_digest)
                             && rec.tracker_revision_at_claim == Some(req.expected_tracker_revision);
                         (
                             rec.current_generation,
@@ -998,6 +1035,9 @@ impl Journal {
                     decision.generation = Some(next_gen);
                     store_fallback_decision(&tx, &decision)?;
                 }
+                if fallback_transfer_active {
+                    clear_pending_fallback_transfer_tx(&tx, tracker_str, task_str, &now_str)?;
+                }
 
                 insert_event_tx(
                     &tx,
@@ -1020,13 +1060,19 @@ impl Journal {
                         detail: "claimed task missing after insert".to_owned(),
                     }
                 })?;
-                if record.approval_grant.as_ref().is_some_and(|grant| grant.native_approval.is_some()) {
-                    // A crash before replay requires re-approval so the next claim fails closed.
+                if fallback_transfer_active
+                    || record
+                        .approval_grant
+                        .as_ref()
+                        .is_some_and(|grant| grant.native_approval.is_some())
+                {
+                    // A crash before replay or a provider switch requires fresh approval so
+                    // prior provider grants never leak across providers.
                     tx.execute(
                         "UPDATE journal_tasks SET approval_grant_json = NULL WHERE tracker_id = ?1 AND task_id = ?2",
                         params![tracker_str, task_str],
                     )?;
-                    if !native_grant_current {
+                    if fallback_transfer_active || !native_grant_current {
                         record.approval_grant = None;
                     }
                 }
@@ -2119,6 +2165,7 @@ impl Journal {
                         now_str,
                     ],
                 )?;
+                delete_fallback_transfer_tx(&tx, &tracker_str, &task_str)?;
 
                 insert_event_tx(
                     &tx,
@@ -2208,6 +2255,7 @@ impl Journal {
                         now_str,
                     ],
                 )?;
+                delete_fallback_transfer_tx(&tx, &tracker_str, &task_str)?;
 
                 insert_event_tx(
                     &tx,
@@ -2288,6 +2336,7 @@ impl Journal {
                         updated_at = ?5",
                     params![tracker_str, task_str, new_elapsed as i64, reason, now_str],
                 )?;
+                delete_fallback_transfer_tx(&tx, &tracker_str, &task_str)?;
 
                 insert_event_tx(
                     &tx,
@@ -2463,6 +2512,7 @@ impl Journal {
                                 updated_at = ?4",
                             params![tracker_str, task_str, reason, now_str],
                         )?;
+                        delete_fallback_transfer_tx(&tx, &tracker_str, &task_str)?;
                         insert_event_tx(
                             &tx,
                             &tracker_str,
@@ -2535,6 +2585,7 @@ impl Journal {
                      WHERE tracker_id = ?1 AND task_id = ?2",
                     params![tracker_str, task_str, new_elapsed as i64, reason, now_str],
                 )?;
+                delete_fallback_transfer_tx(&tx, &tracker_str, &task_str)?;
 
                 insert_event_tx(
                     &tx,
@@ -2601,6 +2652,7 @@ impl Journal {
                      WHERE tracker_id = ?1 AND task_id = ?2",
                     params![tracker_str, task_str, new_elapsed as i64, now_str],
                 )?;
+                delete_fallback_transfer_tx(&tx, &tracker_str, &task_str)?;
 
                 insert_event_tx(
                     &tx,
@@ -2732,6 +2784,7 @@ impl Journal {
                     "DELETE FROM journal_route_statuses WHERE tracker_id = ?1 AND task_id = ?2",
                     params![tracker_str, task_str],
                 )?;
+                delete_fallback_transfer_tx(&tx, &tracker_str, &task_str)?;
                 match rec.state {
                     JournalState::Queued | JournalState::RetryWait
                         if rec.pinned_route.is_some()
@@ -3705,6 +3758,261 @@ impl Journal {
             .await
     }
 
+    /// Records a teardown-confirmed runtime fallback transfer and releases the task back to
+    /// `Queued` (or `Blocked` when `charge_failure` exhausts `max_failure_retries`), preserving
+    /// all task-wide counts and allowances.
+    ///
+    /// Fails closed with `JournalError::Fenced` if teardown is not confirmed for `generation`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn record_fallback_transfer(
+        &self,
+        tracker_id: &TrackerId,
+        task_id: &TaskId,
+        generation: u64,
+        failed_route: ResolvedRoute,
+        trigger_class: FailureClass,
+        trigger_reason: String,
+        failed_candidate: ExcludedCandidate,
+        charge_failure: bool,
+        max_failure_retries: u32,
+        elapsed_ms: u64,
+        teardown_receipt: Option<TeardownReceipt>,
+        now: DateTime<Utc>,
+    ) -> Result<JournalTaskRecord, JournalError> {
+        let tracker_str = tracker_id.as_str().to_owned();
+        let task_str = task_id.as_str().to_owned();
+        let task_id_owned = task_id.clone();
+        self.db
+            .interact(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let rec = require_current_generation(&tx, &tracker_str, &task_str, generation)?;
+
+                // Enforce confirmed teardown BEFORE authorizing any provider transfer.
+                let confirmed = match teardown_receipt.as_ref() {
+                    Some(receipt) => receipt.confirms_generation(&task_id_owned, generation),
+                    None => generation_teardown_confirmed(&tx, &tracker_str, &task_str, generation)?,
+                };
+                if !confirmed {
+                    return Err(JournalError::Fenced {
+                        task_id: task_str,
+                        reason: format!(
+                            "cannot authorize fallback transfer from generation {generation} without confirmed teardown receipt"
+                        ),
+                    });
+                }
+
+                let now_str = now.to_rfc3339();
+                let new_elapsed = rec.active_execution_ms.saturating_add(elapsed_ms);
+
+                let (new_failures, next_op_budget, cap_exhausted) = if charge_failure {
+                    let failures = rec.failure_count.saturating_add(1);
+                    if rec.operator_retry_budget > 0 {
+                        if failures <= max_failure_retries {
+                            (failures, rec.operator_retry_budget.saturating_sub(1), false)
+                        } else {
+                            (failures, 0, true)
+                        }
+                    } else if failures <= max_failure_retries {
+                        (failures, 0, false)
+                    } else {
+                        (failures, 0, true)
+                    }
+                } else {
+                    (rec.failure_count, rec.operator_retry_budget, false)
+                };
+
+                if cap_exhausted {
+                    let block_reason = format!(
+                        "failure retry cap reached ({max_failure_retries} retries exhausted): {trigger_reason}"
+                    );
+                    close_generation_tx(
+                        &tx,
+                        &tracker_str,
+                        &task_str,
+                        generation,
+                        JournalState::Blocked,
+                        &block_reason,
+                        teardown_receipt.as_ref(),
+                        &now_str,
+                    )?;
+                    tx.execute(
+                        "UPDATE journal_tasks
+                         SET state = 'Blocked',
+                             claimed_generation = NULL,
+                             failure_count = ?3,
+                             operator_retry_budget = ?4,
+                             active_execution_ms = ?5,
+                             retry_due_at = NULL,
+                             retry_reason = NULL,
+                             retry_is_recheck = 0,
+                             block_reason = ?6,
+                             last_activity_at = ?7,
+                             updated_at = ?7
+                         WHERE tracker_id = ?1 AND task_id = ?2",
+                        params![
+                            tracker_str,
+                            task_str,
+                            new_failures as i64,
+                            next_op_budget as i64,
+                            new_elapsed as i64,
+                            block_reason,
+                            now_str,
+                        ],
+                    )?;
+                    delete_fallback_transfer_tx(&tx, &tracker_str, &task_str)?;
+                    insert_event_tx(
+                        &tx,
+                        &tracker_str,
+                        &task_str,
+                        Some(generation),
+                        rec.session_id.as_deref(),
+                        rec.turn_id.as_deref(),
+                        "warn",
+                        "blocked",
+                        &block_reason,
+                        now,
+                    )?;
+                } else {
+                    let existing_row: Option<(Option<String>, String)> = tx
+                        .query_row(
+                            "SELECT pending_transfer_json, failed_providers_json
+                             FROM journal_fallback_transfers
+                             WHERE tracker_id = ?1 AND task_id = ?2",
+                            params![tracker_str, task_str],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .optional()?;
+
+                    let mut failed_providers: Vec<ExcludedCandidate> = existing_row
+                        .as_ref()
+                        .and_then(|(_, json)| serde_json::from_str(json).ok())
+                        .unwrap_or_default();
+                    if !failed_providers
+                        .iter()
+                        .any(|candidate| candidate.provider == failed_candidate.provider)
+                    {
+                        failed_providers.push(failed_candidate);
+                    }
+
+                    let primary_route = existing_row
+                        .as_ref()
+                        .and_then(|(pending_json, _)| pending_json.as_deref())
+                        .and_then(|json| serde_json::from_str::<PendingFallbackTransfer>(json).ok())
+                        .map(|prev| prev.primary_route)
+                        .or_else(|| {
+                            // Preserve the initial primary route across chained fallback switches.
+                            load_first_generation_route(&tx, &tracker_str, &task_str)
+                                .ok()
+                                .flatten()
+                                .filter(|_| {
+                                    failed_route.matched_rule
+                                        == crate::routing::RouteMatchRule::OrderedFallback
+                                })
+                        })
+                        .unwrap_or_else(|| failed_route.clone());
+
+                    let transfer = PendingFallbackTransfer {
+                        primary_route,
+                        failed_route: failed_route.clone(),
+                        failed_generation: generation,
+                        trigger_class,
+                        trigger_reason: trigger_reason.clone(),
+                        failed_providers: failed_providers.clone(),
+                        prior_attempts: rec.cumulative_attempts,
+                        recorded_at: now,
+                    };
+
+                    let transfer_json =
+                        serde_json::to_string(&transfer).map_err(|error| {
+                            JournalError::CorruptState {
+                                detail: format!("failed to serialize fallback transfer: {error}"),
+                            }
+                        })?;
+                    let failed_json =
+                        serde_json::to_string(&failed_providers).map_err(|error| {
+                            JournalError::CorruptState {
+                                detail: format!(
+                                    "failed to serialize failed fallback providers: {error}"
+                                ),
+                            }
+                        })?;
+
+                    let release_reason = format!(
+                        "fallback transfer authorized from `{}` after {trigger_class}: {trigger_reason}",
+                        failed_route.provider
+                    );
+
+                    close_generation_tx(
+                        &tx,
+                        &tracker_str,
+                        &task_str,
+                        generation,
+                        JournalState::Queued,
+                        &release_reason,
+                        teardown_receipt.as_ref(),
+                        &now_str,
+                    )?;
+
+                    tx.execute(
+                        "UPDATE journal_tasks
+                         SET state = 'Queued',
+                             claimed_generation = NULL,
+                             failure_count = ?3,
+                             operator_retry_budget = ?4,
+                             active_execution_ms = ?5,
+                             retry_due_at = NULL,
+                             retry_reason = ?6,
+                             retry_is_recheck = 0,
+                             last_activity_at = ?7,
+                             updated_at = ?7
+                         WHERE tracker_id = ?1 AND task_id = ?2",
+                        params![
+                            tracker_str,
+                            task_str,
+                            new_failures as i64,
+                            next_op_budget as i64,
+                            new_elapsed as i64,
+                            release_reason,
+                            now_str,
+                        ],
+                    )?;
+
+                    tx.execute(
+                        "INSERT INTO journal_fallback_transfers (
+                             tracker_id, task_id, pending_transfer_json, failed_providers_json, updated_at
+                         ) VALUES (?1, ?2, ?3, ?4, ?5)
+                         ON CONFLICT(tracker_id, task_id) DO UPDATE SET
+                             pending_transfer_json = excluded.pending_transfer_json,
+                             failed_providers_json = excluded.failed_providers_json,
+                             updated_at = excluded.updated_at",
+                        params![tracker_str, task_str, transfer_json, failed_json, now_str],
+                    )?;
+
+                    insert_event_tx(
+                        &tx,
+                        &tracker_str,
+                        &task_str,
+                        Some(generation),
+                        rec.session_id.as_deref(),
+                        rec.turn_id.as_deref(),
+                        "info",
+                        "fallback_transfer_queued",
+                        &release_reason,
+                        now,
+                    )?;
+                }
+
+                let updated = load_task_record(&tx, &tracker_str, &task_str)?.ok_or_else(|| {
+                    JournalError::CorruptState {
+                        detail: "task missing after record_fallback_transfer".to_owned(),
+                    }
+                })?;
+                tx.commit()?;
+                Ok(updated)
+            })
+            .await
+    }
+
     pub async fn record_fallback_decision(
         &self,
         decision: FallbackDecision,
@@ -3725,10 +4033,9 @@ impl Journal {
             .interact(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let previous = latest_fallback_decision(&tx, &decision.task_id)?;
-                let already_recorded = previous.is_some_and(|mut previous| {
-                    previous.created_at = decision.created_at;
-                    previous == decision
-                });
+                let already_recorded = previous
+                    .as_ref()
+                    .is_some_and(|previous| same_fallback_decision_shape(previous, &decision));
                 if !already_recorded {
                     store_fallback_decision(&tx, &decision)?;
                 }
@@ -4972,6 +5279,7 @@ fn mark_done_atomic_conn(
          WHERE tracker_id = ?1 AND task_id = ?2",
         params![tracker_str, task_str, now_str],
     )?;
+    delete_fallback_transfer_tx(&tx, tracker_str, task_str)?;
     insert_event_tx(
         &tx,
         tracker_str,
@@ -6067,6 +6375,21 @@ const SELECT_FALLBACK_DECISIONS: &str = "SELECT task_id, generation, trigger_cla
     primary_provider, chosen_route_json, excluded_candidates_json, exhausted, stop_reason, created_at_unix
     FROM journal_fallback_decisions WHERE task_id = ?1";
 
+fn same_fallback_decision_shape(a: &FallbackDecision, b: &FallbackDecision) -> bool {
+    a.task_id == b.task_id
+        && a.generation == b.generation
+        && a.trigger_class == b.trigger_class
+        && a.primary_provider == b.primary_provider
+        && a.chosen_route.as_ref().map(|r| &r.provider)
+            == b.chosen_route.as_ref().map(|r| &r.provider)
+        && a.exhausted == b.exhausted
+        && a.excluded_candidates.len() == b.excluded_candidates.len()
+        && a.excluded_candidates
+            .iter()
+            .zip(&b.excluded_candidates)
+            .all(|(lhs, rhs)| lhs.provider == rhs.provider && lhs.kind == rhs.kind)
+}
+
 fn store_fallback_decision(
     conn: &rusqlite::Connection,
     decision: &FallbackDecision,
@@ -6090,6 +6413,93 @@ fn store_fallback_decision(
             decision.primary_provider.as_str(), decision.chosen_route.as_ref().map(|route| route.provider.as_str()),
             chosen_route, excluded, decision.exhausted, decision.stop_reason, decision.created_at.timestamp(),
         ],
+    )?;
+    conn.execute(
+        "DELETE FROM journal_fallback_decisions
+         WHERE task_id = ?1 AND id NOT IN (
+             SELECT id FROM journal_fallback_decisions
+             WHERE task_id = ?1
+             ORDER BY id DESC
+             LIMIT ?2
+         )",
+        params![decision.task_id.as_str(), MAX_FALLBACK_DECISIONS_PER_TASK],
+    )?;
+    Ok(())
+}
+
+fn generation_teardown_confirmed(
+    conn: &rusqlite::Connection,
+    tracker_id: &str,
+    task_id: &str,
+    generation: u64,
+) -> Result<bool, JournalError> {
+    let confirmed = conn
+        .query_row(
+            "SELECT teardown_confirmed_at IS NOT NULL
+                    AND COALESCE(teardown_group_disappeared, 0) = 1
+             FROM journal_generations
+             WHERE tracker_id = ?1 AND task_id = ?2 AND generation = ?3",
+            params![tracker_id, task_id, generation as i64],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .is_some_and(|v| v != 0);
+    Ok(confirmed)
+}
+
+fn load_first_generation_route(
+    conn: &rusqlite::Connection,
+    tracker_id: &str,
+    task_id: &str,
+) -> Result<Option<ResolvedRoute>, JournalError> {
+    if !journal_has_routing_columns(conn) {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT pinned_route_json
+             FROM journal_generations
+             WHERE tracker_id = ?1 AND task_id = ?2 AND pinned_route_json IS NOT NULL
+             ORDER BY generation ASC
+             LIMIT 1",
+            params![tracker_id, task_id],
+            |row| read_pinned_route(row, 0),
+        )
+        .optional()?
+        .flatten())
+}
+
+fn clear_pending_fallback_transfer_tx(
+    tx: &rusqlite::Transaction<'_>,
+    tracker_id: &str,
+    task_id: &str,
+    now_str: &str,
+) -> Result<(), JournalError> {
+    if !journal_has_fallback_transfer_table(tx) {
+        return Ok(());
+    }
+    tx.execute(
+        "UPDATE journal_fallback_transfers
+         SET pending_transfer_json = NULL,
+             updated_at = ?3
+         WHERE tracker_id = ?1 AND task_id = ?2",
+        params![tracker_id, task_id, now_str],
+    )?;
+    Ok(())
+}
+
+fn delete_fallback_transfer_tx(
+    tx: &rusqlite::Transaction<'_>,
+    tracker_id: &str,
+    task_id: &str,
+) -> Result<(), JournalError> {
+    if !journal_has_fallback_transfer_table(tx) {
+        return Ok(());
+    }
+    tx.execute(
+        "DELETE FROM journal_fallback_transfers
+         WHERE tracker_id = ?1 AND task_id = ?2",
+        params![tracker_id, task_id],
     )?;
     Ok(())
 }
@@ -6188,7 +6598,7 @@ fn load_route_status(
         .optional()?)
 }
 
-fn journal_has_routing_columns(conn: &rusqlite::Connection) -> bool {
+fn journal_schema_version(conn: &rusqlite::Connection) -> Option<i64> {
     conn.query_row(
         "SELECT version FROM schema_versions WHERE component = ?1",
         params![JOURNAL_SCHEMA_COMPONENT],
@@ -6197,7 +6607,14 @@ fn journal_has_routing_columns(conn: &rusqlite::Connection) -> bool {
     .optional()
     .ok()
     .flatten()
-    .is_some_and(|v| v >= 4)
+}
+
+fn journal_has_routing_columns(conn: &rusqlite::Connection) -> bool {
+    journal_schema_version(conn).is_some_and(|v| v >= 4)
+}
+
+fn journal_has_fallback_transfer_table(conn: &rusqlite::Connection) -> bool {
+    journal_schema_version(conn).is_some_and(|v| v >= 6)
 }
 
 fn load_task_record(
@@ -6205,7 +6622,8 @@ fn load_task_record(
     tracker_id: &str,
     task_id: &str,
 ) -> Result<Option<JournalTaskRecord>, JournalError> {
-    let sql = if journal_has_routing_columns(conn) {
+    let has_v6 = journal_has_fallback_transfer_table(conn);
+    let sql = if has_v6 {
         "SELECT tracker_id, task_id, state, journal_revision, current_generation,
                 claimed_generation, tracker_revision_at_claim, base_commit, worktree_path,
                 worktree_identity, workflow_digest, cumulative_attempts, task_turns_used,
@@ -6220,7 +6638,28 @@ fn load_task_record(
                 edit_workspace_key, pending_request_json, approval_grant_json, learn_state_json,
                 pinned_route_json,
                 (SELECT status_json FROM journal_route_statuses
+                 WHERE tracker_id = journal_tasks.tracker_id AND task_id = journal_tasks.task_id),
+                (SELECT pending_transfer_json FROM journal_fallback_transfers
                  WHERE tracker_id = journal_tasks.tracker_id AND task_id = journal_tasks.task_id)
+         FROM journal_tasks
+         WHERE tracker_id = ?1 AND task_id = ?2"
+    } else if journal_has_routing_columns(conn) {
+        "SELECT tracker_id, task_id, state, journal_revision, current_generation,
+                claimed_generation, tracker_revision_at_claim, base_commit, worktree_path,
+                worktree_identity, workflow_digest, cumulative_attempts, task_turns_used,
+                extra_turns_allowance, active_execution_ms, extra_seconds_allowance,
+                extra_tokens_allowance, failure_count, operator_retry_budget, retry_due_at,
+                retry_reason, retry_is_recheck, block_reason, fenced, controller_feedback,
+                verified_content_digest, evidence_path, session_id, thread_id, turn_id,
+                known_input_tokens, known_output_tokens, known_total_tokens,
+                has_unknown_usage, usage_reset_anomaly, last_activity_at, updated_at,
+                active_hook, active_hook_generation, interrupted_hook, cleanup_state, cleanup_reason,
+                effective_mode, task_mode_override, pending_mode, owner, parent_task_id,
+                edit_workspace_key, pending_request_json, approval_grant_json, learn_state_json,
+                pinned_route_json,
+                (SELECT status_json FROM journal_route_statuses
+                 WHERE tracker_id = journal_tasks.tracker_id AND task_id = journal_tasks.task_id),
+                NULL
          FROM journal_tasks
          WHERE tracker_id = ?1 AND task_id = ?2"
     } else {
@@ -6236,7 +6675,7 @@ fn load_task_record(
                 active_hook, active_hook_generation, interrupted_hook, cleanup_state, cleanup_reason,
                 effective_mode, task_mode_override, pending_mode, owner, parent_task_id,
                 edit_workspace_key, pending_request_json, approval_grant_json, learn_state_json,
-                NULL, NULL
+                NULL, NULL, NULL
          FROM journal_tasks
          WHERE tracker_id = ?1 AND task_id = ?2"
     };
@@ -6253,7 +6692,8 @@ fn load_all_task_records(
     conn: &rusqlite::Connection,
     tracker_id: &str,
 ) -> Result<Vec<JournalTaskRecord>, JournalError> {
-    let sql = if journal_has_routing_columns(conn) {
+    let has_v6 = journal_has_fallback_transfer_table(conn);
+    let sql = if has_v6 {
         "SELECT tracker_id, task_id, state, journal_revision, current_generation,
                 claimed_generation, tracker_revision_at_claim, base_commit, worktree_path,
                 worktree_identity, workflow_digest, cumulative_attempts, task_turns_used,
@@ -6268,7 +6708,29 @@ fn load_all_task_records(
                 edit_workspace_key, pending_request_json, approval_grant_json, learn_state_json,
                 pinned_route_json,
                 (SELECT status_json FROM journal_route_statuses
+                 WHERE tracker_id = journal_tasks.tracker_id AND task_id = journal_tasks.task_id),
+                (SELECT pending_transfer_json FROM journal_fallback_transfers
                  WHERE tracker_id = journal_tasks.tracker_id AND task_id = journal_tasks.task_id)
+         FROM journal_tasks
+         WHERE tracker_id = ?1
+         ORDER BY task_id ASC"
+    } else if journal_has_routing_columns(conn) {
+        "SELECT tracker_id, task_id, state, journal_revision, current_generation,
+                claimed_generation, tracker_revision_at_claim, base_commit, worktree_path,
+                worktree_identity, workflow_digest, cumulative_attempts, task_turns_used,
+                extra_turns_allowance, active_execution_ms, extra_seconds_allowance,
+                extra_tokens_allowance, failure_count, operator_retry_budget, retry_due_at,
+                retry_reason, retry_is_recheck, block_reason, fenced, controller_feedback,
+                verified_content_digest, evidence_path, session_id, thread_id, turn_id,
+                known_input_tokens, known_output_tokens, known_total_tokens,
+                has_unknown_usage, usage_reset_anomaly, last_activity_at, updated_at,
+                active_hook, active_hook_generation, interrupted_hook, cleanup_state, cleanup_reason,
+                effective_mode, task_mode_override, pending_mode, owner, parent_task_id,
+                edit_workspace_key, pending_request_json, approval_grant_json, learn_state_json,
+                pinned_route_json,
+                (SELECT status_json FROM journal_route_statuses
+                 WHERE tracker_id = journal_tasks.tracker_id AND task_id = journal_tasks.task_id),
+                NULL
          FROM journal_tasks
          WHERE tracker_id = ?1
          ORDER BY task_id ASC"
@@ -6285,7 +6747,7 @@ fn load_all_task_records(
                 active_hook, active_hook_generation, interrupted_hook, cleanup_state, cleanup_reason,
                 effective_mode, task_mode_override, pending_mode, owner, parent_task_id,
                 edit_workspace_key, pending_request_json, approval_grant_json, learn_state_json,
-                NULL, NULL
+                NULL, NULL, NULL
          FROM journal_tasks
          WHERE tracker_id = ?1
          ORDER BY task_id ASC"
@@ -6557,6 +7019,13 @@ fn parse_task_row(
             .get::<_, Option<String>>(52)?
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok()),
+        pending_fallback_transfer: row
+            .get::<_, Option<String>>(53)?
+            .map(|json| {
+                serde_json::from_str(&json)
+                    .map_err(|error| invalid_column(53, rusqlite::types::Type::Text, error))
+            })
+            .transpose()?,
     }))
 }
 
@@ -6839,4 +7308,16 @@ CREATE TABLE IF NOT EXISTS journal_fallback_decisions (
 
 CREATE INDEX IF NOT EXISTS idx_journal_fallback_decisions_task
     ON journal_fallback_decisions(task_id, id);
+"#;
+
+const JOURNAL_SCHEMA_V6: &str = r#"
+CREATE TABLE IF NOT EXISTS journal_fallback_transfers (
+    tracker_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    pending_transfer_json TEXT,
+    failed_providers_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (tracker_id, task_id),
+    FOREIGN KEY (tracker_id, task_id) REFERENCES journal_tasks(tracker_id, task_id) ON DELETE CASCADE
+);
 "#;

@@ -133,6 +133,37 @@ pub struct ExcludedCandidate {
     pub quota_group: Option<QuotaGroupId>,
 }
 
+/// Durable, teardown-confirmed fallback transfer awaiting dispatch to an authorized alternative.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingFallbackTransfer {
+    /// Original primary route that was pinned before fallback began.
+    pub primary_route: ResolvedRoute,
+    /// Provider route that failed on `failed_generation`.
+    pub failed_route: ResolvedRoute,
+    /// Generation whose teardown was confirmed before authorizing transfer.
+    pub failed_generation: u64,
+    /// Classified failure trigger permitting this fallback transfer.
+    pub trigger_class: FailureClass,
+    /// Bounded, redacted reason for the failure trigger.
+    pub trigger_reason: String,
+    /// Providers that have already failed during this unresolved fallback chain.
+    #[serde(default)]
+    pub failed_providers: Vec<ExcludedCandidate>,
+    /// Cumulative attempts already executed before this transfer.
+    pub prior_attempts: u32,
+    /// Timestamp when this teardown-confirmed transfer was recorded.
+    pub recorded_at: DateTime<Utc>,
+}
+
+pub(crate) const fn route_ineligible_kind_for_failure(class: FailureClass) -> RouteIneligibleKind {
+    match class {
+        FailureClass::RateLimited => RouteIneligibleKind::RateLimited,
+        FailureClass::Authentication => RouteIneligibleKind::AuthenticationFailed,
+        FailureClass::Unsupported => RouteIneligibleKind::MissingCapability,
+        FailureClass::Transient | FailureClass::Permanent => RouteIneligibleKind::Unavailable,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FallbackDecision {
     pub task_id: TaskId,

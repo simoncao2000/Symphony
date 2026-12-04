@@ -14,6 +14,7 @@ pub mod interaction;
 pub mod journal;
 pub mod policy;
 pub mod prompt;
+pub mod redaction;
 pub mod reload;
 pub mod routing;
 pub mod scheduler;
@@ -23,10 +24,11 @@ pub mod workflow;
 pub mod worktree;
 
 pub use agent::{
-    AdapterBuildContext, AdapterRegistry, Agent, AgentError, AgentFactory, FinalResult,
-    FinalResultStatus, ProgressEvent, RunContext, Session, SessionEvent, TeardownReceipt,
-    ThreadUsage, TurnInput, TurnOutcome, UsageCoverage, UsageSnapshot, WorkerCommand, WorkerEvent,
-    WorkerEventEnvelope, WorkerLaunch, WorkerSpawner,
+    AdapterBuildContext, AdapterRegistry, Agent, AgentError, AgentFactory, FallbackHandoff,
+    FinalResult, FinalResultStatus, MAX_HANDOFF_REASON_BYTES, MAX_HANDOFF_SUMMARY_BYTES,
+    ProgressEvent, RunContext, Session, SessionEvent, TeardownReceipt, ThreadUsage, TurnInput,
+    TurnOutcome, UsageCoverage, UsageSnapshot, WorkerCommand, WorkerEvent, WorkerEventEnvelope,
+    WorkerLaunch, WorkerSpawner,
 };
 pub use cleanup::{CleanupAction, CleanupContext, CleanupReport, reconcile_terminal_worktrees};
 pub use clock::{Clock, SystemClock, TokioAnchoredClock};
@@ -55,13 +57,14 @@ pub use policy::{
     authorize_provider_discovery,
 };
 pub use prompt::{MAX_PROMPT_TEMPLATE_BYTES, PromptError, PromptTemplate};
+pub use redaction::{redact_and_bound, redact_secrets};
 pub use reload::{
     FailClosedReloadAuthorizer, PermissionChange, ReloadAuthorizer, ReloadOutcome,
     WorkflowFileFingerprint, check_permission_expansion,
 };
 pub use routing::{
-    ExcludedCandidate, FallbackDecision, ResolvedRoute, RouteCheckOutcome, RouteIneligibleKind,
-    RouteMatchRule, RoutePrecheck, TaskRouteStatus, resolve_task_route,
+    ExcludedCandidate, FallbackDecision, PendingFallbackTransfer, ResolvedRoute, RouteCheckOutcome,
+    RouteIneligibleKind, RouteMatchRule, RoutePrecheck, TaskRouteStatus, resolve_task_route,
 };
 pub use scheduler::{
     ActiveWorkerSummary, Scheduler, SchedulerControl, SchedulerHandle, SchedulerStatus,

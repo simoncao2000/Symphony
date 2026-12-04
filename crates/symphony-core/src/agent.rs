@@ -13,8 +13,10 @@ use crate::interaction::{
     ApprovalGrant, ConsequentialAction, ExecutionMode, LearnState, TaskOwner,
 };
 use crate::policy::{
-    AuthorizedExecution, Availability, NativeSecurity, ProviderCapabilities, ProviderId,
+    AuthorizedExecution, Availability, FailureClass, NativeSecurity, ProviderCapabilities,
+    ProviderId,
 };
+use crate::redaction::redact_and_bound;
 use crate::routing::ResolvedRoute;
 use crate::tracker::{BoxFuture, Task};
 use crate::workflow::{ProviderConfig, Workflow};
@@ -50,6 +52,38 @@ pub enum AgentError {
 
     #[error("permanent task error: {message}")]
     Permanent { message: String },
+}
+
+impl AgentError {
+    /// Exhaustively classifies a provider error into a fallback trigger class.
+    ///
+    /// `TeardownUnconfirmed` returns `None` and must never authorize fallback;
+    /// the scheduler always fences the workspace and enters `Blocked`.
+    pub const fn failure_class(&self) -> Option<FailureClass> {
+        match self {
+            Self::Transient { .. } => Some(FailureClass::Transient),
+            Self::RateLimited { .. } => Some(FailureClass::RateLimited),
+            Self::Authentication { .. } => Some(FailureClass::Authentication),
+            Self::Unsupported { .. } | Self::ProtocolMismatch { .. } => {
+                Some(FailureClass::Unsupported)
+            }
+            Self::Permanent { .. } | Self::PermissionDenied { .. } => Some(FailureClass::Permanent),
+            Self::TeardownUnconfirmed { .. } => None,
+        }
+    }
+
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Transient { message }
+            | Self::RateLimited { message, .. }
+            | Self::Authentication { message }
+            | Self::Unsupported { message }
+            | Self::PermissionDenied { message }
+            | Self::ProtocolMismatch { message }
+            | Self::TeardownUnconfirmed { message }
+            | Self::Permanent { message } => message,
+        }
+    }
 }
 
 /// Validated final-result decision reported by an agent turn via `outputSchema`.
@@ -153,6 +187,63 @@ pub struct TeardownReceipt {
     pub group_disappeared: bool,
     pub receipt_path: PathBuf,
     pub receipt_sha256: Option<String>,
+}
+
+impl TeardownReceipt {
+    /// Returns `true` only when this receipt confirms process-group teardown
+    /// for the exact `(task_id, generation)` attempt.
+    pub fn confirms_generation(&self, task_id: &TaskId, generation: u64) -> bool {
+        self.task_id == *task_id && self.generation == generation && self.group_disappeared
+    }
+}
+
+/// Maximum byte length for a redacted fallback trigger reason included in handoff evidence.
+pub const MAX_HANDOFF_REASON_BYTES: usize = 512;
+
+/// Maximum byte length for the formatted fallback handoff summary passed to a new provider.
+pub const MAX_HANDOFF_SUMMARY_BYTES: usize = 1024;
+
+/// Bounded, redacted handoff evidence supplied to a newly selected fallback provider.
+///
+/// Carries only authorized transition metadata — never prior provider session IDs,
+/// raw transcripts, or credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FallbackHandoff {
+    pub prior_provider: ProviderId,
+    pub trigger_class: FailureClass,
+    pub reason: String,
+    pub prior_attempts: u32,
+    pub prior_generation: u64,
+}
+
+impl FallbackHandoff {
+    pub fn new(
+        prior_provider: ProviderId,
+        trigger_class: FailureClass,
+        reason: &str,
+        prior_attempts: u32,
+        prior_generation: u64,
+    ) -> Self {
+        Self {
+            prior_provider,
+            trigger_class,
+            reason: redact_and_bound(reason, MAX_HANDOFF_REASON_BYTES),
+            prior_attempts,
+            prior_generation,
+        }
+    }
+
+    pub fn format_feedback(&self) -> String {
+        let raw = format!(
+            "Fallback handoff: prior provider `{}` failed with `{}` after {} prior attempt(s) (generation {}): {}. Inspect the existing worktree state and continue the task cleanly from a fresh session.",
+            self.prior_provider,
+            self.trigger_class,
+            self.prior_attempts,
+            self.prior_generation,
+            self.reason,
+        );
+        redact_and_bound(&raw, MAX_HANDOFF_SUMMARY_BYTES)
+    }
 }
 
 /// Lossless control commands sent from the scheduler to an active attempt worker.
@@ -347,6 +438,8 @@ pub struct WorkerLaunch {
     pub resolved_route: ResolvedRoute,
     /// Optional pre-dispatch verified `AuthorizedExecution` from `RoutePrecheck` (Phase 4A).
     pub prechecked_execution: Option<AuthorizedExecution>,
+    /// Bounded, redacted handoff summary when this attempt follows a teardown-confirmed fallback (Phase 5B).
+    pub fallback_handoff: Option<FallbackHandoff>,
 }
 
 /// Pluggable worker launcher used by the scheduler actor.
