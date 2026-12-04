@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::time::SystemTime;
@@ -6,8 +7,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::domain::WorkflowDigest;
+use crate::interaction::ExecutionMode;
+use crate::policy::ProviderId;
 use crate::tracker::BoxFuture;
-use crate::workflow::WorkflowConfig;
+use crate::workflow::{ProviderConfig, WorkflowConfig};
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -38,44 +41,97 @@ impl PermissionChange {
 ///
 /// Any expansion requires explicit re-authorization before the candidate can be dispatched.
 /// Narrowing (e.g., removing a hook, shortening hook timeout) or non-permission scheduling
-/// changes (polling interval, concurrency limits, turn limits, retry backoff, prompt body,
+/// changes (polling interval, global concurrency, turn limits, retry backoff, prompt body,
 /// required labels) do not expand permissions.
 pub fn check_permission_expansion(old: &WorkflowConfig, new: &WorkflowConfig) -> PermissionChange {
-    let mut reasons = Vec::new();
+    let (reasons, _) = permission_expansion(old, new);
+    if reasons.is_empty() {
+        PermissionChange::UnchangedOrNarrowed
+    } else {
+        PermissionChange::Expanded { reasons }
+    }
+}
 
-    if old.codex.profile != new.codex.profile {
+/// Authorized providers whose dispatch surface expands in the candidate.
+pub fn reload_providers_to_check(
+    old: &WorkflowConfig,
+    new: &WorkflowConfig,
+) -> BTreeSet<ProviderId> {
+    let (_, providers) = permission_expansion(old, new);
+    providers
+}
+
+fn permission_expansion(
+    old: &WorkflowConfig,
+    new: &WorkflowConfig,
+) -> (Vec<String>, BTreeSet<ProviderId>) {
+    let mut reasons = Vec::new();
+    let mut providers = BTreeSet::new();
+
+    // Phase 4A: adding or changing default provider or category routes expands dispatch surface.
+    let old_default = old.effective_default_provider();
+    let new_default = new.effective_default_provider();
+    if old_default != new_default
+        && let Some(provider) = &new_default
+    {
         reasons.push(format!(
-            "codex.profile changed from `{}` to `{}`",
-            old.codex.profile, new.codex.profile
+            "routing.default_provider changed from `{}` to `{provider}`",
+            old_default.as_ref().map_or("<none>", |p| p.as_str()),
         ));
+        providers.insert(provider.clone());
     }
-    if old.codex.approval_policy != new.codex.approval_policy {
-        reasons.push(format!(
-            "codex.approval_policy changed from `{}` to `{}`",
-            old.codex.approval_policy, new.codex.approval_policy
-        ));
+
+    for (category, new_provider) in &new.routing.categories {
+        let before = reasons.len();
+        match old.routing.categories.get(category) {
+            None => reasons.push(format!(
+                "routing.categories.{category} added route to `{new_provider}`"
+            )),
+            Some(old_provider) if old_provider != new_provider => reasons.push(format!(
+                "routing.categories.{category} changed from `{old_provider}` to `{new_provider}`"
+            )),
+            _ => {}
+        }
+        if reasons.len() > before {
+            providers.insert(new_provider.clone());
+        }
     }
-    if old.codex.account_class != new.codex.account_class {
-        reasons.push(format!(
-            "codex.account_class changed from `{}` to `{}`",
-            old.codex.account_class, new.codex.account_class
-        ));
+    if let Some(default) = &new_default {
+        for (category, old_provider) in &old.routing.categories {
+            if old_provider != default && !new.routing.categories.contains_key(category) {
+                reasons.push(format!(
+                    "routing.categories.{category} removed, changing provider from `{old_provider}` to `{default}`"
+                ));
+                providers.insert(default.clone());
+            }
+        }
     }
-    if old.codex.model != new.codex.model {
-        reasons.push(format!(
-            "codex.model changed from `{}` to `{}`",
-            old.codex.model, new.codex.model
-        ));
+
+    // Phase 4A: adding a provider or widening any provider's authorization, account, model,
+    // effort, profile, approval policy, command argv, or allowed modes requires re-authorization.
+    for (provider_id, new_cfg) in &new.providers {
+        let before = reasons.len();
+        let prefix = if provider_id.is_codex()
+            && old.uses_legacy_codex_default()
+            && new.uses_legacy_codex_default()
+        {
+            "codex".to_owned()
+        } else {
+            format!("providers.{provider_id}")
+        };
+        match old.providers.get(provider_id) {
+            None => {
+                reasons.push(format!("provider `{provider_id}` added"));
+            }
+            Some(old_cfg) => {
+                check_provider_expansion(&prefix, old_cfg, new_cfg, &mut reasons);
+            }
+        }
+        if reasons.len() > before {
+            providers.insert(provider_id.clone());
+        }
     }
-    if old.codex.effort != new.codex.effort {
-        reasons.push(format!(
-            "codex.effort changed from `{}` to `{}`",
-            old.codex.effort, new.codex.effort
-        ));
-    }
-    if old.codex.command != new.codex.command {
-        reasons.push("codex.command argv changed".to_owned());
-    }
+
     if old.workspace.root != new.workspace.root {
         reasons.push(format!(
             "workspace.root changed from `{}` to `{}`",
@@ -134,6 +190,12 @@ pub fn check_permission_expansion(old: &WorkflowConfig, new: &WorkflowConfig) ->
         reasons.push(format!(
             "interaction.mode relaxed from `{old_mode}` to `{new_mode}`"
         ));
+        providers.extend(
+            new.providers
+                .iter()
+                .filter(|(_, config)| config.allows_mode(new_mode))
+                .map(|(id, _)| id.clone()),
+        );
     }
     if old
         .interaction
@@ -141,13 +203,89 @@ pub fn check_permission_expansion(old: &WorkflowConfig, new: &WorkflowConfig) ->
         .iter()
         .any(|action| !new.interaction.consequential_actions.contains(action))
     {
-        reasons.push("interaction.consequential_actions removed a supervised approval gate".to_owned());
+        reasons.push(
+            "interaction.consequential_actions removed a supervised approval gate".to_owned(),
+        );
     }
 
-    if reasons.is_empty() {
-        PermissionChange::UnchangedOrNarrowed
-    } else {
-        PermissionChange::Expanded { reasons }
+    providers.retain(|id| new.provider(id).is_some_and(|config| config.authorized));
+    (reasons, providers)
+}
+
+fn check_provider_expansion(
+    prefix: &str,
+    old: &ProviderConfig,
+    new: &ProviderConfig,
+    reasons: &mut Vec<String>,
+) {
+    if !old.authorized && new.authorized {
+        reasons.push(format!(
+            "{prefix}.authorized widened from `false` to `true`"
+        ));
+    }
+    if old.profile != new.profile {
+        reasons.push(format!(
+            "{prefix}.profile changed from `{}` to `{}`",
+            old.profile, new.profile
+        ));
+    }
+    if old.approval_policy != new.approval_policy {
+        reasons.push(format!(
+            "{prefix}.approval_policy changed from `{}` to `{}`",
+            old.approval_policy, new.approval_policy
+        ));
+    }
+    if old.account_class != new.account_class {
+        reasons.push(format!(
+            "{prefix}.account_class changed from `{}` to `{}`",
+            old.account_class, new.account_class
+        ));
+    }
+    if old.model != new.model {
+        reasons.push(format!(
+            "{prefix}.model changed from `{}` to `{}`",
+            old.model, new.model
+        ));
+    }
+    if old.effort != new.effort {
+        reasons.push(format!(
+            "{prefix}.effort changed from `{}` to `{}`",
+            old.effort
+                .map_or_else(|| "<none>".to_owned(), |e| e.to_string()),
+            new.effort
+                .map_or_else(|| "<none>".to_owned(), |e| e.to_string()),
+        ));
+    }
+    if old.command != new.command {
+        reasons.push(format!("{prefix}.command argv changed"));
+    }
+    if let Some(old_cap) = old.max_concurrent_agents
+        && new
+            .max_concurrent_agents
+            .is_none_or(|new_cap| new_cap > old_cap)
+    {
+        reasons.push(format!(
+            "{prefix}.max_concurrent_agents widened from {old_cap} to {}",
+            new.max_concurrent_agents
+                .map_or_else(|| "unlimited".to_owned(), |cap| cap.to_string())
+        ));
+    }
+    let all_modes = [
+        ExecutionMode::Auto,
+        ExecutionMode::Supervised,
+        ExecutionMode::Collaborate,
+        ExecutionMode::Learn,
+    ];
+    let newly_allowed: Vec<String> = all_modes
+        .into_iter()
+        .filter(|&m| new.allows_mode(m) && !old.allows_mode(m))
+        .map(|m| m.to_string())
+        .collect();
+    if !newly_allowed.is_empty() {
+        reasons.push(format!(
+            "{prefix}.allowed_modes widened to allow {}",
+            newly_allowed.join(", ")
+        ));
     }
 }
 

@@ -199,7 +199,9 @@ impl FromStr for TaskOwner {
         match s.trim().to_ascii_lowercase().as_str() {
             "agent" => Ok(Self::Agent),
             "human" => Ok(Self::Human),
-            other => Err(format!("unknown owner `{other}`; expected `agent` or `human`")),
+            other => Err(format!(
+                "unknown owner `{other}`; expected `agent` or `human`"
+            )),
         }
     }
 }

@@ -4,6 +4,9 @@
 //! approval, restart persistence, obsolete replay refusal), 3C (Collaborate ownership,
 //! edit-conflict refusal, session messaging capability), and 3D (Learn workflow).
 
+#[path = "support/fixture_route.rs"]
+mod fixture_route;
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -14,9 +17,10 @@ use symphony_core::{
     AgentError, BoxFuture, ClaimRequest, ConsequentialAction, Dispatchability, ExecutionMode,
     InteractionDecision, InteractionRequestKind, InteractionRequestStatus, Journal, JournalError,
     JournalState, LearnStage, ModeChangeTiming, ModeSource, ProgressEvent, ProjectDb, Scheduler,
-    SystemClock, Task, TaskId, TaskOwner, Tracker, TrackerError, TrackerId, TrackerState, Workflow,
-    WorkflowDigest, WorkerCommand, WorkerEvent, WorkerEventEnvelope, WorkerLaunch, WorkerSpawner,
-    admissible_journal_reservation, check_permission_expansion, resolve_effective_mode,
+    SystemClock, Task, TaskId, TaskOwner, Tracker, TrackerError, TrackerId, TrackerState,
+    WorkerCommand, WorkerEvent, WorkerEventEnvelope, WorkerLaunch, WorkerSpawner, Workflow,
+    WorkflowDigest, admissible_journal_reservation, check_permission_expansion,
+    resolve_effective_mode,
 };
 
 // ---------------------------------------------------------------------------
@@ -100,6 +104,7 @@ async fn claim(journal: &Journal, id: &TaskId) -> u64 {
     journal
         .claim_task_atomic(
             ClaimRequest {
+                resolved_route: None,
                 tracker_id: tracker_id(),
                 task_id: id.clone(),
                 expected_tracker_revision: 1,
@@ -203,7 +208,9 @@ fn a_workflow_parses_optional_interaction_frontmatter() {
                 "unexpected rejection reason: {reason}"
             );
         }
-        other => panic!("expected InvalidField for interaction.consequential_actions, got {other:?}"),
+        other => {
+            panic!("expected InvalidField for interaction.consequential_actions, got {other:?}")
+        }
     }
 
     // Unknown fields under `interaction` are rejected by strict parsing.
@@ -225,7 +232,9 @@ fn a_permission_expansion_flags_relaxed_mode_or_removed_gate_and_ignores_narrowi
     match check_permission_expansion(&supervised.config, &auto.config) {
         symphony_core::PermissionChange::Expanded { reasons } => {
             assert!(
-                reasons.iter().any(|reason| reason.contains("interaction.mode relaxed")),
+                reasons
+                    .iter()
+                    .any(|reason| reason.contains("interaction.mode relaxed")),
                 "expected mode relaxation reason, got {reasons:?}"
             );
         }
@@ -273,10 +282,22 @@ async fn a_set_task_mode_is_immediate_when_queued_and_deferred_when_live() {
 
     // Queued (not live): applies immediately and bumps the journal revision.
     let queued_task = task_id("mode-queued");
-    let seeded = initialize(&journal, &queued_task, ExecutionMode::Auto, TaskOwner::Agent, None).await;
+    let seeded = initialize(
+        &journal,
+        &queued_task,
+        ExecutionMode::Auto,
+        TaskOwner::Agent,
+        None,
+    )
+    .await;
     assert_eq!(seeded.state, JournalState::Queued);
     let receipt = journal
-        .set_task_mode(&tracker_id(), &queued_task, ExecutionMode::Supervised, now())
+        .set_task_mode(
+            &tracker_id(),
+            &queued_task,
+            ExecutionMode::Supervised,
+            now(),
+        )
         .await
         .expect("immediate mode change");
     assert_eq!(receipt.takes_effect, ModeChangeTiming::Immediate);
@@ -290,7 +311,14 @@ async fn a_set_task_mode_is_immediate_when_queued_and_deferred_when_live() {
 
     // Live (`Preparing`): queues `pending_mode` for the next safe checkpoint.
     let live_task = task_id("mode-live");
-    initialize(&journal, &live_task, ExecutionMode::Auto, TaskOwner::Agent, None).await;
+    initialize(
+        &journal,
+        &live_task,
+        ExecutionMode::Auto,
+        TaskOwner::Agent,
+        None,
+    )
+    .await;
     let generation = claim(&journal, &live_task).await;
     let live = get(&journal, &live_task).await;
     assert_eq!(live.state, JournalState::Preparing);
@@ -360,7 +388,10 @@ async fn a_checkpoint_tightening_invalidates_stale_approval_grants() {
         .await
         .expect("approve request");
     assert_eq!(approved.state, JournalState::Queued);
-    let grant = approved.approval_grant.clone().expect("approval grant persisted");
+    let grant = approved
+        .approval_grant
+        .clone()
+        .expect("approval grant persisted");
     assert_eq!(grant.action, ConsequentialAction::Edit);
     assert_eq!(grant.approved_at_revision, approved.journal_revision);
 
@@ -409,6 +440,7 @@ async fn a_scheduler_delivers_apply_mode_change_and_promotes_checkpoint() {
         Arc::new(ScriptedTracker::new(vec![task.clone()])),
         journal,
         worker.clone(),
+        std::sync::Arc::new(fixture_route::FixturePrecheck),
         Arc::new(SystemClock),
     );
     let run_task = tokio::spawn(scheduler.run());
@@ -477,7 +509,14 @@ async fn b_approval_is_bound_to_request_and_revision_and_survives_restart() {
     let bound_revision;
     {
         let journal = file_journal(&path);
-        initialize(&journal, &id, ExecutionMode::Supervised, TaskOwner::Agent, None).await;
+        initialize(
+            &journal,
+            &id,
+            ExecutionMode::Supervised,
+            TaskOwner::Agent,
+            None,
+        )
+        .await;
         generation = claim(&journal, &id).await;
         let (awaiting, request) = journal
             .record_interaction_request(
@@ -508,7 +547,10 @@ async fn b_approval_is_bound_to_request_and_revision_and_survives_restart() {
     let journal = file_journal(&path);
     let reopened = get(&journal, &id).await;
     assert_eq!(reopened.state, JournalState::AwaitingHuman);
-    let pending = reopened.pending_request.clone().expect("pending request survives restart");
+    let pending = reopened
+        .pending_request
+        .clone()
+        .expect("pending request survives restart");
     assert_eq!(pending.request_id, request_id);
     assert_eq!(pending.bound_journal_revision, bound_revision);
     assert_eq!(pending.kind, InteractionRequestKind::Approval);
@@ -570,7 +612,10 @@ async fn b_approval_is_bound_to_request_and_revision_and_survives_restart() {
     let after_replay = get(&journal, &id).await;
     assert_eq!(after_replay.state, JournalState::Queued);
     assert_eq!(
-        after_replay.approval_grant.as_ref().map(|g| g.request_id.clone()),
+        after_replay
+            .approval_grant
+            .as_ref()
+            .map(|g| g.request_id.clone()),
         Some(request_id)
     );
 }
@@ -581,7 +626,14 @@ async fn b_rejection_blocks_and_input_answer_feeds_controller_feedback() {
 
     // Rejection moves the task to `Blocked` and clears any grant.
     let rejected_task = task_id("reject-task");
-    initialize(&journal, &rejected_task, ExecutionMode::Supervised, TaskOwner::Agent, None).await;
+    initialize(
+        &journal,
+        &rejected_task,
+        ExecutionMode::Supervised,
+        TaskOwner::Agent,
+        None,
+    )
+    .await;
     let generation = claim(&journal, &rejected_task).await;
     let (_, request) = journal
         .record_interaction_request(
@@ -623,7 +675,14 @@ async fn b_rejection_blocks_and_input_answer_feeds_controller_feedback() {
 
     // Ambiguous requirements surface as an input request; answering requeues with feedback.
     let input_task = task_id("input-task");
-    initialize(&journal, &input_task, ExecutionMode::Supervised, TaskOwner::Agent, None).await;
+    initialize(
+        &journal,
+        &input_task,
+        ExecutionMode::Supervised,
+        TaskOwner::Agent,
+        None,
+    )
+    .await;
     let generation = claim(&journal, &input_task).await;
     let (awaiting, request) = journal
         .record_interaction_request(
@@ -676,6 +735,7 @@ async fn b_worker_approval_event_pauses_and_scheduler_approval_resumes() {
         Arc::new(ScriptedTracker::new(vec![task.clone()])),
         journal,
         worker.clone(),
+        std::sync::Arc::new(fixture_route::FixturePrecheck),
         Arc::new(SystemClock),
     );
     let run_task = tokio::spawn(scheduler.run());
@@ -739,15 +799,32 @@ async fn b_worker_approval_event_pauses_and_scheduler_approval_resumes() {
 async fn c_human_owned_tasks_are_excluded_from_agent_admission() {
     let journal = make_journal();
     let human = task_id("human-owned");
-    let record = initialize(&journal, &human, ExecutionMode::Collaborate, TaskOwner::Human, None).await;
+    let record = initialize(
+        &journal,
+        &human,
+        ExecutionMode::Collaborate,
+        TaskOwner::Human,
+        None,
+    )
+    .await;
     assert_eq!(record.owner, TaskOwner::Human);
     assert_eq!(record.state, JournalState::AwaitingHuman);
     assert_eq!(admissible_journal_reservation(Some(&record), now()), None);
 
     let agent = task_id("agent-owned");
-    let record = initialize(&journal, &agent, ExecutionMode::Collaborate, TaskOwner::Agent, None).await;
+    let record = initialize(
+        &journal,
+        &agent,
+        ExecutionMode::Collaborate,
+        TaskOwner::Agent,
+        None,
+    )
+    .await;
     assert_eq!(record.owner, TaskOwner::Agent);
-    assert_eq!(admissible_journal_reservation(Some(&record), now()), Some(None));
+    assert_eq!(
+        admissible_journal_reservation(Some(&record), now()),
+        Some(None)
+    );
 }
 
 #[tokio::test]
@@ -756,14 +833,24 @@ async fn c_ownership_transfer_and_overlapping_workspace_keys_are_refused() {
 
     // Cannot hand a live task's edit ownership to a human worker.
     let live = task_id("live-owner");
-    initialize(&journal, &live, ExecutionMode::Collaborate, TaskOwner::Agent, None).await;
+    initialize(
+        &journal,
+        &live,
+        ExecutionMode::Collaborate,
+        TaskOwner::Agent,
+        None,
+    )
+    .await;
     claim(&journal, &live).await;
     let conflict = journal
         .set_task_owner(&tracker_id(), &live, TaskOwner::Human, now())
         .await
         .expect_err("live ownership transfer must be refused");
     match conflict {
-        JournalError::OwnershipConflict { task_id: id, reason } => {
+        JournalError::OwnershipConflict {
+            task_id: id,
+            reason,
+        } => {
             assert_eq!(id, live.as_str());
             assert!(reason.contains("worker is active"));
         }
@@ -795,7 +882,10 @@ async fn c_ownership_transfer_and_overlapping_workspace_keys_are_refused() {
         .await
         .expect_err("overlapping edit ownership must be refused");
     match conflict {
-        JournalError::OwnershipConflict { task_id: id, reason } => {
+        JournalError::OwnershipConflict {
+            task_id: id,
+            reason,
+        } => {
             assert_eq!(id, second.as_str());
             assert!(reason.contains("shared-worktree"));
         }
@@ -817,6 +907,7 @@ async fn c_session_messaging_requires_a_capable_active_adapter() {
         Arc::new(ScriptedTracker::new(vec![task.clone()])),
         journal,
         worker.clone(),
+        std::sync::Arc::new(fixture_route::FixturePrecheck),
         Arc::new(SystemClock),
     );
     let run_task = tokio::spawn(scheduler.run());
@@ -875,7 +966,10 @@ async fn d_learn_explanation_persists_and_human_turn_survives_restart() {
                 generation,
                 "Dispatch is owned by scheduler.rs".to_owned(),
                 vec!["crates/symphony-core/src/scheduler.rs".to_owned()],
-                vec!["start at run_tick".to_owned(), "then inspect claim".to_owned()],
+                vec![
+                    "start at run_tick".to_owned(),
+                    "then inspect claim".to_owned(),
+                ],
                 None,
                 now(),
             )
@@ -885,8 +979,14 @@ async fn d_learn_explanation_persists_and_human_turn_survives_restart() {
         assert_eq!(record.owner, TaskOwner::Human);
         let learn = record.learn_state.clone().expect("learn state");
         assert_eq!(learn.stage, LearnStage::AwaitingHumanAttempt);
-        assert_eq!(learn.explanation.as_deref(), Some("Dispatch is owned by scheduler.rs"));
-        assert_eq!(learn.grounded_files, vec!["crates/symphony-core/src/scheduler.rs"]);
+        assert_eq!(
+            learn.explanation.as_deref(),
+            Some("Dispatch is owned by scheduler.rs")
+        );
+        assert_eq!(
+            learn.grounded_files,
+            vec!["crates/symphony-core/src/scheduler.rs"]
+        );
         assert_eq!(learn.hints.len(), 2);
         assert_eq!(learn.hints_revealed, 0);
     }
@@ -896,9 +996,15 @@ async fn d_learn_explanation_persists_and_human_turn_survives_restart() {
     let reopened = get(&journal, &id).await;
     assert_eq!(reopened.state, JournalState::AwaitingHuman);
     assert_eq!(reopened.owner, TaskOwner::Human);
-    let learn = reopened.learn_state.clone().expect("learn state survives restart");
+    let learn = reopened
+        .learn_state
+        .clone()
+        .expect("learn state survives restart");
     assert_eq!(learn.stage, LearnStage::AwaitingHumanAttempt);
-    assert_eq!(learn.explanation.as_deref(), Some("Dispatch is owned by scheduler.rs"));
+    assert_eq!(
+        learn.explanation.as_deref(),
+        Some("Dispatch is owned by scheduler.rs")
+    );
     assert_eq!(learn.grounded_files.len(), 1);
     assert_eq!(learn.hints.len(), 2);
 
@@ -917,7 +1023,10 @@ async fn d_learn_explanation_persists_and_human_turn_survives_restart() {
     assert_eq!(record.learn_state.as_ref().unwrap().hints_revealed, 2);
     assert_eq!(
         record.learn_state.as_ref().unwrap().revealed_hints(),
-        ["start at run_tick".to_owned(), "then inspect claim".to_owned()]
+        [
+            "start at run_tick".to_owned(),
+            "then inspect claim".to_owned()
+        ]
     );
     let (record, exhausted) = journal
         .reveal_learn_hint(&tracker_id(), &id, now())
@@ -942,7 +1051,10 @@ async fn d_learn_explanation_persists_and_human_turn_survives_restart() {
     assert_eq!(submitted.owner, TaskOwner::Human);
     let learn = submitted.learn_state.clone().expect("learn state");
     assert_eq!(learn.stage, LearnStage::Reviewing);
-    assert_eq!(learn.human_attempt_digest.as_deref(), Some("sha256:human-attempt"));
+    assert_eq!(
+        learn.human_attempt_digest.as_deref(),
+        Some("sha256:human-attempt")
+    );
     assert_eq!(
         admissible_journal_reservation(Some(&submitted), now()),
         Some(None),
@@ -973,8 +1085,14 @@ async fn d_learn_explanation_persists_and_human_turn_survives_restart() {
         Some("You learned how admission gates dispatch")
     );
     assert_eq!(learn.human_attempt_preserved, Some(true));
-    assert_eq!(learn.human_attempt_digest.as_deref(), Some("sha256:human-attempt"));
-    assert_eq!(reviewed.verified_content_digest.as_deref(), Some("sha256:reviewed-content"));
+    assert_eq!(
+        learn.human_attempt_digest.as_deref(),
+        Some("sha256:human-attempt")
+    );
+    assert_eq!(
+        reviewed.verified_content_digest.as_deref(),
+        Some("sha256:reviewed-content")
+    );
 }
 
 #[tokio::test]
@@ -1042,6 +1160,8 @@ async fn d_learn_rejects_hints_and_attempts_outside_the_human_turn() {
 
 fn open_task(id: &str) -> Task {
     Task {
+        provider: None,
+        category: None,
         tracker_id: tracker_id(),
         id: task_id(id),
         identifier: id.to_ascii_uppercase(),
@@ -1192,7 +1312,10 @@ impl WorkerSpawner for ScriptedWorker {
         Box::pin(async move {
             tokio::spawn(async move {
                 while let Some(cmd) = cmd_rx.recv().await {
-                    commands.lock().unwrap().push((task_id.clone(), cmd.clone()));
+                    commands
+                        .lock()
+                        .unwrap()
+                        .push((task_id.clone(), cmd.clone()));
                     match cmd {
                         WorkerCommand::Cancel { .. } => {
                             let _ = event_tx

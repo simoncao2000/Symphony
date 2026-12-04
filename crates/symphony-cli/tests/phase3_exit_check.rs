@@ -748,8 +748,12 @@ fn phase3_exit_supervised_restart_obsolete_replay_and_input() {
     );
     let task_id = added["task"]["id"].as_str().unwrap().to_owned();
 
-    let awaiting =
-        wait_for_journal_state(&state_dir, &task_id, "AwaitingHuman", Duration::from_secs(20));
+    let awaiting = wait_for_journal_state(
+        &state_dir,
+        &task_id,
+        "AwaitingHuman",
+        Duration::from_secs(20),
+    );
     let pending = &awaiting["journal"]["pending_request"];
     assert_eq!(pending["kind"], "approval");
     assert_eq!(pending["action"], "edit");
@@ -762,7 +766,9 @@ fn phase3_exit_supervised_restart_obsolete_replay_and_input() {
         .as_u64()
         .expect("bound_journal_revision");
     assert!(
-        pending["plan"].as_str().is_some_and(|p| !p.trim().is_empty()),
+        pending["plan"]
+            .as_str()
+            .is_some_and(|p| !p.trim().is_empty()),
         "expected non-empty plan in pending_request: {pending}"
     );
     let wt_path = PathBuf::from(awaiting["journal"]["worktree_path"].as_str().unwrap());
@@ -977,9 +983,11 @@ fn phase3_exit_mode_switch_running_task_to_more_restrictive() {
     );
     let task_id = added["task"]["id"].as_str().unwrap().to_owned();
 
-    wait_for_file(&control_dir.join("in-turn-1.marker"), Duration::from_secs(15));
-    let running =
-        wait_for_journal_state(&state_dir, &task_id, "Running", Duration::from_secs(15));
+    wait_for_file(
+        &control_dir.join("in-turn-1.marker"),
+        Duration::from_secs(15),
+    );
+    let running = wait_for_journal_state(&state_dir, &task_id, "Running", Duration::from_secs(15));
     assert_eq!(running["journal"]["effective_mode"], "auto");
 
     // Switch running task to more restrictive `supervised` mode.
@@ -999,16 +1007,19 @@ fn phase3_exit_mode_switch_running_task_to_more_restrictive() {
         Duration::from_secs(10),
         "live worker applies supervised checkpoint",
         |v| {
-            v["journal"]["effective_mode"] == "supervised"
-                && v["journal"]["pending_mode"].is_null()
+            v["journal"]["effective_mode"] == "supervised" && v["journal"]["pending_mode"].is_null()
         },
     );
 
     // Release turn 1 -> must pause at safe checkpoint in AwaitingHuman instead of unapproved review!
     fs::write(control_dir.join("release-1.marker"), "go\n").unwrap();
 
-    let paused =
-        wait_for_journal_state(&state_dir, &task_id, "AwaitingHuman", Duration::from_secs(20));
+    let paused = wait_for_journal_state(
+        &state_dir,
+        &task_id,
+        "AwaitingHuman",
+        Duration::from_secs(20),
+    );
     assert_eq!(paused["journal"]["effective_mode"], "supervised");
     assert!(paused["journal"]["pending_mode"].is_null());
     assert_eq!(paused["journal"]["pending_request"]["kind"], "approval");
@@ -1278,8 +1289,12 @@ fn phase3_exit_learn_explanation_hints_restart_and_intact_attempt() {
     );
     let task_id = added["task"]["id"].as_str().unwrap().to_owned();
 
-    let awaiting =
-        wait_for_journal_state(&state_dir, &task_id, "AwaitingHuman", Duration::from_secs(20));
+    let awaiting = wait_for_journal_state(
+        &state_dir,
+        &task_id,
+        "AwaitingHuman",
+        Duration::from_secs(20),
+    );
     assert_eq!(awaiting["journal"]["owner"], "human");
     let learn_state = &awaiting["journal"]["learn_state"];
     assert_eq!(learn_state["stage"], "awaiting_human_attempt");
@@ -1489,8 +1504,12 @@ fn phase3_exit_rogue_agent_edit_blocked_in_supervised_and_learn() {
         );
         let task_id = added["task"]["id"].as_str().unwrap().to_owned();
 
-        let awaiting =
-            wait_for_journal_state(&state_dir, &task_id, "AwaitingHuman", Duration::from_secs(20));
+        let awaiting = wait_for_journal_state(
+            &state_dir,
+            &task_id,
+            "AwaitingHuman",
+            Duration::from_secs(20),
+        );
         let wt_path = PathBuf::from(awaiting["journal"]["worktree_path"].as_str().unwrap());
         fs::write(wt_path.join("human_solution.txt"), "human attempt\n")
             .expect("write human solution");

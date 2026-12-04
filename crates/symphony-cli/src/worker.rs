@@ -5,35 +5,34 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
-use symphony_agents::{
-    AuthorizationError, authorize_discovery,
-    codex::{CodexAgent, record_usage},
-};
+use chrono::Utc;
 use symphony_core::{
-    Agent, AgentError, BoxFuture, ConsequentialAction, DEFAULT_TEARDOWN_GRACE_MS, ExecutionMode,
-    FinalResultStatus, HookExecutionOutcome, HookExecutionRequest, HookKind, Issue, IssueBlocker,
-    Journal, JournalError, LearnStage, ProgressEvent, RunContext, Session, SessionEvent,
-    SupervisorEvent, SupervisorLaunchSpec, SupervisorProcess, Task, TeardownReceipt,
-    TeardownReceiptDocument, Tracker, TurnInput, TurnOutcome, VerificationCommand, WorkerCommand,
-    WorkerEvent, WorkerEventEnvelope, WorkerLaunch, WorkerSpawner, Workflow, WorktreeExecutionLock,
-    WorktreeManager, WorktreeRecord, lock_path_for_task, receipt_path_for_generation,
-    run_supervised_hook, trusted_minimal_env, write_teardown_receipt_durable,
+    AdapterBuildContext, AgentError, BoxFuture, ConsequentialAction, DEFAULT_TEARDOWN_GRACE_MS,
+    ExecutionMode, FinalResultStatus, HookExecutionOutcome, HookExecutionRequest, HookKind, Issue,
+    IssueBlocker, Journal, JournalError, LearnStage, ProfileName, ProgressEvent, RunContext,
+    Session, SessionEvent, SupervisorEvent, SupervisorLaunchSpec, SupervisorProcess, Task,
+    TeardownReceipt, TeardownReceiptDocument, Tracker, TurnInput, TurnOutcome, VerificationCommand,
+    WorkerCommand, WorkerEvent, WorkerEventEnvelope, WorkerLaunch, WorkerSpawner, Workflow,
+    WorktreeExecutionLock, WorktreeManager, WorktreeRecord, lock_path_for_task,
+    receipt_path_for_generation, run_supervised_hook, trusted_minimal_env,
+    write_teardown_receipt_durable,
 };
 use symphony_trackers::LocalTracker;
 use tokio::sync::mpsc;
 
+use crate::adapters::RegistryRoutePrecheck;
 use crate::evidence::{MAX_COMMAND_OUTPUT_BYTES, ReviewRecord, VerificationCommandResult};
 use crate::logging::{MAX_FEEDBACK_BYTES, RotatingLogWriter, redact_and_bound};
 
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(3);
+const OPEN_TIMEOUT: Duration = Duration::from_secs(35);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_VERIFIER_OUTPUT_LINES: usize = 512;
 
 /// Real Phase 1 autonomous worker composing:
 /// - Milestone B (tracker eligibility, SQLite journal, scheduler events)
 /// - Milestone C (detached Git worktrees, execution lock, `symphony __worker-supervisor`, durable teardown receipts)
-/// - Milestone D (`CodexAgent::discover`, `authorize_discovery`, `CodexAgent::open`, `Session`, `record_usage`)
+/// - Milestone D (authorized provider session lifecycle and usage accounting)
 /// - Milestone E (verification suite, review evidence records, redacted rotating logs, turn/time/token budgets)
 #[derive(Clone)]
 pub struct AutonomousWorker {
@@ -46,7 +45,7 @@ pub struct AutonomousWorker {
     tracker: Arc<LocalTracker>,
     journal: Journal,
     logger: Arc<RotatingLogWriter>,
-    auth_file: Option<PathBuf>,
+    adapters: RegistryRoutePrecheck,
     advisory_token_budget: Option<u64>,
 }
 
@@ -62,10 +61,8 @@ impl AutonomousWorker {
         tracker: Arc<LocalTracker>,
         journal: Journal,
         logger: Arc<RotatingLogWriter>,
+        adapters: RegistryRoutePrecheck,
     ) -> Self {
-        let auth_file = env::var_os("SYMPHONY_CODEX_AUTH_FILE")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
         let advisory_token_budget = env::var("SYMPHONY_ADVISORY_TOKEN_BUDGET")
             .ok()
             .and_then(|raw| raw.trim().parse::<u64>().ok())
@@ -80,7 +77,7 @@ impl AutonomousWorker {
             tracker,
             journal,
             logger,
-            auth_file,
+            adapters,
             advisory_token_budget,
         }
     }
@@ -138,21 +135,49 @@ impl AutonomousWorker {
             .clone()
             .unwrap_or_else(|| self.workflow.clone());
 
+        let provider = &launch.resolved_route.provider;
+        let Some(provider_config) = workflow.config.provider(provider) else {
+            self.emit_blocked(
+                &event_tx,
+                &launch,
+                format!("missing pinned provider `{provider}`"),
+                false,
+            )
+            .await;
+            return;
+        };
+        let Some(authorized) = launch.prechecked_execution.clone().filter(|execution| {
+            execution.provider == *provider
+                && execution.model == provider_config.model
+                && execution.account_class == provider_config.account_class
+                && execution.effort == provider_config.effort
+                && execution.profile == provider_config.profile
+                && execution.approval_policy == provider_config.approval_policy
+        }) else {
+            self.emit_blocked(
+                &event_tx,
+                &launch,
+                format!("missing dispatch authorization for pinned provider `{provider}`"),
+                false,
+            )
+            .await;
+            return;
+        };
+
         // 1. Prepare or revalidate detached Git worktree and persist registration BEFORE launch.
         let existing_record = launch
             .worktree_identity
             .as_deref()
             .and_then(|raw| WorktreeRecord::from_identity_string(raw).ok());
 
-        let manager =
-            match WorktreeManager::new(&self.repo_dir, &workflow.config.workspace.root) {
-                Ok(m) => m,
-                Err(err) => {
-                    let reason = format!("worktree manager init failed: {err}");
-                    self.emit_blocked(&event_tx, &launch, reason, false).await;
-                    return;
-                }
-            };
+        let manager = match WorktreeManager::new(&self.repo_dir, &workflow.config.workspace.root) {
+            Ok(m) => m,
+            Err(err) => {
+                let reason = format!("worktree manager init failed: {err}");
+                self.emit_blocked(&event_tx, &launch, reason, false).await;
+                return;
+            }
+        };
 
         let prepared = match manager.prepare_worktree_with_status(
             &task_id,
@@ -205,9 +230,7 @@ impl AutonomousWorker {
         }
 
         // 1a. Workspace lifecycle hook: `after_create` (ONLY when newly created; fatal on failure/timeout).
-        if created_now
-            && let Some(script) = HookKind::AfterCreate.script(&workflow.config.hooks)
-        {
+        if created_now && let Some(script) = HookKind::AfterCreate.script(&workflow.config.hooks) {
             let hook_req = HookExecutionRequest::new(
                 self.supervisor_bin.clone(),
                 self.locks_dir.clone(),
@@ -219,7 +242,7 @@ impl AutonomousWorker {
                 HookKind::AfterCreate,
                 script.to_owned(),
                 workflow.config.hooks.timeout_ms,
-                workflow.config.codex.profile.clone(),
+                ProfileName::required(),
                 workflow.digest.clone(),
             );
             match run_supervised_hook(
@@ -324,7 +347,7 @@ impl AutonomousWorker {
                 HookKind::BeforeRun,
                 script.to_owned(),
                 workflow.config.hooks.timeout_ms,
-                workflow.config.codex.profile.clone(),
+                ProfileName::required(),
                 workflow.digest.clone(),
             );
             match run_supervised_hook(
@@ -458,83 +481,26 @@ impl AutonomousWorker {
             }
         };
 
-        // 3. Build CodexAgent and run discovery + authorization.
-        let agent = match CodexAgent::new(workflow.config.clone(), self.auth_file.clone()) {
-            Ok(a) => a.with_worktree(manager.clone(), record.clone()),
+        // Build the selected adapter with the validated worktree and supervisor paths.
+        let agent = match self.adapters.build_agent(AdapterBuildContext {
+            provider_id: provider.clone(),
+            provider_config: provider_config.clone(),
+            auth_file: None,
+            worktree: Some((manager.clone(), record.clone())),
+        }) {
+            Ok(agent) => agent,
             Err(err) => {
                 let receipt = publish_agent_receipt(
                     &receipt_path,
                     &task_id,
                     generation,
                     &record.worktree_path,
-                    "codex agent init failed",
+                    "provider agent init failed",
                 );
                 drop(agent_lock);
                 self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
                     .await;
                 self.emit_failed(&event_tx, &launch, err, receipt).await;
-                return;
-            }
-        };
-
-        let discovery_res = tokio::select! {
-            biased;
-            cmd = cmd_rx.recv() => {
-                let (was_canceled, was_shutdown) = classify_stop_cmd(cmd);
-                let receipt = publish_agent_receipt(
-                    &receipt_path,
-                    &task_id,
-                    generation,
-                    &record.worktree_path,
-                    "stopped during discovery",
-                );
-                drop(agent_lock);
-                self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
-                    .await;
-                self.emit_teardown(&event_tx, &launch, receipt, was_canceled, was_shutdown).await;
-                return;
-            }
-            res = agent.discover() => res,
-        };
-
-        let availability = match discovery_res {
-            Ok(av) => av,
-            Err(err) => {
-                let receipt = publish_agent_receipt(
-                    &receipt_path,
-                    &task_id,
-                    generation,
-                    &record.worktree_path,
-                    "discovery failed",
-                );
-                drop(agent_lock);
-                self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
-                    .await;
-                self.emit_failed(&event_tx, &launch, err, receipt).await;
-                return;
-            }
-        };
-
-        let authorized = match authorize_discovery(&workflow.config, &availability) {
-            Ok(auth) => auth,
-            Err(auth_err) => {
-                let receipt = publish_agent_receipt(
-                    &receipt_path,
-                    &task_id,
-                    generation,
-                    &record.worktree_path,
-                    "authorization failed",
-                );
-                drop(agent_lock);
-                self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
-                    .await;
-                self.emit_failed(
-                    &event_tx,
-                    &launch,
-                    map_authorization_error(auth_err),
-                    receipt,
-                )
-                .await;
                 return;
             }
         };
@@ -553,7 +519,7 @@ impl AutonomousWorker {
             })
             .await;
 
-        // 4. Open native Codex App Server session.
+        // Open the session under the pinned authorization.
         let mut current_mode = launch.effective_mode;
         let mut pending_mode_tightened = false;
         let learn_stage = launch
@@ -594,10 +560,39 @@ impl AutonomousWorker {
             read_only: is_read_only_stage,
         };
 
+        let open = tokio::time::timeout(OPEN_TIMEOUT.min(launch.remaining_task_timeout), async {
+            if !provider.is_codex() {
+                symphony_core::verify_native_sandbox(
+                    &*agent,
+                    &provider_config.security_policy(),
+                    Some(&record.worktree_path),
+                    is_read_only_stage,
+                )
+                .await?;
+            }
+            agent.open(run_ctx).await
+        });
+        tokio::pin!(open);
         let open_res = tokio::select! {
             biased;
             cmd = cmd_rx.recv() => {
                 let (was_canceled, was_shutdown) = classify_stop_cmd(cmd);
+                match open.await {
+                    Ok(Ok(session)) => {
+                        if !self.close_provider_session(session, &event_tx, &launch).await {
+                            return;
+                        }
+                    }
+                    Ok(Err(AgentError::TeardownUnconfirmed { message })) => {
+                        self.emit_blocked(&event_tx, &launch, message, true).await;
+                        return;
+                    }
+                    Err(_) => {
+                        self.emit_blocked(&event_tx, &launch, "session startup teardown timed out".to_owned(), true).await;
+                        return;
+                    }
+                    Ok(Err(_)) => {}
+                }
                 let receipt = publish_agent_receipt(
                     &receipt_path,
                     &task_id,
@@ -611,11 +606,17 @@ impl AutonomousWorker {
                 self.emit_teardown(&event_tx, &launch, receipt, was_canceled, was_shutdown).await;
                 return;
             }
-            res = agent.open(run_ctx.clone()) => res,
+            res = &mut open => res.unwrap_or_else(|_| Err(AgentError::TeardownUnconfirmed {
+                message: "provider session startup exceeded its teardown deadline".to_owned(),
+            })),
         };
 
         let mut session = match open_res {
             Ok(s) => s,
+            Err(AgentError::TeardownUnconfirmed { message }) => {
+                self.emit_blocked(&event_tx, &launch, message, true).await;
+                return;
+            }
             Err(err) => {
                 let receipt = publish_agent_receipt(
                     &receipt_path,
@@ -633,11 +634,44 @@ impl AutonomousWorker {
         };
 
         let session_id = session.session_id().to_owned();
-        let mut thread_id = session_id.clone();
-
-        // Consume initial ThreadStarted event if queued.
-        if let Some(SessionEvent::ThreadStarted { thread_id: tid }) = session.next_event().await {
-            thread_id = tid;
+        let thread_id = session_id.clone();
+        let first = tokio::time::timeout(
+            CLOSE_TIMEOUT
+                .min(launch.inactivity_timeout)
+                .min(launch.remaining_task_timeout),
+            session.next_event(),
+        )
+        .await;
+        if session.generation() != generation
+            || session_id.is_empty()
+            || !matches!(first, Ok(Some(SessionEvent::ThreadStarted { thread_id })) if thread_id == session_id)
+        {
+            if !self
+                .close_provider_session(session, &event_tx, &launch)
+                .await
+            {
+                return;
+            }
+            let receipt = publish_agent_receipt(
+                &receipt_path,
+                &task_id,
+                generation,
+                &record.worktree_path,
+                "invalid session startup event",
+            );
+            drop(agent_lock);
+            self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+                .await;
+            self.emit_failed(
+                &event_tx,
+                &launch,
+                AgentError::ProtocolMismatch {
+                    message: "provider did not confirm the requested session startup".to_owned(),
+                },
+                receipt,
+            )
+            .await;
+            return;
         }
 
         let _ = event_tx
@@ -659,7 +693,7 @@ impl AutonomousWorker {
             None,
             "info",
             "session_opened",
-            &format!("opened Codex session on thread `{thread_id}`"),
+            &format!("opened {provider} session on thread `{thread_id}`"),
         );
 
         // Render initial prompt strictly via Liquid (never log the rendered prompt!).
@@ -667,7 +701,12 @@ impl AutonomousWorker {
         let initial_prompt = match workflow.render_prompt(&issue, launch.attempt) {
             Ok(p) => p,
             Err(err) => {
-                close_session_bounded(session).await;
+                if !self
+                    .close_provider_session(session, &event_tx, &launch)
+                    .await
+                {
+                    return;
+                }
                 let receipt = publish_agent_receipt(
                     &receipt_path,
                     &task_id,
@@ -727,7 +766,12 @@ impl AutonomousWorker {
         'turn_loop: loop {
             // Check task-wide turn and wall-time allowances BEFORE reserving a turn.
             if remaining_task_turns == 0 {
-                close_session_bounded(session).await;
+                if !self
+                    .close_provider_session(session, &event_tx, &launch)
+                    .await
+                {
+                    return;
+                }
                 let receipt = publish_agent_receipt(
                     &receipt_path,
                     &task_id,
@@ -749,7 +793,12 @@ impl AutonomousWorker {
             }
 
             if started_at.elapsed() >= launch.remaining_task_timeout {
-                close_session_bounded(session).await;
+                if !self
+                    .close_provider_session(session, &event_tx, &launch)
+                    .await
+                {
+                    return;
+                }
                 let receipt = publish_agent_receipt(
                     &receipt_path,
                     &task_id,
@@ -787,7 +836,12 @@ impl AutonomousWorker {
             {
                 Ok(_) => {}
                 Err(JournalError::BudgetExhausted { reason, .. }) => {
-                    close_session_bounded(session).await;
+                    if !self
+                        .close_provider_session(session, &event_tx, &launch)
+                        .await
+                    {
+                        return;
+                    }
                     let receipt = publish_agent_receipt(
                         &receipt_path,
                         &task_id,
@@ -803,7 +857,12 @@ impl AutonomousWorker {
                     return;
                 }
                 Err(err) => {
-                    close_session_bounded(session).await;
+                    if !self
+                        .close_provider_session(session, &event_tx, &launch)
+                        .await
+                    {
+                        return;
+                    }
                     let receipt = publish_agent_receipt(
                         &receipt_path,
                         &task_id,
@@ -834,7 +893,9 @@ impl AutonomousWorker {
                 biased;
                 cmd = cmd_rx.recv() => {
                     let (was_canceled, was_shutdown) = classify_stop_cmd(cmd);
-                    close_session_bounded(session).await;
+                    if !self.close_provider_session(session, &event_tx, &launch).await {
+                        return;
+                    }
                     let receipt = publish_agent_receipt(
                         &receipt_path,
                         &task_id,
@@ -854,7 +915,12 @@ impl AutonomousWorker {
             let turn_id = match turn_start_res {
                 Ok(id) => id,
                 Err(err) => {
-                    close_session_bounded(session).await;
+                    if !self
+                        .close_provider_session(session, &event_tx, &launch)
+                        .await
+                    {
+                        return;
+                    }
                     let receipt = publish_agent_receipt(
                         &receipt_path,
                         &task_id,
@@ -970,7 +1036,9 @@ impl AutonomousWorker {
                             other => {
                                 let (was_canceled, was_shutdown) = classify_stop_cmd(other);
                                 let _ = tokio::time::timeout(INTERRUPT_TIMEOUT, session.interrupt()).await;
-                                close_session_bounded(session).await;
+                                if !self.close_provider_session(session, &event_tx, &launch).await {
+                                    return;
+                                }
                                 let receipt = publish_agent_receipt(
                                     &receipt_path,
                                     &task_id,
@@ -1000,7 +1068,9 @@ impl AutonomousWorker {
 
                     () = &mut task_sleep => {
                         let _ = tokio::time::timeout(INTERRUPT_TIMEOUT, session.interrupt()).await;
-                        close_session_bounded(session).await;
+                        if !self.close_provider_session(session, &event_tx, &launch).await {
+                            return;
+                        }
                         let receipt = publish_agent_receipt(
                             &receipt_path,
                             &task_id,
@@ -1022,7 +1092,9 @@ impl AutonomousWorker {
 
                     () = &mut stall_sleep => {
                         let _ = tokio::time::timeout(INTERRUPT_TIMEOUT, session.interrupt()).await;
-                        close_session_bounded(session).await;
+                        if !self.close_provider_session(session, &event_tx, &launch).await {
+                            return;
+                        }
                         let receipt = publish_agent_receipt(
                             &receipt_path,
                             &task_id,
@@ -1055,7 +1127,9 @@ impl AutonomousWorker {
 
                     maybe_ev = session.next_event() => {
                         let Some(ev) = maybe_ev else {
-                            close_session_bounded(session).await;
+                            if !self.close_provider_session(session, &event_tx, &launch).await {
+                                return;
+                            }
                             let receipt = publish_agent_receipt(
                                 &receipt_path,
                                 &task_id,
@@ -1070,7 +1144,7 @@ impl AutonomousWorker {
                                 &event_tx,
                                 &launch,
                                 AgentError::Transient {
-                                    message: "Codex session ended before turn completion".to_owned(),
+                                    message: "provider session ended before turn completion".to_owned(),
                                 },
                                 receipt,
                             ).await;
@@ -1116,14 +1190,17 @@ impl AutonomousWorker {
                                     message: redact_and_bound(&format!("{tool}: {detail}"), 256),
                                 });
                             }
-                            SessionEvent::UsageUpdated { .. } => {
-                                if let Ok(Some(coverage)) =
-                                    record_usage(&self.journal, &run_ctx, &ev, Utc::now()).await
+                            SessionEvent::UsageUpdated { thread_id, snapshot } => {
+                                if let Ok(coverage) = self.journal.record_thread_usage(
+                                    &tracker_id, &task_id, &thread_id, snapshot, Utc::now(),
+                                ).await
                                     && let Some(limit) = effective_token_budget
                                     && coverage.known_total_tokens > limit
                                 {
                                     let _ = tokio::time::timeout(INTERRUPT_TIMEOUT, session.interrupt()).await;
-                                    close_session_bounded(session).await;
+                                    if !self.close_provider_session(session, &event_tx, &launch).await {
+                                        return;
+                                    }
                                     let reason = format!(
                                         "advisory token budget exhausted ({}/{limit} tokens)",
                                         coverage.known_total_tokens
@@ -1157,7 +1234,9 @@ impl AutonomousWorker {
                             }
                             SessionEvent::InputRequested { detail, .. } => {
                                 let clean = redact_and_bound(&detail, 512);
-                                close_session_bounded(session).await;
+                                if !self.close_provider_session(session, &event_tx, &launch).await {
+                                    return;
+                                }
                                 let receipt = publish_agent_receipt(
                                     &receipt_path,
                                     &task_id,
@@ -1198,7 +1277,9 @@ impl AutonomousWorker {
                                     "operator_block",
                                     &clean,
                                 );
-                                close_session_bounded(session).await;
+                                if !self.close_provider_session(session, &event_tx, &launch).await {
+                                    return;
+                                }
                                 let receipt = publish_agent_receipt(
                                     &receipt_path,
                                     &task_id,
@@ -1231,7 +1312,9 @@ impl AutonomousWorker {
                                 return;
                             }
                             SessionEvent::TransportFailed { error } => {
-                                close_session_bounded(session).await;
+                                if !self.close_provider_session(session, &event_tx, &launch).await {
+                                    return;
+                                }
                                 let receipt = publish_agent_receipt(
                                     &receipt_path,
                                     &task_id,
@@ -1278,7 +1361,9 @@ impl AutonomousWorker {
                                         // Phase 3D: Learn mode stages (codebase-grounded explanation + hints before solution,
                                         // then read-only review + shared verification leaving human attempt intact).
                                         if current_mode == ExecutionMode::Learn {
-                                            close_session_bounded(session).await;
+                                            if !self.close_provider_session(session, &event_tx, &launch).await {
+                                                return;
+                                            }
                                             let post_turn_digest = manager
                                                 .inspect_worktree(&record)
                                                 .ok()
@@ -1551,7 +1636,9 @@ impl AutonomousWorker {
                                                         && g.action == ConsequentialAction::Edit
                                                 });
                                             if !has_valid_grant {
-                                                close_session_bounded(session).await;
+                                                if !self.close_provider_session(session, &event_tx, &launch).await {
+                                                    return;
+                                                }
                                                 let post_turn_digest = manager
                                                     .inspect_worktree(&record)
                                                     .ok()
@@ -1615,7 +1702,9 @@ impl AutonomousWorker {
 
                                         match final_result.status {
                                             FinalResultStatus::Blocked => {
-                                                close_session_bounded(session).await;
+                                                if !self.close_provider_session(session, &event_tx, &launch).await {
+                                                    return;
+                                                }
                                                 let _ = publish_agent_receipt(
                                                     &receipt_path,
                                                     &task_id,
@@ -1636,7 +1725,9 @@ impl AutonomousWorker {
                                                 // SPEC: If both session limit and task allowance expire together,
                                                 // the task allowance wins!
                                                 if remaining_task_turns == 0 {
-                                                    close_session_bounded(session).await;
+                                                    if !self.close_provider_session(session, &event_tx, &launch).await {
+                                                        return;
+                                                    }
                                                     let reason = format!(
                                                         "task turn allowance exhausted ({} turns)",
                                                         workflow.config.agent.max_task_turns
@@ -1658,7 +1749,9 @@ impl AutonomousWorker {
                                                 // Session turn limit reached while task allowance remains:
                                                 // clean teardown -> 1s RetryWait continuation recheck (0 failure retries).
                                                 if session_turns_used >= launch.session_max_turns {
-                                                    close_session_bounded(session).await;
+                                                    if !self.close_provider_session(session, &event_tx, &launch).await {
+                                                        return;
+                                                    }
                                                     let _ = publish_agent_receipt(
                                                         &receipt_path,
                                                         &task_id,
@@ -1689,7 +1782,9 @@ impl AutonomousWorker {
                                                             && t.dispatchability.is_eligible()
                                                     });
                                                     if !still_eligible {
-                                                        close_session_bounded(session).await;
+                                                        if !self.close_provider_session(session, &event_tx, &launch).await {
+                                                            return;
+                                                        }
                                                         let receipt = publish_agent_receipt(
                                                             &receipt_path,
                                                             &task_id,
@@ -1719,7 +1814,9 @@ impl AutonomousWorker {
                                         }
                                     }
                                     TurnOutcome::Failed { error } => {
-                                        close_session_bounded(session).await;
+                                        if !self.close_provider_session(session, &event_tx, &launch).await {
+                                            return;
+                                        }
                                         let receipt = publish_agent_receipt(
                                             &receipt_path,
                                             &task_id,
@@ -1734,7 +1831,9 @@ impl AutonomousWorker {
                                         return;
                                     }
                                     TurnOutcome::Interrupted { reason } => {
-                                        close_session_bounded(session).await;
+                                        if !self.close_provider_session(session, &event_tx, &launch).await {
+                                            return;
+                                        }
                                         let receipt = publish_agent_receipt(
                                             &receipt_path,
                                             &task_id,
@@ -1759,7 +1858,12 @@ impl AutonomousWorker {
         // 6. ReadyForReview: close agent session, confirm process stopped, release agent lock,
         // run `after_run` hook best-effort (per §9.4), then enter `Verifying` and run configured
         // verification commands under `symphony __worker-supervisor`.
-        close_session_bounded(session).await;
+        if !self
+            .close_provider_session(session, &event_tx, &launch)
+            .await
+        {
+            return;
+        }
         let agent_receipt = publish_agent_receipt(
             &receipt_path,
             &task_id,
@@ -1950,7 +2054,7 @@ impl AutonomousWorker {
             HookKind::AfterRun,
             script.to_owned(),
             workflow.config.hooks.timeout_ms,
-            workflow.config.codex.profile.clone(),
+            ProfileName::required(),
             workflow.digest.clone(),
         );
         match run_supervised_hook(manager, &self.journal, hook_req, None, Utc::now()).await {
@@ -2006,7 +2110,10 @@ impl AutonomousWorker {
                     None,
                     "warn",
                     "hook_after_run_lock_contended",
-                    &format!("after_run hook skipped due to lock contention at `{}`", lock_path.display()),
+                    &format!(
+                        "after_run hook skipped due to lock contention at `{}`",
+                        lock_path.display()
+                    ),
                 );
             }
             HookExecutionOutcome::Error(err) => {
@@ -2037,6 +2144,21 @@ impl AutonomousWorker {
             .flatten()
             .map_or(0, |r| r.extra_tokens_allowance);
         Some(base.saturating_add(extra))
+    }
+
+    async fn close_provider_session(
+        &self,
+        session: Box<dyn Session>,
+        event_tx: &mpsc::Sender<WorkerEventEnvelope>,
+        launch: &WorkerLaunch,
+    ) -> bool {
+        let reason = match tokio::time::timeout(CLOSE_TIMEOUT, session.close()).await {
+            Ok(Ok(())) => return true,
+            Ok(Err(error)) => format!("could not confirm provider teardown: {error}"),
+            Err(_) => "provider teardown timed out".to_owned(),
+        };
+        self.emit_blocked(event_tx, launch, reason, true).await;
+        false
     }
 
     async fn emit_blocked(
@@ -2389,10 +2511,6 @@ pub fn format_verification_feedback(failed: &VerificationCommandResult) -> Strin
     redact_and_bound(&raw, MAX_FEEDBACK_BYTES)
 }
 
-async fn close_session_bounded(session: Box<dyn Session>) {
-    let _ = tokio::time::timeout(CLOSE_TIMEOUT, session.close()).await;
-}
-
 fn publish_agent_receipt(
     receipt_path: &Path,
     task_id: &symphony_core::TaskId,
@@ -2543,29 +2661,6 @@ fn issue_from_task(task: &Task) -> Issue {
     }
 }
 
-fn map_authorization_error(error: AuthorizationError) -> AgentError {
-    let message = error.to_string();
-    match error {
-        AuthorizationError::AccountUnavailable { .. }
-        | AuthorizationError::UnauthorizedAccountClass { .. } => {
-            AgentError::Authentication { message }
-        }
-        AuthorizationError::RateLimited { reset_at } => AgentError::RateLimited {
-            reset_at: DateTime::parse_from_rfc3339(&reset_at)
-                .ok()
-                .map(|time| time.to_utc()),
-            message,
-        },
-        AuthorizationError::ProfileBroader { .. }
-        | AuthorizationError::ProfileMismatch { .. }
-        | AuthorizationError::ApprovalPolicyMismatch { .. }
-        | AuthorizationError::ProfileConfinementIncomplete { .. } => {
-            AgentError::PermissionDenied { message }
-        }
-        _ => AgentError::Unsupported { message },
-    }
-}
-
 fn redact_agent_error(error: AgentError) -> AgentError {
     match error {
         AgentError::Transient { message } => AgentError::Transient {
@@ -2585,6 +2680,9 @@ fn redact_agent_error(error: AgentError) -> AgentError {
             message: redact_and_bound(&message, 1024),
         },
         AgentError::ProtocolMismatch { message } => AgentError::ProtocolMismatch {
+            message: redact_and_bound(&message, 1024),
+        },
+        AgentError::TeardownUnconfirmed { message } => AgentError::TeardownUnconfirmed {
             message: redact_and_bound(&message, 1024),
         },
         AgentError::Permanent { message } => AgentError::Permanent {

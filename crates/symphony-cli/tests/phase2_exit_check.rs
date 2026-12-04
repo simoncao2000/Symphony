@@ -375,10 +375,15 @@ fn phase2_exit_check_two_tasks_hooks_reload_and_cleanup_after_restart() {
     // Add Task 1 and wait until it is actively inside turn 1.
     let t1 = run_cli_json(
         &state_dir,
-        &["task", "add", "--id", "p2-t1", "--title", "Task One", "--json"],
+        &[
+            "task", "add", "--id", "p2-t1", "--title", "Task One", "--json",
+        ],
     );
     let t1_id = t1["task"]["id"].as_str().unwrap().to_owned();
-    wait_for_file(&control_dir.join("in-turn-1.marker"), Duration::from_secs(15));
+    wait_for_file(
+        &control_dir.join("in-turn-1.marker"),
+        Duration::from_secs(15),
+    );
 
     // Reload 1: Editor-style atomic rename with INVALID YAML/template candidate.
     atomic_replace(
@@ -389,7 +394,11 @@ fn phase2_exit_check_two_tasks_hooks_reload_and_cleanup_after_restart() {
         &state_dir,
         Duration::from_secs(10),
         "invalid reload error recorded",
-        |v| v["last_reload_error"].as_str().is_some_and(|s| !s.is_empty()),
+        |v| {
+            v["last_reload_error"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        },
     );
     assert_eq!(
         after_invalid["workflow_digest"].as_str(),
@@ -418,7 +427,9 @@ fn phase2_exit_check_two_tasks_hooks_reload_and_cleanup_after_restart() {
             v["pending_reload_authorization"]
                 .as_str()
                 .is_some_and(|s| !s.is_empty())
-                && v["last_reload_error"].as_str().is_some_and(|s| !s.is_empty())
+                && v["last_reload_error"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
         },
     );
     assert_eq!(
@@ -445,7 +456,9 @@ fn phase2_exit_check_two_tasks_hooks_reload_and_cleanup_after_restart() {
         Duration::from_secs(10),
         "valid reload published and errors cleared",
         |v| {
-            v["workflow_digest"].as_str().is_some_and(|d| d != initial_digest)
+            v["workflow_digest"]
+                .as_str()
+                .is_some_and(|d| d != initial_digest)
                 && v["last_reload_error"].is_null()
                 && v["pending_reload_authorization"].is_null()
         },
@@ -458,7 +471,8 @@ fn phase2_exit_check_two_tasks_hooks_reload_and_cleanup_after_restart() {
 
     // Release Task 1 so it completes on its pinned initial workflow_digest!
     fs::write(control_dir.join("release-1.marker"), "go\n").unwrap();
-    let t1_review = wait_for_journal_state(&state_dir, &t1_id, "HumanReview", Duration::from_secs(20));
+    let t1_review =
+        wait_for_journal_state(&state_dir, &t1_id, "HumanReview", Duration::from_secs(20));
     assert_eq!(
         t1_review["journal"]["workflow_digest"].as_str(),
         Some(initial_digest.as_str()),
@@ -555,10 +569,13 @@ fn phase2_exit_check_two_tasks_hooks_reload_and_cleanup_after_restart() {
     // Add Task 2 (dispatched AFTER the valid reload) -> must run with the new workflow_digest and prompt!
     let t2 = run_cli_json(
         &state_dir,
-        &["task", "add", "--id", "p2-t2", "--title", "Task Two", "--json"],
+        &[
+            "task", "add", "--id", "p2-t2", "--title", "Task Two", "--json",
+        ],
     );
     let t2_id = t2["task"]["id"].as_str().unwrap().to_owned();
-    let t2_review = wait_for_journal_state(&state_dir, &t2_id, "HumanReview", Duration::from_secs(20));
+    let t2_review =
+        wait_for_journal_state(&state_dir, &t2_id, "HumanReview", Duration::from_secs(20));
     assert_eq!(
         t2_review["journal"]["workflow_digest"].as_str(),
         Some(reloaded_digest.as_str()),
@@ -594,8 +611,15 @@ fn phase2_exit_check_two_tasks_hooks_reload_and_cleanup_after_restart() {
     assert_eq!(t2_done["journal_state"], "Done");
 
     // Dirty Task 2's worktree after marking Done so startup cleanup must retain it!
-    fs::write(t2_wt.join("dirty_after_done.txt"), "unreviewed manual edit\n").unwrap();
-    assert!(t1_wt.exists(), "Task 1 worktree still on disk until restart cleanup");
+    fs::write(
+        t2_wt.join("dirty_after_done.txt"),
+        "unreviewed manual edit\n",
+    )
+    .unwrap();
+    assert!(
+        t1_wt.exists(),
+        "Task 1 worktree still on disk until restart cleanup"
+    );
     assert!(t2_wt.exists());
 
     // Restart service -> startup cleanup reconciliation runs automatically!
@@ -603,7 +627,10 @@ fn phase2_exit_check_two_tasks_hooks_reload_and_cleanup_after_restart() {
 
     let status_after_restart = run_cli_json(&state_dir, &["status", "--json"]);
     let last_cleanup = &status_after_restart["last_cleanup"];
-    assert!(!last_cleanup.is_null(), "last_cleanup should be populated after restart");
+    assert!(
+        !last_cleanup.is_null(),
+        "last_cleanup should be populated after restart"
+    );
 
     // Task 1: positively owned, reviewed, unchanged -> REMOVED, before_remove ran, evidence preserved!
     assert!(

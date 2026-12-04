@@ -1,8 +1,10 @@
 use std::{collections::VecDeque, io::Cursor, process::Stdio as Pipe, time::Duration};
 
+use nix::sys::signal::{Signal, killpg};
+use nix::unistd::Pid;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use symphony_core::agent::AgentError;
+use symphony_core::{AgentError, GroupProbe, probe_process_group};
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -61,6 +63,7 @@ pub(super) enum Notice {
 
 pub(super) struct Stdio {
     child: Child,
+    process_group: Option<u32>,
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     partial: Vec<u8>,
@@ -82,11 +85,13 @@ impl Stdio {
             .stdin(Pipe::piped())
             .stdout(Pipe::piped())
             .stderr(Pipe::piped())
+            .process_group(0)
             .kill_on_drop(true)
             .spawn()
             .map_err(|error| AgentError::Unsupported {
                 message: format!("could not launch App Server: {error}"),
             })?;
+        let process_group = child.id();
         let mut stderr = child.stderr.take().expect("piped stderr");
         let stderr_task = tokio::spawn(async move {
             let mut tail = VecDeque::with_capacity(STDERR_CAPACITY);
@@ -102,6 +107,7 @@ impl Stdio {
             stdin: child.stdin.take(),
             stdout: BufReader::new(child.stdout.take().expect("piped stdout")),
             child,
+            process_group,
             partial: Vec::new(),
             stderr_task,
             pending: VecDeque::new(),
@@ -294,19 +300,51 @@ impl Stdio {
             )
         })
         .await;
-        if matches!(graceful, Ok(Ok(_))) {
+        if matches!(graceful, Ok(Ok(_))) && self.group_gone() {
+            self.process_group = None;
             return Ok(());
         }
-        match timeout(STOP_TIMEOUT, self.child.kill()).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => Err(retry(format!("App Server reap failed: {error}"))),
-            Err(_) => Err(retry("App Server reap timed out")),
+        self.kill_group();
+        let reaped = timeout(STOP_TIMEOUT, async {
+            self.child.wait().await?;
+            while !self.group_gone() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok::<(), std::io::Error>(())
+        })
+        .await;
+        match reaped {
+            Ok(Ok(())) => {
+                self.process_group = None;
+                Ok(())
+            }
+            Ok(Err(error)) => Err(AgentError::TeardownUnconfirmed {
+                message: format!("App Server reap failed: {error}"),
+            }),
+            Err(_) => Err(AgentError::TeardownUnconfirmed {
+                message: "App Server process group did not exit before the teardown deadline"
+                    .to_owned(),
+            }),
+        }
+    }
+
+    fn group_gone(&self) -> bool {
+        self.process_group
+            .is_some_and(|pgid| probe_process_group(pgid) == GroupProbe::Gone)
+    }
+
+    fn kill_group(&self) {
+        if let Some(pgid) = self.process_group.and_then(|pgid| i32::try_from(pgid).ok())
+            && pgid > 0
+        {
+            let _ = killpg(Pid::from_raw(pgid), Signal::SIGKILL);
         }
     }
 }
 
 impl Drop for Stdio {
     fn drop(&mut self) {
+        self.kill_group();
         self.stderr_task.abort();
     }
 }

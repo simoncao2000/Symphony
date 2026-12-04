@@ -8,6 +8,9 @@ use symphony_core::{
 use symphony_trackers::{CreateTaskInput, LocalTracker};
 use tokio::sync::mpsc;
 
+#[path = "../../symphony-core/tests/support/fixture_route.rs"]
+mod fixture_route;
+
 fn test_workflow_with_labels(required_labels: &[&str]) -> Workflow {
     let labels_yaml = if required_labels.is_empty() {
         "[]".to_owned()
@@ -129,6 +132,8 @@ async fn b1_local_tracker_dependencies_canceled_predecessor_and_cycle_rejection(
     // Create task A, and B depending on A.
     let task_a = tracker
         .add_task(CreateTaskInput {
+            provider: None,
+            category: None,
             idempotency_key: Some("dep-a".to_owned()),
             title: "Task A".to_owned(),
             description: None,
@@ -143,6 +148,8 @@ async fn b1_local_tracker_dependencies_canceled_predecessor_and_cycle_rejection(
 
     let task_b = tracker
         .add_task(CreateTaskInput {
+            provider: None,
+            category: None,
             idempotency_key: Some("dep-b".to_owned()),
             title: "Task B depends on A".to_owned(),
             description: None,
@@ -158,6 +165,8 @@ async fn b1_local_tracker_dependencies_canceled_predecessor_and_cycle_rejection(
     // Missing dependency rejected.
     let missing_err = tracker
         .add_task(CreateTaskInput {
+            provider: None,
+            category: None,
             idempotency_key: None,
             title: "Bad dep".to_owned(),
             description: None,
@@ -188,6 +197,8 @@ async fn b1_local_tracker_dependencies_canceled_predecessor_and_cycle_rejection(
 
     let task_c = tracker
         .add_task(CreateTaskInput {
+            provider: None,
+            category: None,
             idempotency_key: None,
             title: "Task C depends on B".to_owned(),
             description: None,
@@ -211,6 +222,8 @@ async fn b1_local_tracker_dependencies_canceled_predecessor_and_cycle_rejection(
     // Create task D and E depending on D, then cancel D -> E must remain ineligible with visible reason.
     let task_d = tracker
         .add_task(CreateTaskInput {
+            provider: None,
+            category: None,
             idempotency_key: None,
             title: "Task D will be canceled".to_owned(),
             description: None,
@@ -224,6 +237,8 @@ async fn b1_local_tracker_dependencies_canceled_predecessor_and_cycle_rejection(
         .task;
     let task_e = tracker
         .add_task(CreateTaskInput {
+            provider: None,
+            category: None,
             idempotency_key: None,
             title: "Task E depends on canceled D".to_owned(),
             description: None,
@@ -265,6 +280,7 @@ async fn b1_local_tracker_dependencies_canceled_predecessor_and_cycle_rejection(
         tracker.clone(),
         journal.clone(),
         worker.clone(),
+        std::sync::Arc::new(fixture_route::FixturePrecheck),
         clock,
     );
     let sched_task = tokio::spawn(scheduler.run());
@@ -342,6 +358,8 @@ async fn local_tracker_idempotency_priority_and_invalid_transitions() {
     // Keyed add + identical replay + conflicting replay.
     let first = tracker
         .add_task(CreateTaskInput {
+            provider: None,
+            category: None,
             idempotency_key: Some("k-1".to_owned()),
             title: "Build scheduler".to_owned(),
             description: Some("Deterministic queue".to_owned()),
@@ -357,6 +375,8 @@ async fn local_tracker_idempotency_priority_and_invalid_transitions() {
 
     let replay = tracker
         .add_task(CreateTaskInput {
+            provider: None,
+            category: None,
             idempotency_key: Some("k-1".to_owned()),
             title: "Build scheduler".to_owned(),
             description: Some("Deterministic queue".to_owned()),
@@ -373,6 +393,8 @@ async fn local_tracker_idempotency_priority_and_invalid_transitions() {
 
     let conflict = tracker
         .add_task(CreateTaskInput {
+            provider: None,
+            category: None,
             idempotency_key: Some("k-1".to_owned()),
             title: "Different title".to_owned(),
             description: Some("Deterministic queue".to_owned()),
@@ -388,6 +410,8 @@ async fn local_tracker_idempotency_priority_and_invalid_transitions() {
     // Unkeyed adds create distinct tasks.
     let u1 = tracker
         .add_task(CreateTaskInput {
+            provider: None,
+            category: None,
             idempotency_key: None,
             title: "Same title".to_owned(),
             description: None,
@@ -400,6 +424,8 @@ async fn local_tracker_idempotency_priority_and_invalid_transitions() {
         .expect("u1");
     let u2 = tracker
         .add_task(CreateTaskInput {
+            provider: None,
+            category: None,
             idempotency_key: None,
             title: "Same title".to_owned(),
             description: None,

@@ -8,11 +8,11 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
-use symphony_agents::{authorize_discovery, codex::CodexAgent, phase1_required_profile};
 use symphony_core::{
-    Agent, AgentError, BaseRef, BoxFuture, CleanupContext, DEFAULT_TEARDOWN_GRACE_MS,
-    ExecutionMode, InteractionDecision, Journal, OperatorRetryRequest, ProgressEvent, ProjectDb,
-    RecoveryPaths, ReloadAuthorizer, ReloadOutcome, Scheduler, SchedulerHandle, SupervisorEvent,
+    AdapterRegistry, AgentError, BaseRef, BoxFuture, CleanupContext, DEFAULT_TEARDOWN_GRACE_MS,
+    ExecutionMode, InteractionDecision, Journal, OperatorRetryRequest, ProfileName, ProgressEvent,
+    ProjectDb, ProviderConfig, ProviderId, RecoveryPaths, ReloadAuthorizer, ReloadOutcome,
+    RouteCheckOutcome, RoutePrecheck, Scheduler, SchedulerHandle, SupervisorEvent,
     SupervisorLaunchSpec, SupervisorProcess, TeardownReceipt, Tracker, WorkerCommand, WorkerEvent,
     WorkerEventEnvelope, WorkerLaunch, WorkerSpawner, Workflow, WorkflowConfig,
     WorkflowFileFingerprint, WorktreeManager, WorktreeRecord, lock_path_for_task,
@@ -24,6 +24,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
+use crate::adapters::{RegistryRoutePrecheck, production_registry};
 use crate::evidence::ReviewRecord;
 use crate::ipc::{IpcRequest, IpcResponse};
 use crate::logging::{MAX_FEEDBACK_BYTES, RotatingLogWriter, redact_and_bound, redact_secrets};
@@ -724,15 +725,28 @@ impl WorkerSpawner for ScriptedServiceWorker {
     }
 }
 
-/// Re-authorizes permission-expanding workflow reloads in autonomous mode by running
-/// `CodexAgent::discover` + `authorize_discovery` (and validating `workspace.root` when changed).
-/// Fails closed on any error.
-struct CodexReloadAuthorizer {
-    repo_dir: PathBuf,
-    auth_file: Option<PathBuf>,
+/// Always-eligible route check used by the scripted test worker.
+struct FixtureWorkerPrecheck;
+
+impl RoutePrecheck for FixtureWorkerPrecheck {
+    fn check_route<'a>(
+        &'a self,
+        _workflow: &'a WorkflowConfig,
+        _provider: &'a ProviderId,
+        _config: &'a ProviderConfig,
+        _mode: ExecutionMode,
+    ) -> BoxFuture<'a, RouteCheckOutcome> {
+        Box::pin(async { RouteCheckOutcome::Eligible { execution: None } })
+    }
 }
 
-impl ReloadAuthorizer for CodexReloadAuthorizer {
+/// Check the expanded workflow against the same registry used at dispatch.
+struct RegistryReloadAuthorizer {
+    repo_dir: PathBuf,
+    adapters: RegistryRoutePrecheck,
+}
+
+impl ReloadAuthorizer for RegistryReloadAuthorizer {
     fn authorize_reload<'a>(
         &'a self,
         old: &'a WorkflowConfig,
@@ -754,14 +768,36 @@ impl ReloadAuthorizer for CodexReloadAuthorizer {
                     )
                 })?;
             }
-            let agent = CodexAgent::new(new.clone(), self.auth_file.clone()).map_err(|err| {
-                format!("codex agent init failed during reload authorization: {err}")
-            })?;
-            let availability = agent.discover().await.map_err(|err| {
-                format!("codex discovery failed during reload authorization: {err}")
-            })?;
-            authorize_discovery(new, &availability)
-                .map_err(|err| format!("codex reload authorization rejected: {err}"))?;
+            let project_mode = new.interaction.mode.unwrap_or(ExecutionMode::Auto);
+            for provider in symphony_core::reload::reload_providers_to_check(old, new) {
+                let config = &new.providers[&provider];
+                let mode = config
+                    .allowed_modes
+                    .as_ref()
+                    .filter(|_| !config.allows_mode(project_mode))
+                    .and_then(|modes| modes.first().copied())
+                    .unwrap_or(project_mode);
+                match self
+                    .adapters
+                    .check_route(new, &provider, config, mode)
+                    .await
+                {
+                    RouteCheckOutcome::Eligible {
+                        execution: Some(_), ..
+                    } => {}
+                    RouteCheckOutcome::Ineligible { reason, .. }
+                    | RouteCheckOutcome::Transient { reason } => {
+                        return Err(format!(
+                            "provider `{provider}` reload authorization rejected: {reason}"
+                        ));
+                    }
+                    RouteCheckOutcome::Eligible { .. } => {
+                        return Err(format!(
+                            "provider `{provider}` reload authorization returned no execution evidence"
+                        ));
+                    }
+                }
+            }
             Ok(())
         })
     }
@@ -796,6 +832,23 @@ pub async fn run_service(
     worker_mode: Option<TestWorkerMode>,
     fixture_spec_path: Option<PathBuf>,
 ) -> Result<()> {
+    run_service_with_registry(
+        paths,
+        workflow_path,
+        worker_mode,
+        fixture_spec_path,
+        production_registry(),
+    )
+    .await
+}
+
+pub(crate) async fn run_service_with_registry(
+    paths: ProjectPaths,
+    workflow_path: PathBuf,
+    worker_mode: Option<TestWorkerMode>,
+    fixture_spec_path: Option<PathBuf>,
+    registry: AdapterRegistry,
+) -> Result<()> {
     paths.ensure_dirs()?;
 
     // 1. Acquire exclusive OS project lock BEFORE binding socket or launching any worker.
@@ -815,12 +868,6 @@ pub async fn run_service(
         workflow.config.tracker.kind == phase1_tracker_kind(),
         "tracker kind `{}` is not supported by symphony-trackers",
         workflow.config.tracker.kind
-    );
-    anyhow::ensure!(
-        workflow.config.codex.profile.as_str() == phase1_required_profile(),
-        "codex profile `{}` does not match required profile `{}`",
-        workflow.config.codex.profile,
-        phase1_required_profile()
     );
 
     // 3. Open shared SQLite DB, journal, and local tracker.
@@ -874,6 +921,7 @@ pub async fn run_service(
     let (handle, scheduler_task) = match worker_mode {
         None => {
             let repo_dir = resolve_service_repo_dir(&workflow_path)?;
+            let adapters = RegistryRoutePrecheck::new(registry, auth_file);
             let spawner = Arc::new(AutonomousWorker::new(
                 workflow.clone(),
                 repo_dir.clone(),
@@ -884,6 +932,7 @@ pub async fn run_service(
                 tracker.clone(),
                 journal.clone(),
                 logger.clone(),
+                adapters.clone(),
             ));
             let (scheduler, handle) = Scheduler::new(
                 workflow.config.clone(),
@@ -891,10 +940,11 @@ pub async fn run_service(
                 tracker.clone(),
                 journal.clone(),
                 spawner,
+                Arc::new(adapters.clone()),
             );
-            let reload_authorizer = Arc::new(CodexReloadAuthorizer {
+            let reload_authorizer = Arc::new(RegistryReloadAuthorizer {
                 repo_dir: repo_dir.clone(),
-                auth_file,
+                adapters: adapters.clone(),
             });
             let cleanup_ctx = CleanupContext {
                 repo_dir,
@@ -902,7 +952,7 @@ pub async fn run_service(
                 locks_dir: paths.locks_dir.clone(),
                 receipts_dir: paths.receipts_dir.clone(),
                 supervisor_bin: supervisor_bin.clone(),
-                profile: workflow.config.codex.profile.clone(),
+                profile: ProfileName::required(),
                 workflow_digest: workflow.digest.clone(),
                 hooks: workflow.config.hooks.clone(),
                 pause_before_remove_ms,
@@ -943,6 +993,7 @@ pub async fn run_service(
                 tracker.clone(),
                 journal.clone(),
                 spawner,
+                Arc::new(FixtureWorkerPrecheck),
             );
             let mut scheduler = scheduler
                 .with_recovery_paths(recovery_paths)
@@ -954,7 +1005,7 @@ pub async fn run_service(
                     locks_dir: paths.locks_dir.clone(),
                     receipts_dir: paths.receipts_dir.clone(),
                     supervisor_bin: supervisor_bin.clone(),
-                    profile: workflow.config.codex.profile.clone(),
+                    profile: ProfileName::required(),
                     workflow_digest: workflow.digest.clone(),
                     hooks: workflow.config.hooks.clone(),
                     pause_before_remove_ms,
@@ -970,6 +1021,7 @@ pub async fn run_service(
                 tracker.clone(),
                 journal.clone(),
                 spawner,
+                Arc::new(FixtureWorkerPrecheck),
             );
             let scheduler = scheduler
                 .with_recovery_paths(recovery_paths)
@@ -1413,7 +1465,16 @@ async fn dispatch_ipc(
                     .await
                     .ok()
                     .flatten();
-                let view = TaskView::from_parts(true, task, jrec);
+                let route = if jrec.is_none() {
+                    journal
+                        .get_route_status(tracker.tracker_id(), &task.id)
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+                let view = TaskView::from_parts(true, task, jrec).with_route_status(route);
                 (IpcResponse::ok(&view), None)
             }
             Err(err) => (tracker_err_to_ipc(err), None),
@@ -1571,7 +1632,9 @@ async fn dispatch_ipc(
         },
         IpcRequest::ModeShow => {
             let meta = journal.get_service_meta().await.unwrap_or_default();
-            let project_mode = meta.project_mode.or(svc_ctx.current_workflow().config.interaction.mode);
+            let project_mode =
+                meta.project_mode
+                    .or(svc_ctx.current_workflow().config.interaction.mode);
             let resolved = resolve_effective_mode(None, project_mode, meta.global_mode);
             let view = ModeView {
                 service_running: true,
@@ -1584,7 +1647,9 @@ async fn dispatch_ipc(
         }
         IpcRequest::ModeSetGlobal { mode } => match handle.set_global_mode(mode).await {
             Ok(meta) => {
-                let project_mode = meta.project_mode.or(svc_ctx.current_workflow().config.interaction.mode);
+                let project_mode =
+                    meta.project_mode
+                        .or(svc_ctx.current_workflow().config.interaction.mode);
                 let resolved = resolve_effective_mode(None, project_mode, meta.global_mode);
                 let view = ModeView {
                     service_running: true,
@@ -1599,7 +1664,9 @@ async fn dispatch_ipc(
         },
         IpcRequest::ModeSetProject { mode } => match handle.set_project_mode(mode).await {
             Ok(meta) => {
-                let project_mode = meta.project_mode.or(svc_ctx.current_workflow().config.interaction.mode);
+                let project_mode =
+                    meta.project_mode
+                        .or(svc_ctx.current_workflow().config.interaction.mode);
                 let resolved = resolve_effective_mode(None, project_mode, meta.global_mode);
                 let view = ModeView {
                     service_running: true,
@@ -1612,7 +1679,8 @@ async fn dispatch_ipc(
             }
             Err(err) => (journal_err_to_ipc(err), None),
         },
-        IpcRequest::TaskMode { reference, mode } => match tracker.resolve_task_id(&reference).await {
+        IpcRequest::TaskMode { reference, mode } => match tracker.resolve_task_id(&reference).await
+        {
             Ok(task_id) => match handle.set_task_mode(task_id, mode).await {
                 Ok(receipt) => (IpcResponse::ok(&receipt), None),
                 Err(err) => (journal_err_to_ipc(err), None),
@@ -1651,7 +1719,10 @@ async fn dispatch_ipc(
                 .await
             {
                 Ok((jrec, _req)) => match tracker.get_task(task_id.as_str()).await {
-                    Ok(task) => (IpcResponse::ok(&TaskView::from_parts(true, task, Some(jrec))), None),
+                    Ok(task) => (
+                        IpcResponse::ok(&TaskView::from_parts(true, task, Some(jrec))),
+                        None,
+                    ),
                     Err(err) => (tracker_err_to_ipc(err), None),
                 },
                 Err(err) => (journal_err_to_ipc(err), None),
@@ -1675,7 +1746,10 @@ async fn dispatch_ipc(
                 .await
             {
                 Ok((jrec, _req)) => match tracker.get_task(task_id.as_str()).await {
-                    Ok(task) => (IpcResponse::ok(&TaskView::from_parts(true, task, Some(jrec))), None),
+                    Ok(task) => (
+                        IpcResponse::ok(&TaskView::from_parts(true, task, Some(jrec))),
+                        None,
+                    ),
                     Err(err) => (tracker_err_to_ipc(err), None),
                 },
                 Err(err) => (journal_err_to_ipc(err), None),
@@ -1699,7 +1773,10 @@ async fn dispatch_ipc(
                 .await
             {
                 Ok((jrec, _req)) => match tracker.get_task(task_id.as_str()).await {
-                    Ok(task) => (IpcResponse::ok(&TaskView::from_parts(true, task, Some(jrec))), None),
+                    Ok(task) => (
+                        IpcResponse::ok(&TaskView::from_parts(true, task, Some(jrec))),
+                        None,
+                    ),
                     Err(err) => (tracker_err_to_ipc(err), None),
                 },
                 Err(err) => (journal_err_to_ipc(err), None),
@@ -1720,6 +1797,8 @@ async fn dispatch_ipc(
                         priority: None,
                         labels: vec!["collaborate".to_owned()],
                         dependencies: Vec::new(),
+                        category: None,
+                        provider: None,
                         created_at: None,
                     };
                     let outcome = match tracker.add_task(input).await {
@@ -1793,10 +1872,8 @@ async fn dispatch_ipc(
                         journal.get_task(tracker.tracker_id(), &task_id).await
                         && let Some(identity) = jrec.worktree_identity.as_deref()
                         && let Ok(wt_rec) = WorktreeRecord::from_identity_string(identity)
-                        && let Ok(mgr) = WorktreeManager::new(
-                            &wt_rec.git_common_dir,
-                            &wt_rec.workspace_root,
-                        )
+                        && let Ok(mgr) =
+                            WorktreeManager::new(&wt_rec.git_common_dir, &wt_rec.workspace_root)
                     {
                         mgr.inspect_worktree(&wt_rec).ok().map(|i| i.content_digest)
                     } else {

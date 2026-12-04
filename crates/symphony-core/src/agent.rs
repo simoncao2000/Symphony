@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,13 +8,18 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::mpsc;
 
+use crate::confinement::{NativeSecurity, SandboxProbe};
 use crate::domain::{Attempt, TaskId, TrackerId, WorkflowDigest};
 use crate::interaction::{
     ApprovalGrant, ConsequentialAction, ExecutionMode, LearnState, TaskOwner,
 };
-use crate::policy::{AuthorizedExecution, Availability};
+use crate::policy::{
+    AuthorizedExecution, Availability, CapabilityStatus, ProviderCapabilities, ProviderId,
+};
+use crate::routing::ResolvedRoute;
 use crate::tracker::{BoxFuture, Task};
-use crate::workflow::Workflow;
+use crate::workflow::{ProviderConfig, Workflow};
+use crate::worktree::{WorktreeManager, WorktreeRecord};
 
 /// Categorized agent/provider error boundary consumed by the scheduler.
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
@@ -39,6 +45,9 @@ pub enum AgentError {
 
     #[error("protocol mismatch: {message}")]
     ProtocolMismatch { message: String },
+
+    #[error("provider teardown unconfirmed: {message}")]
+    TeardownUnconfirmed { message: String },
 
     #[error("permanent task error: {message}")]
     Permanent { message: String },
@@ -333,6 +342,10 @@ pub struct WorkerLaunch {
     pub approval_grant: Option<ApprovalGrant>,
     /// Optional persisted Learn state when dispatching in `Learn` mode (Phase 3D).
     pub learn_state: Option<LearnState>,
+    /// Deterministic resolved provider route pinned to this attempt generation (Phase 4A).
+    pub resolved_route: ResolvedRoute,
+    /// Optional pre-dispatch verified `AuthorizedExecution` from `RoutePrecheck` (Phase 4A).
+    pub prechecked_execution: Option<AuthorizedExecution>,
 }
 
 /// Pluggable worker launcher used by the scheduler actor.
@@ -401,6 +414,7 @@ pub trait Session: Send {
     fn start_turn<'a>(&'a mut self, input: TurnInput) -> BoxFuture<'a, Result<String, AgentError>>;
     fn next_event<'a>(&'a mut self) -> BoxFuture<'a, Option<SessionEvent>>;
     fn interrupt<'a>(&'a mut self) -> BoxFuture<'a, Result<(), AgentError>>;
+    /// Returns success only after the adapter has reaped its child and verified group exit.
     fn close<'a>(self: Box<Self>) -> BoxFuture<'a, Result<(), AgentError>>;
 
     /// Whether this adapter session supports live human-to-session messaging in Collaborate mode (Phase 3C).
@@ -420,12 +434,150 @@ pub trait Session: Send {
     }
 }
 
-/// Concrete agent adapter contract (implemented by `symphony-agents` in Milestone D).
+/// Concrete agent adapter contract (implemented by `symphony-agents`).
 pub trait Agent: Send + Sync {
+    /// Typed provider identity owned by this adapter.
+    fn provider_id(&self) -> ProviderId;
+
+    /// Declares the native approval mapping and isolation capability before discovery.
+    /// Codex continues to use the named-profile path.
+    fn native_security(&self) -> NativeSecurity {
+        NativeSecurity {
+            approval: None,
+            isolation_mechanism: "",
+            isolation: CapabilityStatus::Unknown {
+                reason: "adapter did not declare a native isolation mechanism".into(),
+            },
+        }
+    }
+
+    /// Supplies the native sandbox command prefix. Symphony appends its own canary argv.
+    /// Use the session's security settings, preserve stdout, and wait for the probe in its process group.
+    fn sandbox_probe_command(
+        &self,
+        _probe: SandboxProbe<'_>,
+    ) -> Result<std::process::Command, AgentError> {
+        Err(AgentError::Unsupported {
+            message: "adapter has no native sandbox probe invocation".into(),
+        })
+    }
+
     fn discover<'a>(&'a self) -> BoxFuture<'a, Result<Availability, AgentError>>;
 
+    /// Rechecks effective confinement in the registered worktree before opening a session.
+    /// Failed startup must reap owned processes or return `TeardownUnconfirmed`.
     fn open<'a>(
         &'a self,
         context: RunContext,
     ) -> BoxFuture<'a, Result<Box<dyn Session>, AgentError>>;
+}
+
+/// Controller-supplied context for constructing a provider `Agent` from `AdapterRegistry`.
+#[derive(Clone)]
+pub struct AdapterBuildContext {
+    pub provider_id: ProviderId,
+    pub provider_config: ProviderConfig,
+    pub auth_file: Option<PathBuf>,
+    pub worktree: Option<(WorktreeManager, WorktreeRecord)>,
+}
+
+/// Factory registered in `AdapterRegistry` for one concrete provider identity.
+pub trait AgentFactory: Send + Sync {
+    fn provider_id(&self) -> ProviderId;
+
+    /// Static capability report known before spawning a child process.
+    /// Defaults to all `Unknown` so support is never inferred.
+    fn declared_capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities::default()
+    }
+
+    /// Validates provider-specific static configuration (profile, account class, required fields)
+    /// during configuration-only preflight WITHOUT inspecting host binaries or launching children.
+    fn validate_static_policy(&self, config: &ProviderConfig) -> Result<(), AgentError>;
+
+    /// Checks runtime readiness without spawning a discovery or session process.
+    fn validate_runtime(&self, config: &ProviderConfig) -> Result<(), AgentError>;
+
+    /// Constructs a configured `Agent` bound to `ctx`.
+    fn build(&self, ctx: AdapterBuildContext) -> Result<Box<dyn Agent>, AgentError>;
+}
+
+/// Single registry mapping `ProviderId` to its concrete `AgentFactory`.
+///
+/// Unregistered providers always fail closed as unavailable (`AgentError::Unsupported`).
+#[derive(Clone, Default)]
+pub struct AdapterRegistry {
+    factories: BTreeMap<ProviderId, Arc<dyn AgentFactory>>,
+}
+
+impl AdapterRegistry {
+    pub fn new() -> Self {
+        Self {
+            factories: BTreeMap::new(),
+        }
+    }
+
+    pub fn register(&mut self, factory: Arc<dyn AgentFactory>) -> Result<(), AgentError> {
+        let id = factory.provider_id();
+        if self.factories.contains_key(&id) {
+            return Err(AgentError::Permanent {
+                message: format!("duplicate adapter registration for provider `{id}`"),
+            });
+        }
+        self.factories.insert(id, factory);
+        Ok(())
+    }
+
+    pub fn get(&self, id: &ProviderId) -> Option<&Arc<dyn AgentFactory>> {
+        self.factories.get(id)
+    }
+
+    pub fn validate_static_policy(
+        &self,
+        id: &ProviderId,
+        config: &ProviderConfig,
+    ) -> Result<(), AgentError> {
+        let factory = self
+            .factories
+            .get(id)
+            .ok_or_else(|| AgentError::Unsupported {
+                message: format!("provider `{id}` is unavailable: no adapter registered"),
+            })?;
+        factory.validate_static_policy(config)
+    }
+
+    pub fn validate_runtime(
+        &self,
+        id: &ProviderId,
+        config: &ProviderConfig,
+    ) -> Result<(), AgentError> {
+        let factory = self
+            .factories
+            .get(id)
+            .ok_or_else(|| AgentError::Unsupported {
+                message: format!("provider `{id}` is unavailable: no adapter registered"),
+            })?;
+        factory.validate_static_policy(config)?;
+        factory.validate_runtime(config)
+    }
+
+    pub fn build_agent(&self, ctx: AdapterBuildContext) -> Result<Box<dyn Agent>, AgentError> {
+        let factory =
+            self.factories
+                .get(&ctx.provider_id)
+                .ok_or_else(|| AgentError::Unsupported {
+                    message: format!(
+                        "provider `{}` is unavailable: no adapter registered",
+                        ctx.provider_id
+                    ),
+                })?;
+        let provider = ctx.provider_id.clone();
+        let agent = factory.build(ctx)?;
+        if agent.provider_id() != provider {
+            return Err(AgentError::ProtocolMismatch {
+                message: format!("adapter returned the wrong provider for `{provider}`"),
+            });
+        }
+        Ok(agent)
+    }
 }

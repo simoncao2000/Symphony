@@ -5,15 +5,18 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[path = "support/fixture_route.rs"]
+mod fixture_route;
+
 use chrono::{DateTime, TimeZone, Utc};
 use symphony_core::{
-    BaseRef, BoxFuture, CleanupAction, CleanupContext, CleanupReport, ClaimRequest,
+    BaseRef, BoxFuture, ClaimRequest, CleanupAction, CleanupContext, CleanupReport,
     Dispatchability, FailClosedReloadAuthorizer, HookKind, HooksConfig, Journal, JournalState,
-    PermissionChange, ProjectDb, REQUIRED_PROFILE_NAME, ReloadAuthorizer, ReloadOutcome,
-    SeedJournalTask, Scheduler, SystemClock, Task, TaskId, TeardownReceipt, Tracker, TrackerError,
-    TrackerId, TrackerState, Workflow, WorkflowDigest, WorkflowFileFingerprint, WorkflowConfig,
-    WorkerCommand, WorkerEvent, WorkerEventEnvelope, WorkerLaunch, WorkerSpawner,
-    check_permission_expansion, reconcile_terminal_worktrees,
+    PermissionChange, ProjectDb, REQUIRED_PROFILE_NAME, ReloadAuthorizer, ReloadOutcome, Scheduler,
+    SeedJournalTask, SystemClock, Task, TaskId, TeardownReceipt, Tracker, TrackerError, TrackerId,
+    TrackerState, WorkerCommand, WorkerEvent, WorkerEventEnvelope, WorkerLaunch, WorkerSpawner,
+    Workflow, WorkflowConfig, WorkflowDigest, WorkflowFileFingerprint, check_permission_expansion,
+    reconcile_terminal_worktrees,
 };
 use tokio::sync::mpsc;
 
@@ -71,6 +74,7 @@ async fn claim(journal: &Journal, task_id: &TaskId) -> u64 {
     journal
         .claim_task_atomic(
             ClaimRequest {
+                resolved_route: None,
                 tracker_id: tracker_id(),
                 task_id: task_id.clone(),
                 expected_tracker_revision: 1,
@@ -176,7 +180,13 @@ async fn a_startup_recovery_fences_in_flight_hooks_even_with_teardown_receipt() 
     )
     .await;
     journal
-        .record_hook_started(&tracker_id(), &fenced, Some(fenced_gen), "before_remove", now())
+        .record_hook_started(
+            &tracker_id(),
+            &fenced,
+            Some(fenced_gen),
+            "before_remove",
+            now(),
+        )
         .await
         .unwrap();
     journal
@@ -259,7 +269,10 @@ async fn a_startup_recovery_fences_in_flight_hooks_even_with_teardown_receipt() 
     assert_eq!(fenced_rec.state, JournalState::Blocked);
     assert!(fenced_rec.fenced);
     assert_eq!(fenced_rec.active_hook, None);
-    assert_eq!(fenced_rec.interrupted_hook.as_deref(), Some("before_remove"));
+    assert_eq!(
+        fenced_rec.interrupted_hook.as_deref(),
+        Some("before_remove")
+    );
 
     assert!(report.interrupted_hooks.contains(&canceling));
     assert!(report.finalized_canceled.contains(&canceling));
@@ -279,6 +292,43 @@ async fn a_startup_recovery_fences_in_flight_hooks_even_with_teardown_receipt() 
 // ---------------------------------------------------------------------------
 // 2B: Reload permission expansion, fingerprinting, scheduler reload
 // ---------------------------------------------------------------------------
+
+#[test]
+fn provider_capacity_and_category_fallback_expand_reload_permissions() {
+    let mut old = Workflow::parse_str(&doc_with_hooks(
+        "  after_run: \"echo after\"\n  timeout_ms: 60000\n",
+    ))
+    .unwrap()
+    .config;
+    let codex = symphony_core::ProviderId::codex();
+    let other = symphony_core::ProviderId::new("other").unwrap();
+    let category = symphony_core::policy::TaskCategory::new("docs").unwrap();
+    old.provider_mut(&codex).unwrap().max_concurrent_agents = Some(2);
+    old.providers
+        .insert(other.clone(), old.provider(&codex).unwrap().clone());
+    old.routing.categories.insert(category.clone(), other);
+
+    for cap in [Some(3), None] {
+        let mut candidate = old.clone();
+        candidate
+            .provider_mut(&codex)
+            .unwrap()
+            .max_concurrent_agents = cap;
+        assert!(
+            check_permission_expansion(&old, &candidate).is_expanded(),
+            "provider cap {cap:?} widened"
+        );
+    }
+    let mut candidate = old.clone();
+    candidate.routing.categories.remove(&category);
+    assert!(
+        check_permission_expansion(&old, &candidate).is_expanded(),
+        "category now routes to Codex"
+    );
+    let mut same_provider = old.clone();
+    same_provider.routing.categories.insert(category, codex);
+    assert!(!check_permission_expansion(&same_provider, &candidate).is_expanded());
+}
 
 #[test]
 fn b_permission_expansion_classifies_narrowing_and_expanding_changes() {
@@ -318,10 +368,12 @@ fn b_permission_expansion_classifies_narrowing_and_expanding_changes() {
     );
 
     // Prompt-only changes never alter the config, so reload stays non-expanding.
-    let prompt_changed = Workflow::parse_str(&doc_with_hooks(
-        "  after_run: \"echo after\"\n  timeout_ms: 60000\n",
+    let prompt_changed = Workflow::parse_str(
+        &doc_with_hooks("  after_run: \"echo after\"\n  timeout_ms: 60000\n").replace(
+            "Task {{ issue.identifier }}",
+            "Task changed {{ issue.identifier }}",
+        ),
     )
-    .replace("Task {{ issue.identifier }}", "Task changed {{ issue.identifier }}"))
     .expect("prompt-changed workflow");
     assert_eq!(
         check_permission_expansion(&old_config, &prompt_changed.config),
@@ -346,19 +398,19 @@ fn b_permission_expansion_classifies_narrowing_and_expanding_changes() {
     for (mutate, expected_reason) in [
         (
             Box::new(|cfg: &mut WorkflowConfig| {
-                cfg.codex.model = symphony_core::ModelId::new("gpt-6-luna").unwrap();
+                cfg.codex_mut().unwrap().model = symphony_core::ModelId::new("gpt-6-luna").unwrap();
             }) as Box<dyn Fn(&mut WorkflowConfig)>,
             "codex.model",
         ),
         (
             Box::new(|cfg: &mut WorkflowConfig| {
-                cfg.codex.effort = symphony_core::ReasoningEffort::Low;
+                cfg.codex_mut().unwrap().effort = Some(symphony_core::ReasoningEffort::Low);
             }),
             "codex.effort",
         ),
         (
             Box::new(|cfg: &mut WorkflowConfig| {
-                cfg.codex.command.push("--extra".to_owned());
+                cfg.codex_mut().unwrap().command.push("--extra".to_owned());
             }),
             "codex.command",
         ),
@@ -402,7 +454,9 @@ fn b_permission_expansion_classifies_narrowing_and_expanding_changes() {
         match check_permission_expansion(&old_config, &candidate) {
             PermissionChange::Expanded { reasons } => {
                 assert!(
-                    reasons.iter().any(|reason| reason.contains(expected_reason)),
+                    reasons
+                        .iter()
+                        .any(|reason| reason.contains(expected_reason)),
                     "expected reason containing `{expected_reason}`, got {reasons:?}"
                 );
             }
@@ -476,6 +530,8 @@ impl Tracker for ScriptedTracker {
 
 fn open_task() -> Task {
     Task {
+        provider: None,
+        category: None,
         tracker_id: tracker_id(),
         id: TaskId::new("reload-task").unwrap(),
         identifier: "REL-1".to_owned(),
@@ -570,10 +626,12 @@ async fn wait_for_launches(worker: &RecordingWorker, target: usize) {
 async fn b_scheduler_reload_rejects_invalid_and_unauthorized_and_pins_running_snapshot() {
     let original = Workflow::parse_str(&base_doc()).expect("original workflow");
     let original_digest = original.digest.clone();
-    let candidate = Workflow::parse_str(&base_doc().replace("interval_seconds: 30", "interval_seconds: 45"))
-        .expect("non-expanding candidate");
-    let expanding = Workflow::parse_str(&base_doc().replace("model: gpt-6.2-sol", "model: gpt-6-luna"))
-        .expect("expanding candidate");
+    let candidate =
+        Workflow::parse_str(&base_doc().replace("interval_seconds: 30", "interval_seconds: 45"))
+            .expect("non-expanding candidate");
+    let expanding =
+        Workflow::parse_str(&base_doc().replace("model: gpt-6.2-sol", "model: gpt-6-luna"))
+            .expect("expanding candidate");
 
     let journal = make_journal().await;
     let tracker = Arc::new(ScriptedTracker::new(vec![open_task()]));
@@ -584,6 +642,7 @@ async fn b_scheduler_reload_rejects_invalid_and_unauthorized_and_pins_running_sn
         tracker,
         journal,
         worker.clone(),
+        std::sync::Arc::new(fixture_route::FixturePrecheck),
         Arc::new(SystemClock),
     );
     let scheduler = scheduler
@@ -641,7 +700,10 @@ async fn b_scheduler_reload_rejects_invalid_and_unauthorized_and_pins_running_sn
     let status = handle.status().await.expect("status");
     assert_eq!(status.workflow_digest, candidate.digest.as_str());
     // Already-running worker keeps its pinned snapshot across the reload.
-    assert_eq!(worker.launches()[0].workflow_digest.as_ref(), Some(&original_digest));
+    assert_eq!(
+        worker.launches()[0].workflow_digest.as_ref(),
+        Some(&original_digest)
+    );
 
     // Permission-expanding reload is rejected fail-closed and exposes pending authorization.
     let outcome = handle
@@ -689,8 +751,9 @@ impl ReloadAuthorizer for ApproveAllReloads {
 #[tokio::test]
 async fn b_scheduler_publishes_expanding_reload_with_approving_authorizer() {
     let original = Workflow::parse_str(&base_doc()).expect("original workflow");
-    let expanding = Workflow::parse_str(&base_doc().replace("model: gpt-6.2-sol", "model: gpt-6-luna"))
-        .expect("expanding candidate");
+    let expanding =
+        Workflow::parse_str(&base_doc().replace("model: gpt-6.2-sol", "model: gpt-6-luna"))
+            .expect("expanding candidate");
     let journal = make_journal().await;
     let tracker = Arc::new(ScriptedTracker::new(Vec::new()));
     let worker = Arc::new(RecordingWorker::new());
@@ -700,6 +763,7 @@ async fn b_scheduler_publishes_expanding_reload_with_approving_authorizer() {
         tracker,
         journal,
         worker,
+        std::sync::Arc::new(fixture_route::FixturePrecheck),
         Arc::new(SystemClock),
     );
     let scheduler = scheduler
@@ -818,7 +882,10 @@ async fn claim_and_register(
     record
 }
 
-fn content_digest_of(manager: &symphony_core::WorktreeManager, record: &symphony_core::WorktreeRecord) -> String {
+fn content_digest_of(
+    manager: &symphony_core::WorktreeManager,
+    record: &symphony_core::WorktreeRecord,
+) -> String {
     manager
         .inspect_worktree(record)
         .expect("inspect worktree")
@@ -898,8 +965,11 @@ async fn c_cleanup_removes_only_owned_reviewed_stopped_worktrees_and_preserves_e
         Some(dirty.worktree_path.clone()),
     )
     .await;
-    fs::write(dirty.worktree_path.join("README.md"), "edited after verification\n")
-        .expect("dirty edit");
+    fs::write(
+        dirty.worktree_path.join("README.md"),
+        "edited after verification\n",
+    )
+    .expect("dirty edit");
 
     // Missing accepted digest -> retained as unreviewed.
     let no_digest_id = TaskId::new("cleanup-no-digest").unwrap();
@@ -1018,41 +1088,36 @@ async fn c_cleanup_removes_only_owned_reviewed_stopped_worktrees_and_preserves_e
     let human_dir = workspace_root.join("human-owned-dir");
     fs::create_dir_all(&human_dir).expect("human dir");
 
-    let report = reconcile_terminal_worktrees(
-        &journal,
-        &tracker_id(),
-        &HashSet::new(),
-        &ctx,
-        None,
-        now(),
-    )
-    .await;
+    let report =
+        reconcile_terminal_worktrees(&journal, &tracker_id(), &HashSet::new(), &ctx, None, now())
+            .await;
 
     assert!(was_removed(&report, &owned_id));
     assert_eq!(report.removed.len(), 1);
     assert!(!owned.worktree_path.exists());
-    assert!(owned_evidence.is_file(), "independent evidence must survive removal");
+    assert!(
+        owned_evidence.is_file(),
+        "independent evidence must survive removal"
+    );
 
     assert!(
-        retained_reason(&report, &dirty_id)
-            .is_some_and(|reason| reason.contains("dirty worktree"))
+        retained_reason(&report, &dirty_id).is_some_and(|reason| reason.contains("dirty worktree"))
     );
     assert!(dirty.worktree_path.exists());
 
     assert!(
-        retained_reason(&report, &no_digest_id)
-            .is_some_and(|reason| reason.contains("unreviewed"))
+        retained_reason(&report, &no_digest_id).is_some_and(|reason| reason.contains("unreviewed"))
     );
     assert!(no_digest.worktree_path.exists());
 
-    assert!(retained_reason(&report, &no_evidence_id).is_some_and(|reason| {
-        reason.contains("unreviewed") && reason.contains("evidence")
-    }));
+    assert!(
+        retained_reason(&report, &no_evidence_id)
+            .is_some_and(|reason| { reason.contains("unreviewed") && reason.contains("evidence") })
+    );
     assert!(no_evidence.worktree_path.exists());
 
     assert!(
-        retained_reason(&report, &canceled_id)
-            .is_some_and(|reason| reason.contains("canceled"))
+        retained_reason(&report, &canceled_id).is_some_and(|reason| reason.contains("canceled"))
     );
     assert!(canceled.worktree_path.exists());
 
@@ -1063,8 +1128,10 @@ async fn c_cleanup_removes_only_owned_reviewed_stopped_worktrees_and_preserves_e
     assert!(interrupted_hook.worktree_path.exists());
     assert!(interrupted_hook_evidence.is_file());
 
-    assert!(retained_reason(&report, &interrupted_cleanup_id)
-        .is_some_and(|reason| reason.contains("interrupted")));
+    assert!(
+        retained_reason(&report, &interrupted_cleanup_id)
+            .is_some_and(|reason| reason.contains("interrupted"))
+    );
     assert!(interrupted_cleanup.worktree_path.exists());
     assert!(interrupted_cleanup_evidence.is_file());
 
@@ -1072,15 +1139,9 @@ async fn c_cleanup_removes_only_owned_reviewed_stopped_worktrees_and_preserves_e
     assert!(human_dir.is_dir());
 
     // Repeated reconciliation is idempotent and preserves remaining work/evidence.
-    let second = reconcile_terminal_worktrees(
-        &journal,
-        &tracker_id(),
-        &HashSet::new(),
-        &ctx,
-        None,
-        now(),
-    )
-    .await;
+    let second =
+        reconcile_terminal_worktrees(&journal, &tracker_id(), &HashSet::new(), &ctx, None, now())
+            .await;
     assert!(second.removed.is_empty());
     assert!(!owned.worktree_path.exists());
     assert!(owned_evidence.is_file());
@@ -1093,7 +1154,11 @@ async fn c_cleanup_removes_only_owned_reviewed_stopped_worktrees_and_preserves_e
         &interrupted_cleanup.worktree_path,
         &human_dir,
     ] {
-        assert!(path.exists(), "retained path must survive: {}", path.display());
+        assert!(
+            path.exists(),
+            "retained path must survive: {}",
+            path.display()
+        );
     }
     assert!(
         retained_reason(&second, &interrupted_cleanup_id)
@@ -1205,7 +1270,11 @@ async fn c_startup_recovery_marks_inflight_cleanup_interrupted_and_is_idempotent
                     .is_some_and(|reason| reason.contains("interrupted"))
             );
             assert!(rec.worktree_path.as_ref().is_some_and(|path| path.exists()));
-            assert!(rec.evidence_path.as_ref().is_some_and(|path| path.is_file()));
+            assert!(
+                rec.evidence_path
+                    .as_ref()
+                    .is_some_and(|path| path.is_file())
+            );
         }
     }
 }

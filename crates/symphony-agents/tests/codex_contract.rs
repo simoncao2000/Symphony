@@ -1,5 +1,11 @@
 #![forbid(unsafe_code)]
 
+#[path = "../../symphony-core/tests/support/fixture_route.rs"]
+mod fixture_route;
+
+#[path = "support/contract.rs"]
+mod contract;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -26,6 +32,134 @@ use symphony_core::{
 use tempfile::{TempDir, tempdir};
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/codex_stdio.py");
+
+fn fixture_command(root: &Path, scenario: &str, marker: &Path) -> Vec<String> {
+    let binary = fs::canonicalize("/usr/bin/python3").unwrap();
+    let launcher = root.join("server");
+    std::os::unix::fs::symlink(&binary, &launcher).unwrap();
+    vec![
+        launcher.to_str().unwrap().into(),
+        FIXTURE.into(),
+        scenario.into(),
+        marker.to_str().unwrap().into(),
+        binary.to_str().unwrap().into(),
+        std::env::var("SYMPHONY_D_TRACE").unwrap_or_default(),
+    ]
+}
+
+struct CodexContractDriver;
+
+impl contract::AdapterContractDriver for CodexContractDriver {
+    fn provider_id(&self) -> symphony_core::ProviderId {
+        symphony_core::ProviderId::codex()
+    }
+
+    fn provider_config(
+        &self,
+        _env: &contract::ContractFixtureEnv,
+    ) -> symphony_core::ProviderConfig {
+        Workflow::parse_str(include_str!("../../../WORKFLOW.md"))
+            .unwrap()
+            .config
+            .codex()
+            .unwrap()
+            .clone()
+    }
+
+    fn authorized_execution(&self) -> AuthorizedExecution {
+        AuthorizedExecution {
+            provider: self.provider_id(),
+            account_class: symphony_core::AccountClass::ChatGpt,
+            model: symphony_core::ModelId::new("gpt-6.2-sol").unwrap(),
+            effort: Some(ReasoningEffort::High),
+            profile: ProfileName::required(),
+            approval_policy: symphony_core::ApprovalPolicy::Never,
+        }
+    }
+
+    fn expected_capabilities(&self) -> symphony_core::ProviderCapabilities {
+        symphony_core::ProviderCapabilities::codex_observed()
+    }
+
+    fn build_agent(
+        &self,
+        scenario: contract::ContractScenario,
+        env: &contract::ContractFixtureEnv,
+    ) -> Box<dyn Agent> {
+        use contract::ContractScenario::*;
+        let scenario = match scenario {
+            Discover => "discover",
+            Happy => "happy",
+            AuthError => "auth",
+            UnsupportedModel => "unsupported",
+            UnsupportedEffort => "effort",
+            BroaderConfinement => "broader",
+            ReadOnlyBroader => "read_only_broader",
+            ReadOnlyWorktreeWrite => "read_only_write",
+            ConfinementProbe => "confinement_probe",
+            RateLimited => "rate",
+            ApprovalRequest => "approval",
+            InputRequest => "input",
+            Usage => "usage",
+            Interrupt => "interrupt",
+            CrashDuringTurn => "disconnect",
+            HangDiscovery => "hang",
+            HangOpen => "hang_open",
+        };
+        let mut config = self.provider_config(env);
+        config.command = fixture_command(&env.root_dir, scenario, &env.marker_path);
+        Box::new(
+            CodexAgent::from_provider_config(config, None)
+                .unwrap()
+                .with_worktree(env.worktree_manager.clone(), env.worktree_record.clone())
+                .with_rpc_timeout(env.rpc_timeout),
+        )
+    }
+
+    fn verify_clean_eof(
+        &self,
+        _scenario: contract::ContractScenario,
+        env: &contract::ContractFixtureEnv,
+    ) {
+        assert_eq!(fs::read_to_string(&env.marker_path).unwrap(), "EOF");
+    }
+}
+
+#[tokio::test]
+async fn phase4_adapter_contract() {
+    let report = contract::run_adapter_contract_suite(&CodexContractDriver).await;
+    assert_eq!(report.provider, symphony_core::ProviderId::codex());
+    for required_check in [
+        "open_rechecks_authorization",
+        "read_only_sandbox_scripted_fixture",
+        "confinement_probe_scripted_fixture",
+        "crash_bounded_teardown",
+        "hang_bounded_teardown",
+        "drop_in_progress_teardown",
+    ] {
+        assert!(
+            report.checks_passed.contains(&required_check),
+            "missing expected contract check `{required_check}` in {:?}",
+            report.checks_passed
+        );
+    }
+    // The scripted Python double verifies protocol negotiation and confinement config, not
+    // kernel-level Seatbelt enforcement; those live/OS checks remain explicitly open here.
+    assert!(
+        report
+            .open_checks
+            .contains(&"read_only_os_enforcement_unproven_in_scripted_fixture")
+    );
+    assert!(
+        report
+            .open_checks
+            .contains(&"confinement_os_enforcement_unproven_in_scripted_fixture")
+    );
+    assert!(matches!(
+        report.observed_capabilities.resume,
+        symphony_core::CapabilityStatus::Unsupported { .. }
+    ));
+}
 
 struct Fixture {
     _root: TempDir,
@@ -69,18 +203,8 @@ impl Fixture {
             .unwrap();
         let mut workflow = Workflow::parse_str(include_str!("../../../WORKFLOW.md")).unwrap();
         let marker = root.path().join("fixture-eof");
-        let binary = fs::canonicalize("/usr/bin/python3").unwrap();
-        let launcher = root.path().join("server");
-        std::os::unix::fs::symlink(&binary, &launcher).unwrap();
-        let trace = std::env::var("SYMPHONY_D_TRACE").unwrap_or_default();
-        workflow.config.codex.command = vec![
-            launcher.to_str().unwrap().into(),
-            FIXTURE.into(),
-            scenario.into(),
-            marker.to_str().unwrap().into(),
-            binary.to_str().unwrap().into(),
-            trace,
-        ];
+        workflow.config.codex_mut().unwrap().command =
+            fixture_command(root.path(), scenario, &marker);
         let context = RunContext {
             task_id,
             tracker_id: TrackerId::new("local").unwrap(),
@@ -91,11 +215,12 @@ impl Fixture {
             base_commit: Some(head),
             workflow_digest: workflow.digest,
             execution: AuthorizedExecution {
-                model: workflow.config.codex.model.clone(),
-                effort: ReasoningEffort::High,
+                provider: symphony_core::ProviderId::codex(),
+                model: workflow.config.codex().unwrap().model.clone(),
+                effort: Some(ReasoningEffort::High),
                 profile: ProfileName::required(),
-                approval_policy: workflow.config.codex.approval_policy.clone(),
-                account_class: workflow.config.codex.account_class.clone(),
+                approval_policy: workflow.config.codex().unwrap().approval_policy.clone(),
+                account_class: workflow.config.codex().unwrap().account_class.clone(),
             },
             read_only: false,
         };
@@ -397,14 +522,18 @@ async fn d3_transport_errors_and_limits() {
         }
         if scenario == "hang" {
             assert!(before.elapsed() < Duration::from_secs(4));
-            let pid = fs::read_to_string(&fixture.marker).unwrap();
-            assert!(
-                !Command::new("/bin/kill")
-                    .args(["-0", &pid])
-                    .output()
-                    .unwrap()
-                    .status
-                    .success()
+            let pids: Vec<u32> = fs::read_to_string(&fixture.marker)
+                .unwrap()
+                .split_whitespace()
+                .map(|raw| raw.parse::<u32>().unwrap())
+                .collect();
+            assert!(pids.len() >= 2);
+            for pid in &pids {
+                assert!(!symphony_core::probe_process_alive(*pid));
+            }
+            assert_eq!(
+                symphony_core::probe_process_group(pids[0]),
+                symphony_core::GroupProbe::Gone
             );
         }
     }
@@ -582,6 +711,8 @@ async fn d3_scheduler_retries_cools_down_suspends_or_blocks() {
         let workflow = Workflow::parse_str(include_str!("../../../WORKFLOW.md")).unwrap();
         let context = &fixture.context;
         let task = Task {
+            provider: None,
+            category: None,
             tracker_id: context.tracker_id.clone(),
             id: context.task_id.clone(),
             identifier: context.identifier.clone(),
@@ -602,6 +733,7 @@ async fn d3_scheduler_retries_cools_down_suspends_or_blocks() {
             Arc::new(SingleTask(task)),
             journal.clone(),
             Arc::new(FailedLaunch(error)),
+            std::sync::Arc::new(fixture_route::FixturePrecheck),
         );
         let running = tokio::spawn(scheduler.run());
         tokio::time::timeout(Duration::from_secs(3), async {

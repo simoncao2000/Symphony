@@ -2,8 +2,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use symphony_core::{
     ActiveWorkerSummary, CleanupReport, ExecutionMode, JournalEventRecord, JournalState,
-    JournalTaskRecord, ModeSource, ProviderStatus, ReconciliationReport, SchedulerStatus,
-    ServiceMetaRecord, Task,
+    JournalTaskRecord, ModeSource, ProviderId, ProviderStatus, ReconciliationReport,
+    SchedulerStatus, ServiceMetaRecord, Task, TaskRouteStatus,
 };
 
 use crate::evidence::ReviewRecord;
@@ -20,6 +20,8 @@ pub struct TaskView {
     pub task: Task,
     pub journal_state: JournalState,
     pub journal: Option<JournalTaskRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<TaskRouteStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<ReviewRecord>,
 }
@@ -96,6 +98,12 @@ pub struct StatusView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_reload_authorization: Option<String>,
     pub provider_status: Option<ProviderStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_statuses: Vec<ProviderStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_provider: Option<ProviderId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route_diagnostics: Vec<TaskRouteStatus>,
     pub active_workers: Vec<ActiveWorkerSummary>,
     pub max_concurrent_agents: Option<u32>,
     pub reconciliation: Option<ReconciliationReport>,
@@ -130,6 +138,10 @@ impl TaskView {
             if let Some(fb) = j.controller_feedback.as_mut() {
                 *fb = redact_secrets(fb);
             }
+            if let Some(route) = j.route_status.as_mut() {
+                route.identifier.clone_from(&task.identifier);
+                redact_route_reason(route);
+            }
             if let Some(reason) = j.cleanup_reason.as_mut() {
                 *reason = redact_secrets(reason);
             }
@@ -155,9 +167,20 @@ impl TaskView {
             },
             task,
             journal_state,
+            route: journal
+                .as_ref()
+                .and_then(|record| record.route_status.clone()),
             journal,
             review,
         }
+    }
+
+    pub fn with_route_status(mut self, status: Option<TaskRouteStatus>) -> Self {
+        if let Some(mut status) = status {
+            redact_route_reason(&mut status);
+            self.route = Some(status);
+        }
+        self
     }
 }
 
@@ -197,9 +220,12 @@ pub fn summarize_counts(views: &[TaskView]) -> TaskSummaryCounts {
 pub fn build_live_status_view(
     project_id: String,
     state_dir: String,
-    scheduler: SchedulerStatus,
+    mut scheduler: SchedulerStatus,
     views: &[TaskView],
 ) -> StatusView {
+    for route in &mut scheduler.route_diagnostics {
+        redact_route_reason(route);
+    }
     StatusView {
         service_running: scheduler.running,
         snapshot_mode: SNAPSHOT_MODE_LIVE.to_owned(),
@@ -211,11 +237,12 @@ pub fn build_live_status_view(
         last_candidate_error: scheduler.last_candidate_error,
         last_refresh_error: scheduler.last_refresh_error,
         last_reload_at: scheduler.last_reload_at,
-        last_reload_error: scheduler
-            .last_reload_error
-            .map(|err| redact_secrets(&err)),
+        last_reload_error: scheduler.last_reload_error.map(|err| redact_secrets(&err)),
         pending_reload_authorization: scheduler.pending_reload_authorization,
         provider_status: scheduler.provider_status,
+        provider_statuses: scheduler.provider_statuses,
+        default_provider: scheduler.default_provider,
+        route_diagnostics: scheduler.route_diagnostics,
         active_workers: scheduler.active_workers,
         max_concurrent_agents: Some(scheduler.max_concurrent_agents),
         reconciliation: Some(scheduler.reconciliation),
@@ -229,9 +256,24 @@ pub fn build_offline_status_view(
     project_id: String,
     state_dir: String,
     meta: ServiceMetaRecord,
-    provider_status: Option<ProviderStatus>,
+    provider_statuses: Vec<ProviderStatus>,
     views: &[TaskView],
 ) -> StatusView {
+    let mut route_diagnostics: Vec<_> = views
+        .iter()
+        .filter(|view| {
+            matches!(
+                view.journal_state,
+                JournalState::Queued | JournalState::RetryWait
+            )
+        })
+        .filter_map(|view| view.route.as_ref().filter(|route| !route.eligible).cloned())
+        .collect();
+    route_diagnostics.sort_by(|a, b| {
+        a.identifier
+            .cmp(&b.identifier)
+            .then_with(|| a.task_id.cmp(&b.task_id))
+    });
     StatusView {
         service_running: false,
         snapshot_mode: SNAPSHOT_MODE_OFFLINE.to_owned(),
@@ -245,12 +287,25 @@ pub fn build_offline_status_view(
         last_reload_at: meta.last_reload_at,
         last_reload_error: meta.last_reload_error.map(|err| redact_secrets(&err)),
         pending_reload_authorization: meta.pending_reload_authorization,
-        provider_status,
+        provider_status: provider_statuses
+            .iter()
+            .find(|status| status.provider == "codex")
+            .or(provider_statuses.first())
+            .cloned(),
+        provider_statuses,
+        default_provider: None,
+        route_diagnostics,
         active_workers: Vec::new(),
         max_concurrent_agents: None,
         reconciliation: None,
         last_cleanup: None,
         counts: summarize_counts(views),
         recent_stop_reasons: std::collections::BTreeMap::new(),
+    }
+}
+
+fn redact_route_reason(route: &mut TaskRouteStatus) {
+    if let Some(reason) = route.reason.as_mut() {
+        *reason = redact_secrets(reason);
     }
 }

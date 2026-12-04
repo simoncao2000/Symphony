@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::Read;
@@ -10,7 +10,8 @@ use thiserror::Error;
 use crate::domain::{Attempt, Issue, WorkflowDigest};
 use crate::interaction::{ConsequentialAction, ExecutionMode, InteractionConfig};
 use crate::policy::{
-    AccountClass, ApprovalPolicy, ModelId, ProfileName, REQUIRED_PROFILE_NAME, ReasoningEffort,
+    AccountClass, ApprovalPolicy, ModelId, ProfileName, ProviderId, REQUIRED_PROFILE_NAME,
+    ReasoningEffort, SecurityPolicy, TaskCategory,
 };
 use crate::prompt::{PromptError, PromptTemplate};
 
@@ -163,14 +164,53 @@ pub struct AgentLimitsConfig {
     pub task_timeout_seconds: u64,
 }
 
+/// Per-provider execution and authorization configuration (Phase 4A).
+///
+/// Legacy top-level `codex:` workflows populate `providers["codex"]` using this exact type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CodexConfig {
+pub struct ProviderConfig {
     pub command: Vec<String>,
     pub account_class: AccountClass,
     pub model: ModelId,
-    pub effort: ReasoningEffort,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<ReasoningEffort>,
     pub profile: ProfileName,
     pub approval_policy: ApprovalPolicy,
+    /// Whether the project authorizes dispatching work to this provider.
+    #[serde(default)]
+    pub authorized: bool,
+    /// Optional per-provider concurrent worker cap (independent of other providers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_agents: Option<u32>,
+    /// Optional explicit allowlist of operating modes for this provider (`None` = all modes
+    /// supported by the adapter's capability report).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_modes: Option<Vec<ExecutionMode>>,
+}
+
+impl ProviderConfig {
+    pub fn security_policy(&self) -> SecurityPolicy {
+        SecurityPolicy {
+            approval: self.approval_policy.clone(),
+            ..SecurityPolicy::default()
+        }
+    }
+
+    pub fn allows_mode(&self, mode: ExecutionMode) -> bool {
+        match &self.allowed_modes {
+            None => true,
+            Some(modes) => modes.contains(&mode),
+        }
+    }
+}
+
+/// Project-level explicit routing configuration (`routing:` in `WORKFLOW.md`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_provider: Option<ProviderId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub categories: BTreeMap<TaskCategory, ProviderId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,10 +261,52 @@ pub struct WorkflowConfig {
     pub hooks: HooksConfig,
     pub polling: PollingConfig,
     pub agent: AgentLimitsConfig,
-    pub codex: CodexConfig,
+    pub providers: BTreeMap<ProviderId, ProviderConfig>,
+    #[serde(default)]
+    pub routing: RoutingConfig,
+    #[serde(default)]
+    legacy_codex_default: bool,
     pub verification: VerificationConfig,
     #[serde(default)]
     pub interaction: InteractionConfig,
+}
+
+impl WorkflowConfig {
+    pub fn provider(&self, id: &ProviderId) -> Option<&ProviderConfig> {
+        self.providers.get(id)
+    }
+
+    pub fn provider_mut(&mut self, id: &ProviderId) -> Option<&mut ProviderConfig> {
+        self.providers.get_mut(id)
+    }
+
+    /// Returns the configured Codex provider entry, if present.
+    pub fn codex(&self) -> Option<&ProviderConfig> {
+        self.providers.get(&ProviderId::codex())
+    }
+
+    /// Returns a mutable reference to the configured Codex provider entry, if present.
+    pub fn codex_mut(&mut self) -> Option<&mut ProviderConfig> {
+        self.providers.get_mut(&ProviderId::codex())
+    }
+
+    /// Returns `true` when this workflow uses only the implicit Phase 1 Codex route
+    /// (a top-level `codex` block with no explicit `routing.default_provider`).
+    pub fn uses_legacy_codex_default(&self) -> bool {
+        self.legacy_codex_default && self.routing.default_provider.is_none()
+    }
+
+    /// Returns the project default provider (explicit `routing.default_provider` or implicit
+    /// legacy `codex` when the top-level block supplies the default).
+    pub fn effective_default_provider(&self) -> Option<ProviderId> {
+        if let Some(default) = &self.routing.default_provider {
+            Some(default.clone())
+        } else if self.uses_legacy_codex_default() {
+            Some(ProviderId::codex())
+        } else {
+            None
+        }
+    }
 }
 
 /// Parsed, strictly validated Symphony workflow with its effective file byte digest.
@@ -354,10 +436,24 @@ struct RawWorkflowConfig {
     polling: RawPollingConfig,
     #[serde(default)]
     agent: RawAgentLimitsConfig,
-    codex: RawCodexConfig,
+    #[serde(default)]
+    codex: Option<RawProviderConfig>,
+    #[serde(default)]
+    providers: BTreeMap<String, RawProviderConfig>,
+    #[serde(default)]
+    routing: RawRoutingConfig,
     verification: RawVerificationConfig,
     #[serde(default)]
     interaction: RawInteractionConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRoutingConfig {
+    #[serde(alias = "default")]
+    default_provider: Option<String>,
+    #[serde(default)]
+    categories: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -415,7 +511,7 @@ struct RawAgentLimitsConfig {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawCodexConfig {
+struct RawProviderConfig {
     #[serde(default)]
     command: Option<Vec<String>>,
     #[serde(default)]
@@ -425,6 +521,12 @@ struct RawCodexConfig {
     profile: Option<String>,
     #[serde(default)]
     approval_policy: Option<ApprovalPolicy>,
+    #[serde(default)]
+    authorized: Option<bool>,
+    #[serde(default)]
+    max_concurrent_agents: Option<u32>,
+    #[serde(default)]
+    allowed_modes: Option<Vec<ExecutionMode>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -472,7 +574,6 @@ fn validate_raw_config(raw: RawWorkflowConfig) -> Result<WorkflowConfig, Workflo
     }
 
     let base_ref = BaseRef::parse(&raw.workspace.base_ref)?;
-
     let hooks = validate_raw_hooks(raw.hooks)?;
 
     let interval_seconds = raw.polling.interval_seconds.unwrap_or(30);
@@ -556,96 +657,52 @@ fn validate_raw_config(raw: RawWorkflowConfig) -> Result<WorkflowConfig, Workflo
         });
     }
 
-    let codex_command = match raw.codex.command {
-        Some(argv) => {
-            if argv.is_empty() || argv[0].trim().is_empty() {
-                return Err(WorkflowError::InvalidField {
-                    field: "codex.command".to_owned(),
-                    reason: "command argv must be a non-empty array with a non-empty executable"
-                        .to_owned(),
-                });
-            }
-            for arg in &argv {
-                if arg.contains('\0') {
-                    return Err(WorkflowError::InvalidField {
-                        field: "codex.command".to_owned(),
-                        reason: "command arguments must contain no NUL".to_owned(),
-                    });
-                }
-                if contains_env_var_reference(arg) {
-                    return Err(WorkflowError::InvalidField {
-                        field: "codex.command".to_owned(),
-                        reason: "environment variable references are not supported in Phase 1"
-                            .to_owned(),
-                    });
-                }
-            }
-            argv
+    let mut providers = BTreeMap::new();
+    let legacy_codex_default = raw.codex.is_some();
+    if let Some(raw_codex) = raw.codex {
+        let codex_id = ProviderId::codex();
+        let cfg = validate_provider_config(&codex_id, "codex", raw_codex)?;
+        providers.insert(codex_id, cfg);
+    }
+
+    for (raw_key, raw_provider) in raw.providers {
+        let normalized_key = raw_key.trim().to_ascii_lowercase();
+        if raw_key != normalized_key {
+            return Err(WorkflowError::InvalidField {
+                field: format!("providers.{raw_key}"),
+                reason: format!(
+                    "malformed provider id `{raw_key}`; expected canonical lowercase `[a-z0-9][a-z0-9_-]*`"
+                ),
+            });
         }
-        None => vec![
-            "codex".to_owned(),
-            "app-server".to_owned(),
-            "--listen".to_owned(),
-            "stdio://".to_owned(),
-        ],
-    };
-
-    let account_class = raw.codex.account_class.unwrap_or(AccountClass::ChatGpt);
-    if account_class != AccountClass::ChatGpt {
-        return Err(WorkflowError::InvalidField {
-            field: "codex.account_class".to_owned(),
+        let provider_id = ProviderId::new(&raw_key).ok_or_else(|| WorkflowError::InvalidField {
+            field: format!("providers.{raw_key}"),
             reason: format!(
-                "unsupported account class `{account_class}`; Phase 1 requires `chatgpt`"
+                "malformed provider id `{raw_key}`; expected lowercase ASCII `[a-z0-9][a-z0-9_-]*`"
             ),
+        })?;
+        if providers.contains_key(&provider_id) {
+            return Err(WorkflowError::InvalidField {
+                field: format!("providers.{provider_id}"),
+                reason: format!(
+                    "duplicate provider configuration for `{provider_id}`; configure either top-level `codex` or `providers.{provider_id}`, not both"
+                ),
+            });
+        }
+        let prefix = format!("providers.{provider_id}");
+        let cfg = validate_provider_config(&provider_id, &prefix, raw_provider)?;
+        providers.insert(provider_id, cfg);
+    }
+
+    if providers.is_empty() {
+        return Err(WorkflowError::InvalidField {
+            field: "providers".to_owned(),
+            reason: "at least one provider must be configured under `codex` or `providers`"
+                .to_owned(),
         });
     }
 
-    let model = raw
-        .codex
-        .model
-        .as_deref()
-        .and_then(ModelId::new)
-        .ok_or_else(|| WorkflowError::InvalidField {
-            field: "codex.model".to_owned(),
-            reason: "an explicit operator-controlled model is required".to_owned(),
-        })?;
-
-    let effort = raw
-        .codex
-        .effort
-        .ok_or_else(|| WorkflowError::InvalidField {
-            field: "codex.effort".to_owned(),
-            reason: "an explicit reasoning effort is required".to_owned(),
-        })?;
-
-    let profile = raw
-        .codex
-        .profile
-        .as_deref()
-        .and_then(ProfileName::new)
-        .ok_or_else(|| WorkflowError::InvalidField {
-            field: "codex.profile".to_owned(),
-            reason: format!("named confinement profile `{REQUIRED_PROFILE_NAME}` is required"),
-        })?;
-
-    if profile.as_str() != REQUIRED_PROFILE_NAME {
-        return Err(WorkflowError::InvalidField {
-            field: "codex.profile".to_owned(),
-            reason: format!(
-                "unsupported profile `{profile}`; Phase 1 pins named profile `{REQUIRED_PROFILE_NAME}`"
-            ),
-        });
-    }
-
-    let approval_policy = raw.codex.approval_policy.unwrap_or(ApprovalPolicy::Never);
-    if approval_policy != ApprovalPolicy::Never {
-        return Err(WorkflowError::InvalidField {
-            field: "codex.approval_policy".to_owned(),
-            reason: format!(
-                "unsupported approval policy `{approval_policy}`; Phase 1 requires `never`"
-            ),
-        });
-    }
+    let routing = validate_raw_routing(raw.routing, &providers)?;
 
     if raw.verification.commands.is_empty() {
         return Err(WorkflowError::InvalidField {
@@ -692,10 +749,14 @@ fn validate_raw_config(raw: RawWorkflowConfig) -> Result<WorkflowConfig, Workflo
         .interaction
         .consequential_actions
         .unwrap_or_else(ConsequentialAction::default_supervised_actions);
-    if consequential_actions.contains(&ConsequentialAction::Command) {
+    if consequential_actions.contains(&ConsequentialAction::Command)
+        && providers
+            .values()
+            .any(|p| p.approval_policy == ApprovalPolicy::Never)
+    {
         return Err(WorkflowError::InvalidField {
             field: "interaction.consequential_actions".to_owned(),
-            reason: "`command` approval gate is unsupported while `codex.approval_policy` is pinned to `never`; supported actions are `edit` and `delete`".to_owned(),
+            reason: "`command` approval gate is unsupported while a configured provider pins `approval_policy` to `never`; supported actions are `edit` and `delete`".to_owned(),
         });
     }
 
@@ -721,14 +782,9 @@ fn validate_raw_config(raw: RawWorkflowConfig) -> Result<WorkflowConfig, Workflo
             inactivity_timeout_seconds,
             task_timeout_seconds,
         },
-        codex: CodexConfig {
-            command: codex_command,
-            account_class,
-            model,
-            effort,
-            profile,
-            approval_policy,
-        },
+        providers,
+        routing,
+        legacy_codex_default,
         verification: VerificationConfig {
             commands: verification_commands,
             timeout_seconds: verification_timeout_seconds,
@@ -737,6 +793,275 @@ fn validate_raw_config(raw: RawWorkflowConfig) -> Result<WorkflowConfig, Workflo
             mode: raw.interaction.mode,
             consequential_actions,
         },
+    })
+}
+
+fn validate_provider_config(
+    provider_id: &ProviderId,
+    field_prefix: &str,
+    raw: RawProviderConfig,
+) -> Result<ProviderConfig, WorkflowError> {
+    let is_codex = provider_id.is_codex();
+
+    let command = match raw.command {
+        Some(argv) => {
+            validate_command_argv(&format!("{field_prefix}.command"), &argv)?;
+            argv
+        }
+        None if is_codex => vec![
+            "codex".to_owned(),
+            "app-server".to_owned(),
+            "--listen".to_owned(),
+            "stdio://".to_owned(),
+        ],
+        None => {
+            return Err(WorkflowError::InvalidField {
+                field: format!("{field_prefix}.command"),
+                reason: "command argv array is required for non-Codex providers".to_owned(),
+            });
+        }
+    };
+
+    let account_class = if is_codex {
+        let class = raw.account_class.unwrap_or(AccountClass::ChatGpt);
+        if class != AccountClass::ChatGpt {
+            return Err(WorkflowError::InvalidField {
+                field: format!("{field_prefix}.account_class"),
+                reason: format!("unsupported account class `{class}`; Phase 1 requires `chatgpt`"),
+            });
+        }
+        class
+    } else {
+        let class = raw
+            .account_class
+            .ok_or_else(|| WorkflowError::InvalidField {
+                field: format!("{field_prefix}.account_class"),
+                reason: "an explicit operator-authorized account_class is required".to_owned(),
+            })?;
+        if !class.is_known() {
+            return Err(WorkflowError::InvalidField {
+                field: format!("{field_prefix}.account_class"),
+                reason: format!(
+                    "unknown account class `{class}`; expected one of chatgpt, api_key, subscription, oauth, local, free"
+                ),
+            });
+        }
+        class
+    };
+
+    let model =
+        raw.model
+            .as_deref()
+            .and_then(ModelId::new)
+            .ok_or_else(|| WorkflowError::InvalidField {
+                field: format!("{field_prefix}.model"),
+                reason: "an explicit operator-controlled model is required".to_owned(),
+            })?;
+
+    let effort = if is_codex {
+        let eff = raw.effort.ok_or_else(|| WorkflowError::InvalidField {
+            field: format!("{field_prefix}.effort"),
+            reason: "an explicit reasoning effort is required".to_owned(),
+        })?;
+        Some(eff)
+    } else {
+        raw.effort
+    };
+
+    let profile = if is_codex {
+        let profile = raw
+            .profile
+            .as_deref()
+            .and_then(ProfileName::new)
+            .ok_or_else(|| WorkflowError::InvalidField {
+                field: format!("{field_prefix}.profile"),
+                reason: format!("named confinement profile `{REQUIRED_PROFILE_NAME}` is required"),
+            })?;
+        if profile.as_str() != REQUIRED_PROFILE_NAME {
+            return Err(WorkflowError::InvalidField {
+                field: format!("{field_prefix}.profile"),
+                reason: format!(
+                    "unsupported profile `{profile}`; Phase 1 pins named profile `{REQUIRED_PROFILE_NAME}`"
+                ),
+            });
+        }
+        profile
+    } else {
+        match raw.profile {
+            Some(raw_profile) => {
+                ProfileName::new(raw_profile).ok_or_else(|| WorkflowError::InvalidField {
+                    field: format!("{field_prefix}.profile"),
+                    reason: "profile name must not be empty".to_owned(),
+                })?
+            }
+            None => ProfileName::required(),
+        }
+    };
+
+    let approval_policy = raw.approval_policy.unwrap_or(ApprovalPolicy::Never);
+    if is_codex && approval_policy != ApprovalPolicy::Never {
+        return Err(WorkflowError::InvalidField {
+            field: format!("{field_prefix}.approval_policy"),
+            reason: format!(
+                "unsupported approval policy `{approval_policy}`; Phase 1 requires `never`"
+            ),
+        });
+    }
+
+    if let Some(0) = raw.max_concurrent_agents {
+        return Err(WorkflowError::InvalidField {
+            field: format!("{field_prefix}.max_concurrent_agents"),
+            reason: "per-provider concurrency limit must be at least 1".to_owned(),
+        });
+    }
+
+    let allowed_modes = match raw.allowed_modes {
+        None => None,
+        Some(modes) => {
+            if modes.is_empty() {
+                return Err(WorkflowError::InvalidField {
+                    field: format!("{field_prefix}.allowed_modes"),
+                    reason: "allowed_modes must not be empty when specified".to_owned(),
+                });
+            }
+            let mut deduped = Vec::new();
+            for m in modes {
+                if !deduped.contains(&m) {
+                    deduped.push(m);
+                }
+            }
+            Some(deduped)
+        }
+    };
+
+    Ok(ProviderConfig {
+        command,
+        account_class,
+        model,
+        effort,
+        profile,
+        approval_policy,
+        authorized: raw.authorized.unwrap_or(field_prefix == "codex"),
+        max_concurrent_agents: raw.max_concurrent_agents,
+        allowed_modes,
+    })
+}
+
+fn validate_command_argv(field: &str, argv: &[String]) -> Result<(), WorkflowError> {
+    if argv.is_empty() || argv[0].trim().is_empty() {
+        return Err(WorkflowError::InvalidField {
+            field: field.to_owned(),
+            reason: "command argv must be a non-empty array with a non-empty executable".to_owned(),
+        });
+    }
+    for arg in argv {
+        if arg.contains('\0') {
+            return Err(WorkflowError::InvalidField {
+                field: field.to_owned(),
+                reason: "command arguments must contain no NUL".to_owned(),
+            });
+        }
+        if contains_env_var_reference(arg) {
+            return Err(WorkflowError::InvalidField {
+                field: field.to_owned(),
+                reason: "environment variable references are not supported in Phase 1".to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_raw_routing(
+    raw: RawRoutingConfig,
+    providers: &BTreeMap<ProviderId, ProviderConfig>,
+) -> Result<RoutingConfig, WorkflowError> {
+    let default_provider = match raw.default_provider {
+        None => None,
+        Some(raw_default) => {
+            let trimmed = raw_default.trim();
+            if trimmed != raw_default {
+                return Err(WorkflowError::InvalidField {
+                    field: "routing.default_provider".to_owned(),
+                    reason: format!(
+                        "malformed provider id `{raw_default}`; must not have leading or trailing whitespace"
+                    ),
+                });
+            }
+            let id = ProviderId::new(trimmed).ok_or_else(|| WorkflowError::InvalidField {
+                field: "routing.default_provider".to_owned(),
+                reason: format!(
+                    "malformed provider id `{raw_default}`; expected lowercase ASCII `[a-z0-9][a-z0-9_-]*`"
+                ),
+            })?;
+            if !providers.contains_key(&id) {
+                return Err(WorkflowError::InvalidField {
+                    field: "routing.default_provider".to_owned(),
+                    reason: format!(
+                        "unknown provider `{id}`; configure it under `providers` (or `codex`)"
+                    ),
+                });
+            }
+            Some(id)
+        }
+    };
+
+    let mut categories = BTreeMap::new();
+    let mut seen_folded = BTreeSet::new();
+    for (raw_category, raw_provider) in raw.categories {
+        let folded = raw_category.trim().to_ascii_lowercase();
+        if !seen_folded.insert(folded.clone()) {
+            return Err(WorkflowError::InvalidField {
+                field: format!("routing.categories.{raw_category}"),
+                reason: format!("duplicate category route `{folded}`"),
+            });
+        }
+        if raw_category != folded {
+            return Err(WorkflowError::InvalidField {
+                field: format!("routing.categories.{raw_category}"),
+                reason: format!(
+                    "malformed category route `{raw_category}`; expected canonical lowercase `[a-z0-9][a-z0-9._-]*`"
+                ),
+            });
+        }
+        let category = TaskCategory::new(&raw_category).ok_or_else(|| {
+            WorkflowError::InvalidField {
+                field: format!("routing.categories.{raw_category}"),
+                reason: format!(
+                    "malformed category route `{raw_category}`; expected lowercase ASCII `[a-z0-9][a-z0-9._-]*`"
+                ),
+            }
+        })?;
+
+        let provider_trimmed = raw_provider.trim();
+        if provider_trimmed != raw_provider {
+            return Err(WorkflowError::InvalidField {
+                field: format!("routing.categories.{category}"),
+                reason: format!(
+                    "malformed provider id `{raw_provider}`; must not have leading or trailing whitespace"
+                ),
+            });
+        }
+        let provider_id =
+            ProviderId::new(provider_trimmed).ok_or_else(|| WorkflowError::InvalidField {
+                field: format!("routing.categories.{category}"),
+                reason: format!(
+                    "malformed provider id `{raw_provider}`; expected lowercase ASCII `[a-z0-9][a-z0-9_-]*`"
+                ),
+            })?;
+        if !providers.contains_key(&provider_id) {
+            return Err(WorkflowError::InvalidField {
+                field: format!("routing.categories.{category}"),
+                reason: format!(
+                    "unknown provider `{provider_id}`; configure it under `providers` (or `codex`)"
+                ),
+            });
+        }
+        categories.insert(category, provider_id);
+    }
+
+    Ok(RoutingConfig {
+        default_provider,
+        categories,
     })
 }
 

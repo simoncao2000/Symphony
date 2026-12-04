@@ -2,6 +2,7 @@
 import json
 import os
 import pathlib
+import subprocess
 import sys
 import time
 
@@ -65,6 +66,23 @@ def finish():
     sys.exit(0)
 
 
+def spawn_grandchild_and_record_pids():
+    grandchild = subprocess.Popen(
+        [
+            canonical,
+            "-c",
+            "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)",
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    tmp = f"{marker}.tmp"
+    pathlib.Path(tmp).write_text(f"{os.getpid()}\n{grandchild.pid}\n")
+    os.replace(tmp, marker)
+    return grandchild
+
+
 def turn(id_, status, error=None):
     return {"id": id_, "status": status, "items": [], "itemsView": "notLoaded", "error": error}
 
@@ -122,7 +140,7 @@ def config():
 
 assert read("initialize")["clientInfo"]["name"] == "symphony"
 if scenario == "hang":
-    pathlib.Path(marker).write_text(str(os.getpid()))
+    spawn_grandchild_and_record_pids()
     time.sleep(30)
 if scenario == "oversize":
     print("x" * (256 * 1024 + 1), flush=True)
@@ -182,8 +200,20 @@ if scenario in {"discover", "chunked", "rate"}:
     finish()
 
 request = read("thread/start")
-assert request == {"cwd": cwd, "ephemeral": True, "approvalPolicy": "never", "model": model,
-                   "modelProvider": "openai", "config": {"model_reasoning_effort": effort}}, request
+expected_thread_start = {
+    "cwd": cwd,
+    "ephemeral": True,
+    "approvalPolicy": "never",
+    "model": model,
+    "modelProvider": "openai",
+    "config": {"model_reasoning_effort": effort},
+}
+if scenario in {"read_only_write", "read_only_broader"}:
+    expected_thread_start["sandbox"] = "read-only"
+assert request == expected_thread_start, request
+if scenario == "hang_open":
+    spawn_grandchild_and_record_pids()
+    time.sleep(30)
 if scenario == "sandbox":
     fail(-32603, "sandbox-exec: execvp() failed: Operation not permitted")
     finish()
@@ -191,13 +221,20 @@ thread_id = "thread-b" if scenario == "usage_new" else "thread-a"
 thread = {"id": thread_id, "sessionId": thread_id, "cwd": cwd, "ephemeral": True,
           "cliVersion": "0.172.0", "createdAt": 1, "updatedAt": 1, "preview": "", "projectId": None,
           "modelProvider": "openai", "source": "cli", "status": {"type": "idle"}, "turns": []}
+sandbox_reply = (
+    {"type": "readOnly", "networkAccess": False}
+    if scenario == "read_only_write"
+    else {"type": "workspaceWrite", "writableRoots": [], "networkAccess": False,
+          "excludeTmpdirEnvVar": True, "excludeSlashTmp": True}
+)
 thread_reply = {"thread": thread, "cwd": cwd, "approvalPolicy": "never", "approvalsReviewer": "user",
                 "model": model, "modelProvider": "openai", "reasoningEffort": effort,
-                "sandbox": {"type": "workspaceWrite", "writableRoots": [], "networkAccess": False,
-                            "excludeTmpdirEnvVar": True, "excludeSlashTmp": True}}
+                "sandbox": sandbox_reply}
 if scenario == "happy":
     notify("thread/started", {"thread": thread}, "v2/ThreadStartedNotification")
 reply(thread_reply, "v2/ThreadStartResponse")
+if scenario == "read_only_broader":
+    finish()
 if scenario != "happy":
     notify("thread/started", {"thread": thread}, "v2/ThreadStartedNotification")
 
@@ -207,6 +244,17 @@ for index in range(2 if scenario == "happy" else 1):
     assert request["threadId"] == thread_id and request["effort"] == effort and request["model"] == model
     assert request["input"][0]["text"] == ("initial prompt" if index == 0 else "Continue."), request
     assert request["outputSchema"]["required"] == ["status", "summary"]
+    if scenario in {"read_only_write", "confinement_probe"}:
+        notify(
+            "item/started",
+            {
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "startedAtMs": 1,
+                "item": {"type": "commandExecution", "id": "probe", "text": scenario},
+            },
+            "v2/ItemStartedNotification",
+        )
     if scenario == "happy" and index == 0:
         notify("item/agentMessage/delta", {"threadId": thread_id, "turnId": turn_id, "itemId": "msg", "delta": "partial"},
                "v2/AgentMessageDeltaNotification")
@@ -250,12 +298,24 @@ for index in range(2 if scenario == "happy" else 1):
             complete("interrupted")
         finish()
     if scenario == "disconnect":
-        sys.exit(9)
+        spawn_grandchild_and_record_pids()
+        os._exit(9)
     if scenario == "delayed":
         time.sleep(0.12)
     if scenario.startswith("usage"):
         for count in {"usage": [100, 100, 90, 140], "usage_replay": [140], "usage_new": [10, None]}[scenario]:
             usage(count)
+    if scenario in {"read_only_write", "confinement_probe"}:
+        notify(
+            "item/started",
+            {
+                "threadId": thread_id,
+                "turnId": turn_id,
+                "startedAtMs": 1,
+                "item": {"type": "commandExecution", "id": "probe", "text": scenario},
+            },
+            "v2/ItemStartedNotification",
+        )
     if scenario == "happy" and index == 0:
         notify("item/started", {"threadId": thread_id, "turnId": turn_id, "startedAtMs": 1,
                "item": {"type": "plan", "id": "plan", "text": "work"}}, "v2/ItemStartedNotification")
