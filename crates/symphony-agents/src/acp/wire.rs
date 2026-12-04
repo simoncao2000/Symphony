@@ -109,8 +109,11 @@ pub fn classify_rpc_error(code: i64, message: &str, data: &Value) -> AgentError 
     if code == -32601
         || (code == -32602
             && (normalized.contains("unknown model")
+                || normalized.contains("model not found")
                 || normalized.contains("unknown mode")
+                || normalized.contains("mode not found")
                 || normalized.contains("unknown config")
+                || normalized.contains("effort not found")
                 || normalized.contains("thinking level")
                 || normalized.contains("not offered")
                 || normalized.contains("unsupported")))
@@ -211,6 +214,8 @@ pub struct ModeInfo {
 #[serde(rename_all = "camelCase")]
 pub struct ConfigOption {
     pub id: String,
+    #[serde(default)]
+    pub category: Option<String>,
     #[serde(default)]
     pub current_value: Option<String>,
     #[serde(default)]
@@ -538,6 +543,22 @@ mod tests {
         ));
         assert!(matches!(
             classify_rpc_error(-32602, "Unknown model ID: foo", &Value::Null),
+            AgentError::Unsupported { .. }
+        ));
+        assert!(matches!(
+            classify_rpc_error(
+                -32602,
+                "Invalid params: model not found: opencode/no-such-model",
+                &Value::Null
+            ),
+            AgentError::Unsupported { .. }
+        ));
+        assert!(matches!(
+            classify_rpc_error(
+                -32602,
+                "Invalid params: effort not found: ultra",
+                &Value::Null
+            ),
             AgentError::Unsupported { .. }
         ));
         assert!(matches!(
