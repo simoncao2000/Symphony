@@ -3,7 +3,7 @@
 ## Baseline
 - **Branch**: `phase-4` (from the Phase 4 plan commit `15e0c14`)
 - **Plan**: [PHASE-4-PLAN.md](PHASE-4-PLAN.md)
-- **Status**: **Gate reached.** 4A–4E are implemented, reviewed and committed. Live checks passed for Codex, Claude Code, Antigravity and OpenCode under the 4E security model.
+- **Status**: **ACCEPTED AT PHASE 4 GATE** (operator approved; merged to `main`). 4A–4E are implemented, reviewed and committed. Live checks passed for Codex, Claude Code, Antigravity and OpenCode under the 4E security model.
 
 ## Security decisions (operator)
 - **Original decision:** Phase 4 first shipped a strict-only policy. Symphony ran its own sandbox canary and refused any provider whose isolation it could not prove. That refused Claude Code and Antigravity.
