@@ -1,8 +1,8 @@
-# Symphony (Rust, Phases 1–3)
+# Symphony (Rust, Phases 1–5)
 
-A local-first Rust CLI that takes an eligible task from a queue to a **verified Git worktree ready for human review**. One foreground service runs the scheduling loop; its registered agent is a private [Codex App Server](https://developers.openai.com/codex/app-server/) process using an authorized ChatGPT login, and its only tracker is a local SQLite task queue.
+A local-first Rust CLI that takes an eligible task from a queue to a **verified Git worktree ready for human review**. One foreground service runs the scheduling loop; its registered agents use authorized native logins (`codex`, `claude`, `antigravity-acp`, `opencode`), and its only tracker is a local SQLite task queue.
 
-Phase 1 and Phase 2 are accepted on fixture-verified evidence; the live subscription-backed Codex check (F2) is **still open** pending separate operator authorization; see [docs/PHASE-1-PROGRESS.md](docs/PHASE-1-PROGRESS.md). Phase 2 adds supervised workspace lifecycle hooks, validated live workflow reload, and conservative terminal workspace cleanup with restart recovery; see [docs/PHASE-2-PROGRESS.md](docs/PHASE-2-PROGRESS.md). Phase 3 adds four human-interaction modes on the same engine (`auto`, `supervised`, `collaborate`, `learn`), verified with scripted providers and deterministic fixtures; no live provider check for Phase 3 has run yet. See [docs/PHASE-3-PLAN.md](docs/PHASE-3-PLAN.md). Phase 4A adds explicit provider routing and a reusable scripted adapter contract. See [docs/PHASE-4-PLAN.md](docs/PHASE-4-PLAN.md).
+Phase 1 and Phase 2 are accepted on fixture-verified evidence; the live subscription-backed Codex check (F2) is **still open** pending separate operator authorization; see [docs/PHASE-1-PROGRESS.md](docs/PHASE-1-PROGRESS.md). Phase 2 adds supervised workspace lifecycle hooks, validated live workflow reload, and conservative terminal workspace cleanup with restart recovery; see [docs/PHASE-2-PROGRESS.md](docs/PHASE-2-PROGRESS.md). Phase 3 adds four human-interaction modes on the same engine (`auto`, `supervised`, `collaborate`, `learn`), verified with scripted providers and deterministic fixtures; no live provider check for Phase 3 has run yet. See [docs/PHASE-3-PLAN.md](docs/PHASE-3-PLAN.md). Phase 4 adds explicit provider routing, multi-provider adapters, and the reusable scripted adapter contract; see [docs/PHASE-4-PLAN.md](docs/PHASE-4-PLAN.md). Phase 5 adds ordered fallback, shared-quota cooldowns, teardown-confirmed transfer, and replay-safe usage/limit visibility, verified with scripted providers and deterministic fixtures (live multi-provider fallback remains open pending separate operator authorization); see [docs/PHASE-5-PLAN.md](docs/PHASE-5-PLAN.md).
 
 ## Attribution
 
@@ -79,6 +79,43 @@ A task keeps its pinned provider, model, account class, effort, and profile acro
 
 Raising or removing a provider concurrency limit requires reload authorization. Removing a category route also requires it when tasks would move to a different default provider. The service keeps using the active workflow while it checks the providers affected by the change.
 
+### Ordered fallback, shared quotas, and usage visibility (Phase 5)
+
+Routes stay pinned to a single provider by default. To permit deterministic switching on specific failures, configure `routing.fallback` (and optional `routing.category_fallbacks.<category>`), assign shared-pool providers to a common `providers.<id>.quota_group`, and optionally set an advisory token threshold via `agent.advisory_token_budget` (or `SYMPHONY_ADVISORY_TOKEN_BUDGET`):
+
+```yaml
+agent:
+  advisory_token_budget: 25000
+providers:
+  codex:
+    command: [codex, app-server]
+    account_class: chatgpt
+    model: gpt-6.2-sol
+    profile: symphony-worktree
+    authorized: true
+    quota_group: openai-pool
+  opencode:
+    command: [opencode, acp]
+    account_class: oauth
+    model: opencode/deepseek-v4.1-flash-free
+    profile: symphony-p1
+    authorized: true
+    quota_group: opencode-free
+routing:
+  default_provider: codex
+  fallback:
+    alternatives: [opencode]
+    on_failures: [rate_limited, transient]
+```
+
+Runtime fallback waits for a confirmed teardown receipt from the prior worker before launching the next eligible authorized alternative with a fresh session and bounded, redacted handoff feedback. Shared `quota_group` cooldowns persist in SQLite and exclude sibling providers in the same group without affecting independent groups.
+
+`symphony status [--json]` and `symphony task show <ID> [--json]` report:
+- Fallback decisions (trigger class, ordered excluded candidates, chosen route, or `fallback_exhausted` stop reason when no eligible alternative remains).
+- Active quota-group cooldowns and advisory provider-reported rate-limit windows.
+- Replay-safe usage rollups per task, provider, and `quota_group`, preserving `unknown` coverage (never coerced to `0`) and reporting mixed totals as `partial`.
+- Independently `[enforced]` ceilings (`max_concurrent_agents`, `max_task_turns`, `task_timeout_seconds`) distinct from `[advisory]` budgets and provider-reported limits.
+
 ## Verification recipe
 
 [`fixtures/verify_cli_recipe.sh`](fixtures/verify_cli_recipe.sh) is the single executable CLI check. It builds a disposable Git repo and workflow, runs the real binary against the scripted Codex fixture (`crates/symphony-cli/tests/e_codex_stdio.py`) through `preflight`, `start`, `status --json`, `task add`, `task show --json`, `logs --json`, `task verify`, `task done`, and `stop`, then asserts no leaked processes. It uses no live provider.
@@ -90,6 +127,8 @@ cargo build --workspace && fixtures/verify_cli_recipe.sh   # prints RECIPE OK, e
 Phase 2 policy and recovery fixtures: `cargo test -p symphony-core --test phase2_lifecycle` and `cargo test -p symphony-cli --test phase2_exit_check`.
 
 Phase 3 policy and interaction fixtures: `cargo test -p symphony-core --test phase3_interaction`. These use scripted providers and deterministic clocks; they are fixture-verified behavior, not a live provider check.
+
+Phase 5 ordered fallback, shared-quota, and accounting fixtures: `cargo test -p symphony-cli --test phase5_fallback_exit_check` and `cargo test -p symphony-cli --test phase5c_accounting_cli`. These use scripted providers and deterministic fixtures, not live providers.
 
 Full gate: `cargo fmt --all -- --check`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo build --workspace`.
 
