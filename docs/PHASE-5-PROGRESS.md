@@ -3,7 +3,7 @@
 ## Baseline
 - **Branch**: `phase-5` (from `main` at `4d8b6d4`)
 - **Plan**: [PHASE-5-PLAN.md](PHASE-5-PLAN.md)
-- **Status**: **READY FOR PHASE 5 GATE** (awaiting operator acceptance before fast-forward merge to `main`). 5A, 5B, 5C, scripted exit checks, M1 idle resource measurement, and live verification are complete and committed on `phase-5`.
+- **Status**: **ACCEPTED AT PHASE 5 GATE** (operator approved; merged to `main`). 5A, 5B, 5C, scripted exit checks, M1 idle resource measurement, and live verification are complete and committed.
 
 ## Operator decisions
 - **Plan & live checks (2026-12-04):** Operator approved the Phase 5 plan and authorized live provider checks.
