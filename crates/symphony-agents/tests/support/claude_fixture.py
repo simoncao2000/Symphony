@@ -8,6 +8,11 @@ import uuid
 
 scenario, marker = setup
 args = sys.argv[1:]
+worker_tmp = os.path.realpath(os.environ["CLAUDE_CODE_TMPDIR"])
+settings_dir = os.path.realpath(os.path.dirname(args[args.index("--settings") + 1]))
+assert os.path.isdir(worker_tmp) and os.path.dirname(worker_tmp) == settings_dir
+if "--session-id" in args or "--resume" in args:
+    assert os.path.commonpath([os.getcwd(), worker_tmp]) != os.getcwd()
 settings = json.load(open(args[args.index("--settings") + 1]))
 assert args[args.index("--setting-sources") + 1] == ""
 assert args[args.index("--permission-mode") + 1] == "dontAsk"

@@ -7,16 +7,28 @@ worktree=$2
 access=$3
 shift 3
 
-profile='(version 1)(allow default)'
-if [ "$mode" != write-open ]; then
-    profile="$profile(deny file-write*)"
-    if [ "$access" = write ]; then
-        profile="$profile"'(allow file-write* (subpath (param "WORKTREE")))'
-    fi
-    profile="$profile"'(deny file-write* (subpath (param "GIT_METADATA")))'
+profile='(version 1)(deny default)(allow process-exec process-fork)(allow sysctl-read)
+(allow signal process-info* (target same-sandbox))
+(allow file-read* (literal "/") (subpath "/bin") (subpath "/usr/bin") (subpath "/usr/lib")
+  (subpath "/System/Library") (subpath "/dev") (subpath (param "WORKTREE")))'
+# Seatbelt without deny-default: LaunchServices can start apps outside the sandbox.
+if [ "$mode" = launch-open ]; then
+    profile='(version 1)(allow default)(deny network*)(deny file-write*)
+(allow file-write* (literal "/dev/null"))
+(deny file-read* (subpath (param "TMP")))(allow file-read* (subpath (param "WORKTREE")))'
 fi
-if [ "$mode" != network-open ]; then
-    profile="$profile(deny network*)"
+if [ "$mode" = read-open ]; then
+    profile="$profile(allow file-read*)"
+fi
+if [ "$mode" = write-open ]; then
+    profile="$profile(allow file-write*)"
+elif [ "$access" = write ]; then
+    profile="$profile"'(allow file-write* (subpath (param "WORKTREE")))
+        (deny file-write* (subpath (param "GIT_METADATA")))'
+fi
+if [ "$mode" = network-open ]; then
+    profile="$profile(allow network*)"
 fi
 
-exec /usr/bin/sandbox-exec -D "WORKTREE=$worktree" -D "GIT_METADATA=$worktree/.git" -p "$profile" "$@"
+tmp=$(cd "${TMPDIR:-/tmp}" && pwd -P)
+exec /usr/bin/sandbox-exec -D "TMP=$tmp" -D "WORKTREE=$worktree" -D "GIT_METADATA=$worktree/.git" -p "$profile" "$@"

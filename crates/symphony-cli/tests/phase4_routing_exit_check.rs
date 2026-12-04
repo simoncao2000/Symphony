@@ -63,6 +63,7 @@ enum SandboxFixture {
     ApprovalOnly,
     NetworkOpen,
     WriteOpen,
+    LaunchOpen,
     NoCanary,
     ForgedReport,
     Unknown,
@@ -174,6 +175,7 @@ impl Agent for ScriptedAdapter {
             SandboxFixture::Proven => "proven",
             SandboxFixture::NetworkOpen => "network-open",
             SandboxFixture::WriteOpen => "write-open",
+            SandboxFixture::LaunchOpen => "launch-open",
             SandboxFixture::NoCanary => {
                 let mut command = Command::new("/bin/sh");
                 command.args([
@@ -1153,6 +1155,10 @@ async fn strict_native_isolation_blocks_unproven_routes_before_discovery() {
         (
             SandboxFixture::WriteOpen,
             "did not prove outside-worktree write denial",
+        ),
+        (
+            SandboxFixture::LaunchOpen,
+            "did not prove detached launch isolation: a sandboxed process launched an application",
         ),
         (
             SandboxFixture::NoCanary,

@@ -1,20 +1,20 @@
 //! OpenCode CLI (`opencode acp`) adapter built on the shared ACP stdio transport/session
 //! and macOS Seatbelt `config.shell` tool confinement.
 
+mod config;
 pub mod sandbox;
 
 use std::{
     collections::BTreeMap,
     env, fs, io,
     path::{Path, PathBuf},
-    sync::Mutex,
     time::Duration,
 };
 
 use serde_json::{Value, json};
 use symphony_core::{
     agent::{AdapterBuildContext, Agent, AgentError, AgentFactory, RunContext, Session},
-    confinement::{NativeApproval, NativeSecurity, SandboxProbe},
+    confinement::{NativeApproval, NativeSecurity, SandboxProbe, verify_native_sandbox},
     policy::{
         AccountClass, AccountObservation, ApprovalPolicy, AuthorizedExecution, Availability,
         CapabilityStatus, ConfinementKind, ModelCapability, ModelId, ProfileConfinement,
@@ -36,9 +36,9 @@ use crate::acp::{
     },
 };
 
-use self::sandbox::{
-    WorkerSandbox, build_confinement_config, is_seatbelt_available, prepare_worker_sandbox,
-    run_effective_config_probe,
+use self::{
+    config::{build_confinement_config, run_effective_config_probe},
+    sandbox::{WorkerSandbox, is_seatbelt_available, prepare_worker_sandbox, toolchain_home},
 };
 
 /// Canonical provider identifier for the OpenCode adapter.
@@ -133,8 +133,6 @@ pub struct OpenCodeAgent {
     executable: PathBuf,
     worktree: Option<(WorktreeManager, WorktreeRecord)>,
     timeout: Duration,
-    /// Retains per-probe temp directories holding Seatbelt profiles and wrappers until drop.
-    probe_dirs: Mutex<Vec<TempDir>>,
 }
 
 struct IsolatedEnv {
@@ -159,7 +157,6 @@ impl OpenCodeAgent {
             executable,
             worktree: None,
             timeout: STARTUP_TIMEOUT,
-            probe_dirs: Mutex::new(Vec::new()),
         })
     }
 
@@ -200,7 +197,13 @@ impl OpenCodeAgent {
             fs::create_dir_all(dir).map_err(local_io)?;
         }
         let cwd = worktree.map_or(scratch_work, |record| record.worktree_path.clone());
-        let sandbox = prepare_worker_sandbox(&private, &cwd, read_only)?;
+        let sandbox = prepare_worker_sandbox(
+            &private,
+            &cwd,
+            read_only,
+            worktree.map(|r| r.git_common_dir.as_path()),
+            toolchain_home().as_deref(),
+        )?;
         let config_value = build_confinement_config(&sandbox.wrapper_path)?;
         let config_json = serde_json::to_string(&config_value)
             .map_err(|_| protocol("failed to serialize OPENCODE_CONFIG_CONTENT"))?;
@@ -556,6 +559,13 @@ impl OpenCodeAgent {
             return Err(denied("run context does not match the registered worktree"));
         }
 
+        verify_native_sandbox(
+            self,
+            &self.provider_config.security_policy(),
+            Some(&context.worktree_path),
+            context.read_only,
+        )
+        .await?;
         let iso = self.prepare_isolated_env(Some(record), context.read_only)?;
         self.verify_effective_config(&iso).await?;
         let acp_cmd = self.build_acp_command(&iso);
@@ -618,15 +628,25 @@ impl Agent for OpenCodeAgent {
         &self,
         probe: SandboxProbe<'_>,
     ) -> Result<std::process::Command, AgentError> {
-        let dir = TempDir::new().map_err(local_io)?;
-        let sandbox = prepare_worker_sandbox(dir.path(), probe.worktree, probe.read_only)?;
+        // Compare canonical paths so `/var` and `/private/var` aliases get the session profile.
+        let probe_real = fs::canonicalize(probe.worktree).ok();
+        let common = self
+            .worktree
+            .as_ref()
+            .filter(|(_, r)| {
+                probe_real.is_some() && fs::canonicalize(&r.worktree_path).ok() == probe_real
+            })
+            .map(|(manager, _)| manager.git_common_dir());
+        let sandbox = prepare_worker_sandbox(
+            probe.scratch,
+            probe.worktree,
+            probe.read_only,
+            common,
+            toolchain_home().as_deref(),
+        )?;
         let mut command = std::process::Command::new(&sandbox.wrapper_path);
         // Invoke the wrapper via the exact `-c` path OpenCode's `Shell.create` uses.
         command.arg("-c").arg("exec \"$@\"").arg("symphony-probe");
-        self.probe_dirs
-            .lock()
-            .expect("OpenCode probe_dirs mutex poisoned")
-            .push(dir);
         Ok(command)
     }
 
