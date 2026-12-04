@@ -44,14 +44,15 @@ pub use interaction::{
 pub use journal::{
     CancelOutcome, ClaimReceipt, ClaimRequest, GenerationRecord, Journal, JournalError,
     JournalEventRecord, JournalState, JournalTaskRecord, OperatorRetryRequest, ProviderHealth,
-    ProviderStatus, ReconciliationReport, SeedJournalTask, ServiceMetaRecord,
+    ProviderStatus, QuotaCooldown, ReconciliationReport, SeedJournalTask, ServiceMetaRecord,
     compute_failure_backoff_seconds,
 };
 pub use policy::{
     AccountClass, AccountObservation, ApprovalPolicy, AuthorizationError, AuthorizedExecution,
-    Availability, CODEX_PROVIDER_ID, CapabilityStatus, ModelCapability, ModelId, NativeSecurity,
-    ProfileName, ProviderCapabilities, ProviderId, REQUIRED_PROFILE_NAME, ReasoningEffort,
-    SecurityControl, TaskCategory, authorize_discovery, authorize_provider_discovery,
+    Availability, CODEX_PROVIDER_ID, CapabilityStatus, FailureClass, ModelCapability, ModelId,
+    NativeSecurity, ProfileName, ProviderCapabilities, ProviderId, QuotaGroupId,
+    REQUIRED_PROFILE_NAME, ReasoningEffort, SecurityControl, TaskCategory, authorize_discovery,
+    authorize_provider_discovery,
 };
 pub use prompt::{MAX_PROMPT_TEMPLATE_BYTES, PromptError, PromptTemplate};
 pub use reload::{
@@ -59,8 +60,8 @@ pub use reload::{
     WorkflowFileFingerprint, check_permission_expansion,
 };
 pub use routing::{
-    ResolvedRoute, RouteCheckOutcome, RouteIneligibleKind, RouteMatchRule, RoutePrecheck,
-    TaskRouteStatus, resolve_task_route,
+    ExcludedCandidate, FallbackDecision, ResolvedRoute, RouteCheckOutcome, RouteIneligibleKind,
+    RouteMatchRule, RoutePrecheck, TaskRouteStatus, resolve_task_route,
 };
 pub use scheduler::{
     ActiveWorkerSummary, Scheduler, SchedulerControl, SchedulerHandle, SchedulerStatus,
@@ -78,10 +79,10 @@ pub use tracker::{
     TrackerState,
 };
 pub use workflow::{
-    AgentLimitsConfig, BaseRef, DEFAULT_HOOK_TIMEOUT_MS, HooksConfig, MAX_FRONT_MATTER_BYTES,
-    MAX_WORKFLOW_BYTES, PollingConfig, ProviderConfig, RoutingConfig, TrackerConfig, TrackerKind,
-    VerificationCommand, VerificationConfig, Workflow, WorkflowConfig, WorkflowError,
-    WorkspaceConfig,
+    AgentLimitsConfig, BaseRef, DEFAULT_HOOK_TIMEOUT_MS, FallbackPolicyConfig, HooksConfig,
+    MAX_FRONT_MATTER_BYTES, MAX_WORKFLOW_BYTES, PollingConfig, ProviderConfig, RoutingConfig,
+    TrackerConfig, TrackerKind, VerificationCommand, VerificationConfig, Workflow, WorkflowConfig,
+    WorkflowError, WorkspaceConfig,
 };
 pub use worktree::{
     PreparedWorktree, WorktreeError, WorktreeFileStatus, WorktreeInspection, WorktreeManager,

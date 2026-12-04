@@ -69,6 +69,68 @@ impl FromStr for ProviderId {
     }
 }
 
+/// Operator-defined identity for providers that share a rate limit.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct QuotaGroupId(String);
+
+impl QuotaGroupId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for QuotaGroupId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl TryFrom<String> for QuotaGroupId {
+    type Error = String;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl FromStr for QuotaGroupId {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if is_valid_slug(value) {
+            Ok(Self(value.to_owned()))
+        } else {
+            Err(format!(
+                "invalid quota group `{value}`; expected lowercase ASCII `[a-z0-9][a-z0-9_-]*` (max {MAX_IDENTIFIER_LEN} chars)"
+            ))
+        }
+    }
+}
+
+/// A failure the operator can explicitly permit as a fallback trigger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureClass {
+    Transient,
+    RateLimited,
+    Authentication,
+    Unsupported,
+    Permanent,
+}
+
+impl fmt::Display for FailureClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Transient => "transient",
+            Self::RateLimited => "rate_limited",
+            Self::Authentication => "authentication",
+            Self::Unsupported => "unsupported",
+            Self::Permanent => "permanent",
+        })
+    }
+}
+
 /// Validated lowercase task routing category (e.g. `backend`, `docs`, `review`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String")]

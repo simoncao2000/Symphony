@@ -10,8 +10,8 @@ use thiserror::Error;
 use crate::domain::{Attempt, Issue, WorkflowDigest};
 use crate::interaction::{ConsequentialAction, ExecutionMode, InteractionConfig};
 use crate::policy::{
-    AccountClass, ApprovalPolicy, ModelId, ProfileName, ProviderId, REQUIRED_PROFILE_NAME,
-    ReasoningEffort, TaskCategory,
+    AccountClass, ApprovalPolicy, FailureClass, ModelId, ProfileName, ProviderId, QuotaGroupId,
+    REQUIRED_PROFILE_NAME, ReasoningEffort, TaskCategory,
 };
 use crate::prompt::{PromptError, PromptTemplate};
 
@@ -186,6 +186,8 @@ pub struct ProviderConfig {
     /// supported by the adapter's capability report).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_modes: Option<Vec<ExecutionMode>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_group: Option<QuotaGroupId>,
 }
 
 impl ProviderConfig {
@@ -204,6 +206,35 @@ pub struct RoutingConfig {
     pub default_provider: Option<ProviderId>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub categories: BTreeMap<TaskCategory, ProviderId>,
+    #[serde(default, skip_serializing_if = "FallbackPolicyConfig::is_empty")]
+    pub fallback: FallbackPolicyConfig,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub category_fallbacks: BTreeMap<TaskCategory, FallbackPolicyConfig>,
+}
+
+impl RoutingConfig {
+    pub fn fallback_for(&self, category: Option<&TaskCategory>) -> &FallbackPolicyConfig {
+        category
+            .and_then(|category| self.category_fallbacks.get(category))
+            .unwrap_or(&self.fallback)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FallbackPolicyConfig {
+    pub alternatives: Vec<ProviderId>,
+    pub on_failures: Vec<FailureClass>,
+}
+
+impl FallbackPolicyConfig {
+    fn is_empty(&self) -> bool {
+        self.alternatives.is_empty() && self.on_failures.is_empty()
+    }
+
+    pub fn permits(&self, failure: FailureClass) -> bool {
+        !self.alternatives.is_empty() && self.on_failures.contains(&failure)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -447,6 +478,10 @@ struct RawRoutingConfig {
     default_provider: Option<String>,
     #[serde(default)]
     categories: BTreeMap<String, String>,
+    #[serde(default)]
+    fallback: FallbackPolicyConfig,
+    #[serde(default)]
+    category_fallbacks: BTreeMap<TaskCategory, FallbackPolicyConfig>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -520,6 +555,7 @@ struct RawProviderConfig {
     max_concurrent_agents: Option<u32>,
     #[serde(default)]
     allowed_modes: Option<Vec<ExecutionMode>>,
+    quota_group: Option<QuotaGroupId>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -926,6 +962,7 @@ fn validate_provider_config(
         authorized: raw.authorized.unwrap_or(field_prefix == "codex"),
         max_concurrent_agents: raw.max_concurrent_agents,
         allowed_modes,
+        quota_group: raw.quota_group,
     })
 }
 
@@ -1041,10 +1078,43 @@ fn validate_raw_routing(
         categories.insert(category, provider_id);
     }
 
+    validate_fallback_policy("routing.fallback", &raw.fallback, providers)?;
+    for (category, policy) in &raw.category_fallbacks {
+        validate_fallback_policy(
+            &format!("routing.category_fallbacks.{category}"),
+            policy,
+            providers,
+        )?;
+    }
+
     Ok(RoutingConfig {
         default_provider,
         categories,
+        fallback: raw.fallback,
+        category_fallbacks: raw.category_fallbacks,
     })
+}
+
+fn validate_fallback_policy(
+    field: &str,
+    policy: &FallbackPolicyConfig,
+    providers: &BTreeMap<ProviderId, ProviderConfig>,
+) -> Result<(), WorkflowError> {
+    let mut seen = BTreeSet::new();
+    for alternative in &policy.alternatives {
+        let reason = if !seen.insert(alternative) {
+            format!("duplicate fallback provider `{alternative}`")
+        } else if !providers.contains_key(alternative) {
+            format!("unknown provider `{alternative}`; configure it under `providers` (or `codex`)")
+        } else {
+            continue;
+        };
+        return Err(WorkflowError::InvalidField {
+            field: format!("{field}.alternatives"),
+            reason,
+        });
+    }
+    Ok(())
 }
 
 fn validate_raw_hooks(raw: RawHooksConfig) -> Result<HooksConfig, WorkflowError> {
