@@ -1,7 +1,7 @@
 # Phase 5 Progress Ledger — Ordered Fallback, Shared Quotas, and Usage Visibility
 
 ## Baseline
-- **Branch**: `phase-5` (from `main` at `4d8b6d4`)
+- **Branch**: `phase-5` (from `main` at `f097a1a`)
 - **Plan**: [PHASE-5-PLAN.md](PHASE-5-PLAN.md)
 - **Status**: **ACCEPTED AT PHASE 5 GATE** (operator approved; merged to `main`). 5A, 5B, 5C, scripted exit checks, M1 idle resource measurement, and live verification are complete and committed.
 
@@ -15,11 +15,11 @@
 
 | Milestone | Commit | Status | Implemented / reviewed by |
 | --- | --- | --- | --- |
-| 5A Ordered fallback policy, shared-quota cooldowns, SQLite V5 | `a35494a` | Done; independent review APPROVE | `codex/gpt-6.2-sol` high; review `claudeAgent/claude-sonnet-5-5` high |
-| 5B Runtime fallback execution, outcome classification, teardown gating, bounded handoff, SQLite V6 | `4728722` | Done; independent review APPROVE | `antigravity/gemini-4-neon` high; review `claudeAgent/claude-sonnet-5-5` high |
-| 5C Usage accounting rollups, unknown-usage fix, advisory provider limits, enforced vs advisory budgets, CLI visibility, SQLite V7 | `a577c99` | Done; independent review APPROVE (Findings 1 & 2 fixed before commit) | `codex/gpt-6.2-sol` high (partial, hit usage limit); handoff `antigravity/gemini-4-neon` high; review `claudeAgent/claude-sonnet-5-5` high |
-| Phase 5 CLI exit-check suite and Phase 5 docs (`SPEC.md`, `README.md`) | `6afb464` | Done | `antigravity/gemini-4-neon` medium |
-| Live-check bug fixes (`adapters.rs` `Unsupported` -> `MissingCapability`, live `agy usage --json` snake_case parser) | `5864457` | Done; live re-verified | `antigravity/gemini-4-neon` medium |
+| 5A Ordered fallback policy, shared-quota cooldowns, SQLite V5 | `74cf9d3` | Done; independent review APPROVE | `codex/gpt-6.2-sol` high; review `claudeAgent/claude-sonnet-5-5` high |
+| 5B Runtime fallback execution, outcome classification, teardown gating, bounded handoff, SQLite V6 | `9197bcc` | Done; independent review APPROVE | `antigravity/gemini-4-neon` high; review `claudeAgent/claude-sonnet-5-5` high |
+| 5C Usage accounting rollups, unknown-usage fix, advisory provider limits, enforced vs advisory budgets, CLI visibility, SQLite V7 | `72f8ce4` | Done; independent review APPROVE (Findings 1 & 2 fixed before commit) | `codex/gpt-6.2-sol` high (partial, hit usage limit); handoff `antigravity/gemini-4-neon` high; review `claudeAgent/claude-sonnet-5-5` high |
+| Phase 5 CLI exit-check suite and Phase 5 docs (`SPEC.md`, `README.md`) | `70e9b8b` | Done | `antigravity/gemini-4-neon` medium |
+| Live-check bug fixes (`adapters.rs` `Unsupported` -> `MissingCapability`, live `agy usage --json` snake_case parser) | `ae87921` | Done; live re-verified | `antigravity/gemini-4-neon` medium |
 
 ## Acceptance checks
 
