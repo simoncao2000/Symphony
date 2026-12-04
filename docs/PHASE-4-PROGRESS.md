@@ -3,7 +3,7 @@
 ## Baseline
 - **Branch**: `phase-4` (from the Phase 4 plan commit `15e0c14`)
 - **Plan**: [PHASE-4-PLAN.md](PHASE-4-PLAN.md)
-- **Status**: **Gate pending.** 4A–4D are implemented, reviewed and committed. The Codex live check is pending, and the OpenCode live edit is open (free-tier quota).
+- **Status**: **Gate reached.** 4A–4D are implemented, reviewed and committed. The Codex live check passed. Three adapter live checks stay open: OpenCode (free-tier quota), and Claude Code and Antigravity (refused by strict policy). Per the plan, a missing entitlement leaves a live check open rather than blocking the gate.
 
 ## Security decisions (operator)
 - Symphony owns one central `SecurityPolicy`. Enforcement reuses each provider's native sandbox and approval mechanism. There is no Symphony-owned sandbox launcher or inference proxy.
@@ -42,7 +42,7 @@
 | Live: OpenCode | OPEN. Canary admission, session open, rate-limit classification and teardown were observed. The first turn returned "Free usage limit reached" on four free models, so the shell edit and verification were not observed. | Live |
 | Live: Claude Code | OPEN by policy. Refused before launch with "native isolation unknown"; no process started. | Live |
 | Live: Antigravity | OPEN by policy. Refused before launch with "native isolation unknown"; no process started. | Live |
-| Live: Codex 0.173.0 | PENDING (Codex usage limit until 04:28 local) | — |
+| Live: Codex 0.173.0 | PASS. Strict admission with profile `symphony-worktree`; the session opened in write mode, which requires the exact sandbox echo including `excludeTmpdirEnvVar` and `excludeSlashTmp`. One-line edit in the disposable worktree; verification `grep -Fxq after TARGET.txt` passed; final state `HumanReview`, 1 turn; usage known (32,073 tokens); `stop` reported no unconfirmed workers and no Codex 0.173.0 process remained. Model `gpt-6.2-sol` low, ChatGPT account. | Live |
 | Codex compatibility recheck | PASS: every method and field the adapter uses is present in 0.173.0; record updated | Zero-turn |
 
 ## Non-blocking risks
