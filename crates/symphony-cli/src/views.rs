@@ -97,6 +97,8 @@ pub struct StatusView {
     pub last_reload_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_reload_authorization: Option<String>,
+    #[serde(default)]
+    pub provider_security: crate::adapters::ProviderSecurityReports,
     pub provider_status: Option<ProviderStatus>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provider_statuses: Vec<ProviderStatus>,
@@ -239,6 +241,7 @@ pub fn build_live_status_view(
         last_reload_at: scheduler.last_reload_at,
         last_reload_error: scheduler.last_reload_error.map(|err| redact_secrets(&err)),
         pending_reload_authorization: scheduler.pending_reload_authorization,
+        provider_security: Default::default(),
         provider_status: scheduler.provider_status,
         provider_statuses: scheduler.provider_statuses,
         default_provider: scheduler.default_provider,
@@ -287,6 +290,7 @@ pub fn build_offline_status_view(
         last_reload_at: meta.last_reload_at,
         last_reload_error: meta.last_reload_error.map(|err| redact_secrets(&err)),
         pending_reload_authorization: meta.pending_reload_authorization,
+        provider_security: Default::default(),
         provider_status: provider_statuses
             .iter()
             .find(|status| status.provider == "codex")

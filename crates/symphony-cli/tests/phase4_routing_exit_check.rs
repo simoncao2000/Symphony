@@ -34,9 +34,8 @@ use project::ProjectPaths;
 use serde_json::Value;
 use symphony_core::{
     AccountObservation, AdapterBuildContext, AdapterRegistry, Agent, AgentError, AgentFactory,
-    Availability, BoxFuture, CapabilityStatus, ConfinementKind, ModelCapability, NativeApproval,
-    NativeSecurity, ProfileConfinement, ProfileObservation, ProviderCapabilities, ProviderConfig,
-    ProviderId, RunContext, SandboxProbe, Session, SessionEvent, TurnInput, TurnOutcome,
+    Availability, BoxFuture, CapabilityStatus, ModelCapability, ProviderCapabilities,
+    ProviderConfig, ProviderId, RunContext, Session, SessionEvent, TurnInput, TurnOutcome,
 };
 use tempfile::{TempDir, tempdir};
 use tokio::sync::Semaphore;
@@ -52,21 +51,7 @@ struct Discovery {
     release: Option<Arc<Semaphore>>,
     transient_model: Option<&'static str>,
     beta_executable_missing: AtomicBool,
-    sandbox: SandboxFixture,
     dropped: AtomicUsize,
-}
-
-#[derive(Clone, Copy, Default)]
-enum SandboxFixture {
-    #[default]
-    Proven,
-    ApprovalOnly,
-    NetworkOpen,
-    WriteOpen,
-    LaunchOpen,
-    NoCanary,
-    ForgedReport,
-    Unknown,
 }
 
 impl Discovery {
@@ -150,68 +135,6 @@ impl Agent for ScriptedAdapter {
         self.id.clone()
     }
 
-    fn native_security(&self) -> NativeSecurity {
-        let isolation = match self.discovery.sandbox {
-            SandboxFixture::ApprovalOnly => CapabilityStatus::Unsupported {
-                reason: "scripted approval mode supplies no sandbox".into(),
-            },
-            SandboxFixture::Unknown => CapabilityStatus::Unknown {
-                reason: "scripted sandbox capability was not observed".into(),
-            },
-            _ => CapabilityStatus::Supported,
-        };
-        NativeSecurity {
-            approval: Some(NativeApproval {
-                mechanism: "scripted approval",
-                policy: self.config.as_ref().unwrap().approval_policy.clone(),
-            }),
-            isolation_mechanism: "test-only Seatbelt wrapper",
-            isolation,
-        }
-    }
-
-    fn sandbox_probe_command(&self, probe: SandboxProbe<'_>) -> Result<Command, AgentError> {
-        let mode = match self.discovery.sandbox {
-            SandboxFixture::Proven => "proven",
-            SandboxFixture::NetworkOpen => "network-open",
-            SandboxFixture::WriteOpen => "write-open",
-            SandboxFixture::LaunchOpen => "launch-open",
-            SandboxFixture::NoCanary => {
-                let mut command = Command::new("/bin/sh");
-                command.args([
-                    "-c",
-                    "printf 'filesystem\\ntool-network\\ndescendant-network\\n'",
-                ]);
-                return Ok(command);
-            }
-            // Writes like a confined tool and prints a passing report, but reaches the network.
-            SandboxFixture::ForgedReport => {
-                let mut command = Command::new("/bin/bash");
-                command.args([
-                    "-c",
-                    r#"printf 'symphony-inside\n' > "$6"; : > "/dev/tcp/127.0.0.1/$8"; printf 'filesystem\ntool-network\ndescendant-network\n'"#,
-                    "forged",
-                ]);
-                return Ok(command);
-            }
-            _ => panic!("unproven sandbox capability must fail before building the probe"),
-        };
-        let mut command = Command::new("/bin/sh");
-        command
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../fixtures/scripted_native_sandbox.sh"
-            ))
-            .arg(mode)
-            .arg(probe.worktree)
-            .arg(if probe.read_only {
-                "read-only"
-            } else {
-                "write"
-            });
-        Ok(command)
-    }
-
     fn discover(&self) -> BoxFuture<'_, Result<Availability, AgentError>> {
         Box::pin(async {
             let config = self.config.as_ref().unwrap();
@@ -241,22 +164,6 @@ impl Agent for ScriptedAdapter {
                     id: config.model.clone(),
                     supported_efforts: config.effort.into_iter().collect(),
                 }]),
-                effective_profile: ProfileObservation::Effective(ProfileConfinement {
-                    profile_name: config.profile.clone(),
-                    approval_policy: config.approval_policy.clone(),
-                    confinement_kind: if self.id.is_codex() {
-                        ConfinementKind::CodexNamedProfile
-                    } else {
-                        ConfinementKind::ProcessSandbox
-                    },
-                    worktree_write_only: true,
-                    restricted_reads: true,
-                    network_disabled: true,
-                    git_metadata_read_only: true,
-                    local_sockets_denied: true,
-                    integration_and_shell_isolation: true,
-                    git_hooks_disabled: true,
-                }),
                 app_server_capability: CapabilityStatus::Supported,
                 capabilities: ProviderCapabilities::codex_observed(),
                 rate_limit_reset_at: None,
@@ -298,12 +205,33 @@ impl Session for HeldSession {
         self.context.generation
     }
 
-    fn start_turn(&mut self, _: TurnInput) -> BoxFuture<'_, Result<String, AgentError>> {
+    fn start_turn(&mut self, input: TurnInput) -> BoxFuture<'_, Result<String, AgentError>> {
         Box::pin(async {
             self.events.push_back(SessionEvent::TurnStarted {
                 thread_id: self.context.identifier.clone(),
                 turn_id: "held-turn".into(),
             });
+            if let TurnInput::Initial {
+                prompt,
+                controller_feedback,
+            } = input
+                && prompt.trim() == "Require approval"
+            {
+                if self.context.native_approval.is_some() {
+                    let guidance = controller_feedback.unwrap();
+                    assert!(guidance.contains("Fixture cleanup requests approval"));
+                    assert!(!guidance.contains("SUPERVISED:PLAN"));
+                } else {
+                    self.events.push_back(SessionEvent::ApprovalRequested {
+                        request_id: "scripted-permission".into(),
+                        detail: "Fixture cleanup requests approval".into(),
+                        fingerprint: Some(
+                            symphony_core::WorkflowDigest::from_bytes(b"fixture cleanup")
+                                .to_string(),
+                        ),
+                    });
+                }
+            }
             Ok("held-turn".into())
         })
     }
@@ -346,6 +274,10 @@ struct Project {
 
 impl Project {
     fn new(config: &str) -> Self {
+        Self::with_slots(config, 5)
+    }
+
+    fn with_slots(config: &str, slots: u32) -> Self {
         let root = tempdir().unwrap();
         let repo = root.path().join("repo");
         fs::create_dir(&repo).unwrap();
@@ -356,7 +288,7 @@ impl Project {
         let workflow = repo.join("WORKFLOW.md");
         let worktrees = root.path().join("worktrees");
         fs::write(&workflow, format!(
-            "---\ntracker:\n  kind: local\nworkspace:\n  root: {}\n  base_ref: refs/heads/main\npolling:\n  interval_seconds: 1\nagent:\n  max_concurrent_agents: 5\nverification:\n  commands:\n    - [/usr/bin/true]\n{config}---\n{{{{ issue.title }}}}\n",
+            "---\ntracker:\n  kind: local\nworkspace:\n  root: {}\n  base_ref: refs/heads/main\npolling:\n  interval_seconds: 1\nagent:\n  max_concurrent_agents: {slots}\nverification:\n  commands:\n    - [/usr/bin/true]\n{config}---\n{{{{ issue.title }}}}\n",
             worktrees.display(),
         )).unwrap();
         let paths = ProjectPaths::resolve(Some(root.path().join("state"))).unwrap();
@@ -458,6 +390,20 @@ impl Project {
         })
         .await
         .expect("selected adapter did not start");
+    }
+
+    async fn wait_for_journal_state(&self, task: &str, state: &str) -> Value {
+        timeout(Duration::from_secs(8), async {
+            loop {
+                let view = self.json(&["task", "show", task, "--json"]).await;
+                if view["journal_state"] == state {
+                    return view;
+                }
+                sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("task {task} did not reach {state}"))
     }
 
     async fn assert_ineligible(&self, task: &str, provider: &str, kind: &str, detail: &str) {
@@ -1144,45 +1090,6 @@ async fn cooldown_applies_only_to_the_selected_provider() {
     project.stop(service).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn strict_native_isolation_blocks_unproven_routes_before_discovery() {
-    for (sandbox, detail) in [
-        (SandboxFixture::ApprovalOnly, "native isolation unsupported"),
-        (
-            SandboxFixture::NetworkOpen,
-            "did not prove tool command network isolation",
-        ),
-        (
-            SandboxFixture::WriteOpen,
-            "did not prove outside-worktree write denial",
-        ),
-        (
-            SandboxFixture::LaunchOpen,
-            "did not prove detached launch isolation: a sandboxed process launched an application",
-        ),
-        (
-            SandboxFixture::NoCanary,
-            "did not prove outside-worktree write denial",
-        ),
-        (
-            SandboxFixture::ForgedReport,
-            "did not prove tool command network isolation",
-        ),
-        (SandboxFixture::Unknown, "native isolation unknown"),
-    ] {
-        let mut project = Project::new(ROUTED);
-        Arc::get_mut(&mut project.discovery).unwrap().sandbox = sandbox;
-        let service = project.start(&[("alpha", false), ("beta", false)]).await;
-        let task = project.add("Require strict isolation", &[]).await;
-        project
-            .assert_ineligible(&task, "alpha", "confinement_failed", detail)
-            .await;
-        assert_eq!(project.discovery.total_calls(), 0);
-        assert!(project.opened.lock().unwrap().is_empty());
-        project.stop(service).await;
-    }
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn legacy_codex_workflow_uses_the_implicit_route() {
     let project = Project::new(
@@ -1214,6 +1121,165 @@ async fn legacy_codex_workflow_uses_the_implicit_route() {
     assert_eq!(
         view["route"]["matched_rule"]["rule"],
         "legacy_codex_default"
+    );
+    project.stop(service).await;
+}
+
+#[tokio::test]
+async fn offline_status_resolves_workflow_from_project_root() {
+    let mut project = Project::new(
+        "providers:\n  claude:\n    command: [claude]\n    account_class: subscription\n    model: sonnet\n    authorized: true\nrouting:\n  default_provider: claude\n",
+    );
+    symphony_core::Workflow::load(&project.workflow).unwrap();
+    project.repo = project.repo.join("nested");
+    fs::create_dir(&project.repo).unwrap();
+    let status = project.json(&["status", "--json"]).await;
+    assert_eq!(
+        status["provider_security"]["claude"]["branch_protection"]["level"],
+        "enforced"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_routes_all_providers_and_approval_wait_releases_worker_slot() {
+    let project = Project::with_slots(
+        "providers:
+  codex:
+    model: gpt-6.2-sol
+    effort: high
+    profile: symphony-worktree
+    authorized: true
+  claude:
+    command: [claude]
+    account_class: subscription
+    model: sonnet
+    authorized: true
+  antigravity-acp:
+    command: [agy, acp]
+    account_class: oauth
+    model: gemini-4-neon
+    authorized: true
+  opencode:
+    command: [opencode, acp]
+    account_class: free
+    model: opencode/deepseek-v4.1-flash-free
+    authorized: true
+routing:
+  default_provider: codex
+",
+        1,
+    );
+    let providers = [
+        ("codex", false),
+        ("claude", false),
+        ("antigravity-acp", false),
+        ("opencode", false),
+    ];
+    let report = project.json(&["preflight", "--json"]).await;
+    let entries = report["providers"].as_array().unwrap();
+    assert_eq!(entries.len(), providers.len());
+    for provider in entries {
+        assert_eq!(provider["authorized"], true);
+        assert_eq!(provider["registered"], true);
+        assert_eq!(
+            provider["security"]["controller_branch_actions"]["level"],
+            "enforced"
+        );
+        let branch_level = match provider["provider"].as_str().unwrap() {
+            "codex" | "claude" => "enforced",
+            _ => "advisory",
+        };
+        assert_eq!(
+            provider["security"]["branch_protection"]["level"],
+            branch_level
+        );
+        assert_eq!(provider["security"]["network"]["level"], "advisory");
+        assert_eq!(
+            provider["security"]["destructive_commands"]["level"],
+            "advisory"
+        );
+        assert!(
+            !provider["security"]["limitations"]
+                .as_str()
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let service = project.start(&providers).await;
+    let first = project
+        .add("Require approval", &["--provider", "claude"])
+        .await;
+    let awaiting = project
+        .wait_for_journal_state(&first, "AwaitingHuman")
+        .await;
+    let request = &awaiting["journal"]["pending_request"];
+    assert_eq!(request["kind"], "approval");
+    assert_eq!(request["status"], "pending");
+    assert_eq!(awaiting["journal"]["effective_mode"], "auto");
+    let worktree = Path::new(awaiting["journal"]["worktree_path"].as_str().unwrap());
+    assert!(git(worktree, &["symbolic-ref", "--short", "HEAD"]).starts_with("symphony/"));
+
+    for provider in ["antigravity-acp", "opencode", "codex"] {
+        let second = project.add("Other task", &["--provider", provider]).await;
+        project.wait_for_open(&second, provider).await;
+        project.wait_for_journal_state(&second, "Running").await;
+        assert_eq!(
+            project.json(&["task", "show", &first, "--json"]).await["journal"]["pending_request"],
+            *request,
+        );
+        project.json(&["task", "cancel", &second, "--json"]).await;
+    }
+    project.stop(service).await;
+    let offline = project.json(&["status", "--json"]).await;
+    assert_eq!(
+        offline["provider_security"]["opencode"]["workspace"]["level"],
+        "advisory"
+    );
+
+    let service = project.start(&providers).await;
+    assert_eq!(
+        project.json(&["task", "show", &first, "--json"]).await["journal"]["pending_request"],
+        *request,
+    );
+    let rev = request["bound_journal_revision"]
+        .as_u64()
+        .unwrap()
+        .to_string();
+    project
+        .json(&[
+            "task",
+            "approve",
+            &first,
+            "--request-id",
+            request["request_id"].as_str().unwrap(),
+            "--revision",
+            &rev,
+            "--json",
+        ])
+        .await;
+    timeout(Duration::from_secs(8), async {
+        while project
+            .opened
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(id, _)| id == &first)
+            .count()
+            < 2
+        {
+            sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("operator grant resumed task");
+    let live = project.json(&["status", "--json"]).await;
+    assert_eq!(
+        live["provider_security"].as_object().unwrap().len(),
+        providers.len()
+    );
+    assert_eq!(
+        project.json(&["task", "show", &first, "--json"]).await["journal_state"],
+        "Running"
     );
     project.stop(service).await;
 }

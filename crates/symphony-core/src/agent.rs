@@ -8,13 +8,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::mpsc;
 
-use crate::confinement::{NativeSecurity, SandboxProbe};
 use crate::domain::{Attempt, TaskId, TrackerId, WorkflowDigest};
 use crate::interaction::{
     ApprovalGrant, ConsequentialAction, ExecutionMode, LearnState, TaskOwner,
 };
 use crate::policy::{
-    AuthorizedExecution, Availability, CapabilityStatus, ProviderCapabilities, ProviderId,
+    AuthorizedExecution, Availability, NativeSecurity, ProviderCapabilities, ProviderId,
 };
 use crate::routing::ResolvedRoute;
 use crate::tracker::{BoxFuture, Task};
@@ -124,6 +123,8 @@ pub struct RunContext {
     pub execution: AuthorizedExecution,
     #[serde(default)]
     pub read_only: bool,
+    #[serde(default)]
+    pub native_approval: Option<String>,
 }
 
 /// Prompt payload for a single turn inside an active session.
@@ -391,6 +392,7 @@ pub enum SessionEvent {
     ApprovalRequested {
         request_id: String,
         detail: String,
+        fingerprint: Option<String>,
     },
     InputRequested {
         request_id: String,
@@ -439,32 +441,9 @@ pub trait Agent: Send + Sync {
     /// Typed provider identity owned by this adapter.
     fn provider_id(&self) -> ProviderId;
 
-    /// Declares the native approval mapping and isolation capability before discovery.
-    /// Codex continues to use the named-profile path.
-    fn native_security(&self) -> NativeSecurity {
-        NativeSecurity {
-            approval: None,
-            isolation_mechanism: "",
-            isolation: CapabilityStatus::Unknown {
-                reason: "adapter did not declare a native isolation mechanism".into(),
-            },
-        }
-    }
-
-    /// Supplies the native sandbox command prefix. Symphony appends its own canary argv.
-    /// Use the session's security settings, preserve stdout, and wait for the probe in its process group.
-    fn sandbox_probe_command(
-        &self,
-        _probe: SandboxProbe<'_>,
-    ) -> Result<std::process::Command, AgentError> {
-        Err(AgentError::Unsupported {
-            message: "adapter has no native sandbox probe invocation".into(),
-        })
-    }
-
     fn discover<'a>(&'a self) -> BoxFuture<'a, Result<Availability, AgentError>>;
 
-    /// Rechecks effective confinement in the registered worktree before opening a session.
+    /// Opens a session in the registered worktree under the pinned authorization.
     /// Failed startup must reap owned processes or return `TeardownUnconfirmed`.
     fn open<'a>(
         &'a self,
@@ -489,6 +468,11 @@ pub trait AgentFactory: Send + Sync {
     /// Defaults to all `Unknown` so support is never inferred.
     fn declared_capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities::default()
+    }
+
+    /// Native controls declared for this configuration before an executable is launched.
+    fn native_security(&self) -> NativeSecurity {
+        NativeSecurity::default()
     }
 
     /// Validates provider-specific static configuration (profile, account class, required fields)

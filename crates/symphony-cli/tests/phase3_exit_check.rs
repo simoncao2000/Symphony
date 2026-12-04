@@ -65,28 +65,6 @@ def notify(method, payload):
     send({"method": method, "params": payload})
 
 
-def load_config():
-    tree = {}
-    section = tree
-    for line in (home / "config.toml").read_text().splitlines():
-        if not line:
-            continue
-        if line.startswith("["):
-            section = tree
-            for name in line[1:-1].split("."):
-                section = section.setdefault(name.strip('"'), {})
-        else:
-            key, _, value = line.partition(" = ")
-            section[key.strip('"')] = json.loads(value)
-    profile = tree["permissions"]["symphony-worktree"]
-    assert profile["filesystem"][canonical] == "read"
-    assert profile["filesystem"][":workspace_roots"] == {".": "write", ".git": "read"}
-    assert profile["network"] == {"enabled": False}
-    assert tree["shell_environment_policy"]["inherit"] == "none"
-    assert tree["approval_policy"] == "never"
-    tree["model_providers"] = {}
-    return tree
-
 
 def bump_counter(name):
     path = control_dir / f"{name}.count"
@@ -179,12 +157,6 @@ def handshake():
         "nextCursor": None,
     })
 
-    read("config/read")
-    reply({"config": load_config()})
-
-    read("mcpServerStatus/list")
-    reply({"data": [], "nextCursor": None})
-
     read("account/rateLimits/read")
     reply({"rateLimits": {"primary": {"usedPercent": 10, "resetsAt": None}, "secondary": None}})
 
@@ -211,7 +183,7 @@ else:
     sandbox_reply = {
         "type": "workspaceWrite",
         "writableRoots": [],
-        "networkAccess": False,
+        "networkAccess": True,
         "excludeTmpdirEnvVar": True,
         "excludeSlashTmp": True,
     }
@@ -287,7 +259,7 @@ while True:
                         })
                         break
             elif "[SYMPHONY MODE: SUPERVISED:APPROVED]" in input_text:
-                assert requested_sandbox is None, f"expected workspaceWrite sandbox for approved supervised edit, got {requested_sandbox!r}"
+                assert requested_sandbox == "workspace-write", f"expected workspaceWrite sandbox for approved supervised edit, got {requested_sandbox!r}"
                 target = pathlib.Path(cwd) / "approved_edit.txt"
                 target.write_text("approved change applied\n")
                 complete_turn(
@@ -575,7 +547,7 @@ codex:
   model: gpt-6.2-sol
   effort: high
   profile: symphony-worktree
-  approval_policy: never
+  approval_policy: on-request
 verification:
   commands:
 {}
@@ -1117,7 +1089,7 @@ fn phase3_exit_collaborate_ownership_subtasks_and_messaging() {
     assert_ne!(
         fs::canonicalize(&agent_wt).unwrap(),
         fs::canonicalize(&repo).unwrap(),
-        "agent subtask must run in its own independent detached worktree"
+        "agent subtask must run in its own independent worktree"
     );
     let symbolic_head = Command::new("/usr/bin/git")
         .arg("-C")
@@ -1125,9 +1097,10 @@ fn phase3_exit_collaborate_ownership_subtasks_and_messaging() {
         .args(["symbolic-ref", "-q", "HEAD"])
         .output()
         .expect("git symbolic-ref");
-    assert!(
-        !symbolic_head.status.success(),
-        "agent subtask worktree must have a detached HEAD"
+    assert!(symbolic_head.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&symbolic_head.stdout).trim(),
+        format!("refs/heads/symphony/{agent_subtask_id}")
     );
 
     // Human-owned subtask must remain AwaitingHuman and NOT be dispatched to an agent.

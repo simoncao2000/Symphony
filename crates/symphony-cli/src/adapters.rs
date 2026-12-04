@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -9,7 +9,7 @@ use symphony_agents::{AntigravityAcpAgentFactory, CodexAgentFactory, OpenCodeAge
 use symphony_core::{
     AdapterBuildContext, AdapterRegistry, AgentError, AuthorizationError, BoxFuture, ExecutionMode,
     ProviderConfig, ProviderId, RouteCheckOutcome, RouteIneligibleKind, RoutePrecheck,
-    WorkflowConfig, authorize_provider_discovery, verify_native_sandbox,
+    WorkflowConfig, authorize_provider_discovery,
 };
 
 use crate::logging::redact_and_bound;
@@ -29,6 +29,28 @@ pub fn production_registry() -> AdapterRegistry {
         .register(Arc::new(OpenCodeAgentFactory))
         .expect("OpenCode is registered once");
     registry
+}
+
+pub type ProviderSecurityReports = BTreeMap<ProviderId, serde_json::Value>;
+
+pub fn security_reports(
+    registry: &AdapterRegistry,
+    workflow: &WorkflowConfig,
+) -> ProviderSecurityReports {
+    workflow
+        .providers
+        .keys()
+        .map(|id| {
+            let report = registry
+                .get(id)
+                .map(|adapter| adapter.native_security())
+                .unwrap_or_default();
+            (
+                id.clone(),
+                serde_json::to_value(report).expect("provider security report is serializable"),
+            )
+        })
+        .collect()
 }
 
 #[derive(Clone)]
@@ -102,14 +124,6 @@ impl RoutePrecheck for RegistryRoutePrecheck {
                 Ok(agent) => agent,
                 Err(error) => return agent_rejection(error),
             };
-            let confinement = if provider.is_codex() {
-                None
-            } else {
-                match verify_native_sandbox(&*agent, &config.security_policy(), None, false).await {
-                    Ok(evidence) => Some(evidence),
-                    Err(error) => return agent_rejection(error),
-                }
-            };
             let availability =
                 match tokio::time::timeout(Duration::from_secs(35), agent.discover()).await {
                     Ok(Ok(availability)) => availability,
@@ -120,13 +134,7 @@ impl RoutePrecheck for RegistryRoutePrecheck {
                         });
                     }
                 };
-            match authorize_provider_discovery(
-                provider,
-                config,
-                mode,
-                &availability,
-                confinement.as_ref(),
-            ) {
+            match authorize_provider_discovery(provider, config, mode, &availability) {
                 Ok(execution) => RouteCheckOutcome::Eligible {
                     execution: Some(execution),
                 },
@@ -197,12 +205,7 @@ fn map_authorization_error(error: AuthorizationError) -> AgentError {
                 .map(|time| time.to_utc()),
             message,
         },
-        AuthorizationError::ProfileUnavailable { .. }
-        | AuthorizationError::ProfileUnsupported { .. }
-        | AuthorizationError::ProfileBroader { .. }
-        | AuthorizationError::ProfileMismatch { .. }
-        | AuthorizationError::ApprovalPolicyMismatch { .. }
-        | AuthorizationError::ProfileConfinementIncomplete { .. } => {
+        AuthorizationError::ApprovalPolicyMismatch { .. } => {
             AgentError::PermissionDenied { message }
         }
         AuthorizationError::ProviderMismatch { .. } => AgentError::ProtocolMismatch { message },

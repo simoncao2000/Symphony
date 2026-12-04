@@ -1,8 +1,7 @@
 //! OpenCode CLI (`opencode acp`) adapter built on the shared ACP stdio transport/session
-//! and macOS Seatbelt `config.shell` tool confinement.
+//! and native OpenCode permission rules.
 
 mod config;
-pub mod sandbox;
 
 use std::{
     collections::BTreeMap,
@@ -14,11 +13,9 @@ use std::{
 use serde_json::{Value, json};
 use symphony_core::{
     agent::{AdapterBuildContext, Agent, AgentError, AgentFactory, RunContext, Session},
-    confinement::{NativeApproval, NativeSecurity, SandboxProbe, verify_native_sandbox},
     policy::{
-        AccountClass, AccountObservation, ApprovalPolicy, AuthorizedExecution, Availability,
-        CapabilityStatus, ConfinementKind, ModelCapability, ModelId, ProfileConfinement,
-        ProfileObservation, ProviderCapabilities, ProviderId, ReasoningEffort,
+        AccountClass, AccountObservation, AuthorizedExecution, Availability, CapabilityStatus,
+        ModelCapability, ModelId, ProviderCapabilities, ProviderId, ReasoningEffort,
     },
     tracker::BoxFuture,
     workflow::ProviderConfig,
@@ -34,11 +31,6 @@ use crate::acp::{
         ACP_PROTOCOL_VERSION, ConfigOption, InitializeResult, SessionNewResult,
         SetConfigOptionResult, decode, denied, protocol, retry, unsupported,
     },
-};
-
-use self::{
-    config::{build_confinement_config, run_effective_config_probe},
-    sandbox::{WorkerSandbox, is_seatbelt_available, prepare_worker_sandbox, toolchain_home},
 };
 
 /// Canonical provider identifier for the OpenCode adapter.
@@ -89,13 +81,6 @@ pub fn opencode_provider_id() -> ProviderId {
 
 /// Explicit capability report for the OpenCode ACP adapter (`opencode` 2.4.4).
 pub fn opencode_capabilities() -> ProviderCapabilities {
-    let read_only_sandbox = if is_seatbelt_available() {
-        CapabilityStatus::Supported
-    } else {
-        CapabilityStatus::Unsupported {
-            reason: "OpenCode read-only OS sandbox confinement requires macOS sandbox-exec (Seatbelt); Linux bwrap is not in scope".to_owned(),
-        }
-    };
     ProviderCapabilities {
         discovery: CapabilityStatus::Supported,
         auth: CapabilityStatus::Supported,
@@ -123,7 +108,7 @@ pub fn opencode_capabilities() -> ProviderCapabilities {
         live_messaging: CapabilityStatus::Unsupported {
             reason: "OpenCode ACP session does not support live human-to-session messaging".to_owned(),
         },
-        read_only_sandbox,
+        read_only_sandbox: CapabilityStatus::Unsupported { reason: "OpenCode has no read-only sandbox in native permission mode".into() },
     }
 }
 
@@ -144,7 +129,6 @@ struct IsolatedEnv {
     xdg_cache: PathBuf,
     xdg_state: PathBuf,
     opencode_tmp: PathBuf,
-    sandbox: WorkerSandbox,
     config_json: String,
 }
 
@@ -173,7 +157,6 @@ impl OpenCodeAgent {
     fn prepare_isolated_env(
         &self,
         worktree: Option<&WorktreeRecord>,
-        read_only: bool,
     ) -> Result<IsolatedEnv, AgentError> {
         validate_command_flags(&self.provider_config.command)?;
         let root = TempDir::new().map_err(local_io)?;
@@ -197,14 +180,8 @@ impl OpenCodeAgent {
             fs::create_dir_all(dir).map_err(local_io)?;
         }
         let cwd = worktree.map_or(scratch_work, |record| record.worktree_path.clone());
-        let sandbox = prepare_worker_sandbox(
-            &private,
-            &cwd,
-            read_only,
-            worktree.map(|r| r.git_common_dir.as_path()),
-            toolchain_home().as_deref(),
-        )?;
-        let config_value = build_confinement_config(&sandbox.wrapper_path)?;
+        let operator_home = env::var_os("HOME").map(PathBuf::from);
+        let config_value = config::native_config(operator_home.as_deref());
         let config_json = serde_json::to_string(&config_value)
             .map_err(|_| protocol("failed to serialize OPENCODE_CONFIG_CONTENT"))?;
         Ok(IsolatedEnv {
@@ -216,7 +193,6 @@ impl OpenCodeAgent {
             xdg_cache,
             xdg_state,
             opencode_tmp,
-            sandbox,
             config_json,
         })
     }
@@ -240,18 +216,6 @@ impl OpenCodeAgent {
             .envs(GIT_ENV);
     }
 
-    fn build_config_probe_command(&self, iso: &IsolatedEnv) -> Command {
-        let prefix = command_prefix(&self.provider_config.command[1..]);
-        let mut command = Command::new(&self.executable);
-        command
-            .args(prefix)
-            .arg("debug")
-            .arg("config")
-            .arg("--standalone");
-        self.apply_isolated_env(&mut command, iso);
-        command
-    }
-
     fn build_acp_command(&self, iso: &IsolatedEnv) -> Command {
         let base_args = &self.provider_config.command[1..];
         let mut command = Command::new(&self.executable);
@@ -263,22 +227,10 @@ impl OpenCodeAgent {
         command
     }
 
-    async fn verify_effective_config(&self, iso: &IsolatedEnv) -> Result<(), AgentError> {
-        let cmd = self.build_config_probe_command(iso);
-        run_effective_config_probe(
-            cmd,
-            &iso.sandbox.wrapper_path,
-            &iso.xdg_config,
-            self.timeout,
-        )
-        .await
-    }
-
     async fn handshake(
         &self,
         transport: &mut AcpTransport,
         cwd: &Path,
-        read_only: bool,
     ) -> Result<(String, Availability, AuthorizedExecution), AgentError> {
         let init: InitializeResult = decode(
             transport
@@ -457,9 +409,7 @@ impl OpenCodeAgent {
             }
         }
 
-        // Enforce native ACP session mode: `plan` (read-only agent) for read-only stages,
-        // `build` for normal write-confined stages.
-        let required_mode = if read_only { "plan" } else { "build" };
+        let required_mode = "build";
         let mode_opt = find_config_option(&config_options, "mode", &["mode"]).cloned();
         if let Some(opt) = mode_opt {
             if opt.current_value.as_deref() != Some(required_mode) {
@@ -493,10 +443,6 @@ impl OpenCodeAgent {
                     confirmed_mode.unwrap_or("<unknown>")
                 )));
             }
-        } else if read_only {
-            return Err(denied(
-                "OpenCode ACP server did not expose a `mode` option to confirm read-only `plan` mode",
-            ));
         }
 
         if transport.denied_during_handshake() {
@@ -510,25 +456,11 @@ impl OpenCodeAgent {
             &self.provider_config.model,
             supported_efforts,
         );
-        let effective_profile = ProfileObservation::Effective(ProfileConfinement {
-            profile_name: self.provider_config.profile.clone(),
-            approval_policy: self.provider_config.approval_policy.clone(),
-            confinement_kind: ConfinementKind::ProcessSandbox,
-            worktree_write_only: true,
-            restricted_reads: true,
-            network_disabled: true,
-            git_metadata_read_only: true,
-            local_sockets_denied: true,
-            integration_and_shell_isolation: true,
-            git_hooks_disabled: true,
-        });
-
         let provider = opencode_provider_id();
         let availability = Availability {
             provider: provider.clone(),
             account,
             models: Some(models),
-            effective_profile,
             app_server_capability: CapabilityStatus::Supported,
             capabilities: opencode_capabilities(),
             rate_limit_reset_at: None,
@@ -559,23 +491,18 @@ impl OpenCodeAgent {
             return Err(denied("run context does not match the registered worktree"));
         }
 
-        verify_native_sandbox(
-            self,
-            &self.provider_config.security_policy(),
-            Some(&context.worktree_path),
-            context.read_only,
-        )
-        .await?;
-        let iso = self.prepare_isolated_env(Some(record), context.read_only)?;
-        self.verify_effective_config(&iso).await?;
+        if context.read_only {
+            return Err(denied(
+                "OpenCode has no read-only sandbox in native permission mode",
+            ));
+        }
+        let iso = self.prepare_isolated_env(Some(record))?;
         let acp_cmd = self.build_acp_command(&iso);
         let cwd = iso.cwd.clone();
         let mut transport = AcpTransport::spawn(acp_cmd, iso.root, self.timeout)?;
 
         let result = timeout(self.timeout, async {
-            let (session_id, _, authorized) = self
-                .handshake(&mut transport, &cwd, context.read_only)
-                .await?;
+            let (session_id, _, authorized) = self.handshake(&mut transport, &cwd).await?;
             if authorized != context.execution {
                 return Err(denied(
                     "fresh OpenCode authorization differs from the run context",
@@ -587,11 +514,12 @@ impl OpenCodeAgent {
         .unwrap_or_else(|_| Err(retry("OpenCode ACP session startup timed out")));
 
         match result {
-            Ok((session_id, authorized)) => Ok(AcpSession::new(
+            Ok((session_id, _)) => Ok(AcpSession::new(
                 transport,
                 session_id,
                 context.generation,
-                authorized.approval_policy,
+                context.native_approval,
+                self.provider_id(),
             )),
             Err(error) => {
                 transport.close().await?;
@@ -606,61 +534,15 @@ impl Agent for OpenCodeAgent {
         opencode_provider_id()
     }
 
-    fn native_security(&self) -> NativeSecurity {
-        let isolation = if is_seatbelt_available() {
-            CapabilityStatus::Supported
-        } else {
-            CapabilityStatus::Unsupported {
-                reason: "OpenCode OS sandbox confinement is only implemented with macOS sandbox-exec (Seatbelt); Linux bwrap is out of scope".to_owned(),
-            }
-        };
-        NativeSecurity {
-            approval: Some(NativeApproval {
-                mechanism: "opencode config permissions/policies + acp session/request_permission (deny all under never)",
-                policy: self.provider_config.approval_policy.clone(),
-            }),
-            isolation_mechanism: "opencode config.shell -> macOS sandbox-exec (Seatbelt)",
-            isolation,
-        }
-    }
-
-    fn sandbox_probe_command(
-        &self,
-        probe: SandboxProbe<'_>,
-    ) -> Result<std::process::Command, AgentError> {
-        // Compare canonical paths so `/var` and `/private/var` aliases get the session profile.
-        let probe_real = fs::canonicalize(probe.worktree).ok();
-        let common = self
-            .worktree
-            .as_ref()
-            .filter(|(_, r)| {
-                probe_real.is_some() && fs::canonicalize(&r.worktree_path).ok() == probe_real
-            })
-            .map(|(manager, _)| manager.git_common_dir());
-        let sandbox = prepare_worker_sandbox(
-            probe.scratch,
-            probe.worktree,
-            probe.read_only,
-            common,
-            toolchain_home().as_deref(),
-        )?;
-        let mut command = std::process::Command::new(&sandbox.wrapper_path);
-        // Invoke the wrapper via the exact `-c` path OpenCode's `Shell.create` uses.
-        command.arg("-c").arg("exec \"$@\"").arg("symphony-probe");
-        Ok(command)
-    }
-
     fn discover(&self) -> BoxFuture<'_, Result<Availability, AgentError>> {
         Box::pin(async {
-            let iso = self.prepare_isolated_env(None, false)?;
-            self.verify_effective_config(&iso).await?;
+            let iso = self.prepare_isolated_env(None)?;
             let acp_cmd = self.build_acp_command(&iso);
             let cwd = iso.cwd.clone();
             let mut transport = AcpTransport::spawn(acp_cmd, iso.root, self.timeout)?;
 
             let result = timeout(self.timeout, async {
-                let (session_id, availability, _) =
-                    self.handshake(&mut transport, &cwd, false).await?;
+                let (session_id, availability, _) = self.handshake(&mut transport, &cwd).await?;
                 let _ = transport
                     .call_with_timeout(
                         "session/close",
@@ -695,6 +577,27 @@ impl AgentFactory for OpenCodeAgentFactory {
         opencode_capabilities()
     }
 
+    fn native_security(&self) -> symphony_core::NativeSecurity {
+        use symphony_core::SecurityControl::Advisory;
+        symphony_core::NativeSecurity {
+            workspace: Advisory(
+                "Task worktree and external_directory ask. OpenCode uses native permissions only",
+            ),
+            network: Advisory("Network allowed"),
+            credentials: Advisory(
+                "Private HOME and XDG directories. Native read and edit rules deny selected paths",
+            ),
+            destructive_commands: Advisory(
+                "Native shell ask rules, including git push and gh pr merge",
+            ),
+            branch_protection: Advisory(
+                "OpenCode shell tools have host filesystem access to shared Git refs",
+            ),
+            limitations: "OpenCode’s shell and subprocesses run with host filesystem access. Path and command matching cannot cover every operation.",
+            ..Default::default()
+        }
+    }
+
     fn validate_static_policy(&self, config: &ProviderConfig) -> Result<(), AgentError> {
         if config.account_class != AccountClass::Free {
             return Err(AgentError::Authentication {
@@ -704,9 +607,9 @@ impl AgentFactory for OpenCodeAgentFactory {
                 ),
             });
         }
-        if config.approval_policy != ApprovalPolicy::Never {
+        if config.approval_policy != symphony_core::ApprovalPolicy::OnRequest {
             return Err(denied(format!(
-                "opencode approval_policy `{}` must be `never`",
+                "opencode approval_policy `{}` must be on-request",
                 config.approval_policy
             )));
         }
@@ -751,14 +654,6 @@ fn validate_command_flags(command: &[String]) -> Result<(), AgentError> {
         }
     }
     Ok(())
-}
-
-fn command_prefix(base_args: &[String]) -> &[String] {
-    if let Some(pos) = base_args.iter().position(|arg| arg == "acp") {
-        &base_args[..pos]
-    } else {
-        base_args
-    }
 }
 
 fn find_config_option<'a>(

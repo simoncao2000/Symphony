@@ -3,7 +3,9 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use symphony_core::agent::{AgentError, FinalResult, FinalResultStatus, UsageSnapshot};
 
 pub const ACP_PROTOCOL_VERSION: u64 = 1;
@@ -262,49 +264,6 @@ pub struct PermissionOption {
     pub kind: Option<String>,
 }
 
-/// Builds a strict denial response to `session/request_permission` under `ApprovalPolicy::Never`.
-///
-/// Matches by `option.kind` (`reject_once`, then `reject_always`), never hardcoding `optionId`
-/// and never selecting `allow_once` or `allow_always`. Falls back to `cancelled` if no reject
-/// option is offered.
-pub fn deny_permission_response(params: &PermissionRequestParams) -> Value {
-    let reject = params
-        .options
-        .iter()
-        .find(|opt| opt.kind.as_deref() == Some("reject_once"))
-        .or_else(|| {
-            params
-                .options
-                .iter()
-                .find(|opt| opt.kind.as_deref() == Some("reject_always"))
-        });
-    match reject {
-        Some(option) => json!({
-            "outcome": {
-                "outcome": "selected",
-                "optionId": option.option_id,
-            }
-        }),
-        None => json!({
-            "outcome": {
-                "outcome": "cancelled"
-            }
-        }),
-    }
-}
-
-pub fn describe_permission_request(params: &PermissionRequestParams) -> String {
-    let title = params
-        .tool_call
-        .get("title")
-        .or_else(|| params.tool_call.get("name"))
-        .or_else(|| params.tool_call.get("kind"))
-        .and_then(Value::as_str)
-        .unwrap_or("tool");
-    let bounded_title: String = title.chars().take(128).collect();
-    format!("ACP permission request denied under approval_policy=never: {bounded_title}")
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionUpdateNotification {
@@ -499,35 +458,6 @@ mod tests {
                     total_tokens: None,
                 }
             }
-        );
-    }
-
-    #[test]
-    fn permission_denial_prefers_reject_once_and_never_allows() {
-        let params: PermissionRequestParams = serde_json::from_value(json!({
-            "sessionId": "s1",
-            "toolCall": {"title": "bash"},
-            "options": [
-                {"optionId": "a1", "kind": "allow_once"},
-                {"optionId": "r1", "kind": "reject_once"},
-                {"optionId": "r2", "kind": "reject_always"}
-            ]
-        }))
-        .unwrap();
-        assert_eq!(
-            deny_permission_response(&params),
-            json!({"outcome": {"outcome": "selected", "optionId": "r1"}})
-        );
-
-        let allow_only: PermissionRequestParams = serde_json::from_value(json!({
-            "sessionId": "s1",
-            "toolCall": {"title": "bash"},
-            "options": [{"optionId": "a1", "kind": "allow_once"}]
-        }))
-        .unwrap();
-        assert_eq!(
-            deny_permission_response(&allow_only),
-            json!({"outcome": {"outcome": "cancelled"}})
         );
     }
 

@@ -73,7 +73,7 @@ impl contract::AdapterContractDriver for CodexContractDriver {
             model: symphony_core::ModelId::new("gpt-6.2-sol").unwrap(),
             effort: Some(ReasoningEffort::High),
             profile: ProfileName::required(),
-            approval_policy: symphony_core::ApprovalPolicy::Never,
+            approval_policy: symphony_core::ApprovalPolicy::OnRequest,
         }
     }
 
@@ -93,10 +93,8 @@ impl contract::AdapterContractDriver for CodexContractDriver {
             AuthError => "auth",
             UnsupportedModel => "unsupported",
             UnsupportedEffort => "effort",
-            BroaderConfinement => "broader",
             ReadOnlyBroader => "read_only_broader",
             ReadOnlyWorktreeWrite => "read_only_write",
-            ConfinementProbe => "confinement_probe",
             RateLimited => "rate",
             ApprovalRequest => "approval",
             InputRequest => "input",
@@ -132,7 +130,6 @@ async fn phase4_adapter_contract() {
     for required_check in [
         "open_rechecks_authorization",
         "read_only_sandbox_scripted_fixture",
-        "confinement_probe_scripted_fixture",
         "crash_bounded_teardown",
         "hang_bounded_teardown",
         "drop_in_progress_teardown",
@@ -143,22 +140,7 @@ async fn phase4_adapter_contract() {
             report.checks_passed
         );
     }
-    // The scripted Python double verifies protocol negotiation and confinement config, not
-    // kernel-level Seatbelt enforcement; those live/OS checks remain explicitly open here.
-    assert!(
-        report
-            .open_checks
-            .contains(&"read_only_os_enforcement_unproven_in_scripted_fixture")
-    );
-    assert!(
-        report
-            .open_checks
-            .contains(&"confinement_os_enforcement_unproven_in_scripted_fixture")
-    );
-    assert!(matches!(
-        report.observed_capabilities.resume,
-        symphony_core::CapabilityStatus::Unsupported { .. }
-    ));
+    assert!(report.open_checks.is_empty());
 }
 
 struct Fixture {
@@ -206,6 +188,7 @@ impl Fixture {
         workflow.config.codex_mut().unwrap().command =
             fixture_command(root.path(), scenario, &marker);
         let context = RunContext {
+            native_approval: None,
             task_id,
             tracker_id: TrackerId::new("local").unwrap(),
             identifier: "FIXTURE".into(),
@@ -371,6 +354,31 @@ async fn d1_startup_correlation_continuation_and_eof() {
 }
 
 #[tokio::test]
+async fn codex_accepts_matching_approval_fingerprint() {
+    let mut fixture = Fixture::new("approved_command", Duration::from_secs(4));
+    let operation = serde_json::json!([
+        "codex",
+        "item/commandExecution/requestApproval",
+        "echo approved",
+        fixture.context.worktree_path,
+        null,
+        null,
+        null
+    ]);
+    fixture.context.native_approval = Some(
+        symphony_core::WorkflowDigest::from_bytes(operation.to_string().as_bytes()).to_string(),
+    );
+    let mut session = fixture.open().await;
+    start(&mut *session).await;
+    assert!(matches!(
+        completed(&mut *session).await,
+        TurnOutcome::Completed { .. }
+    ));
+    session.close().await.unwrap();
+    fixture.eof();
+}
+
+#[tokio::test]
 async fn d2_denials_interrupt_and_invalid_results() {
     for scenario in [
         "approval",
@@ -496,7 +504,6 @@ async fn d3_transport_errors_and_limits() {
         "auth",
         "unsupported",
         "effort",
-        "broader",
         "rate",
     ] {
         let fixture = Fixture::new(scenario, Duration::from_millis(750));
@@ -507,7 +514,6 @@ async fn d3_transport_errors_and_limits() {
             ("eof" | "crash" | "hang", AgentError::Transient { .. }) => {}
             ("auth", AgentError::Authentication { .. }) => fixture.eof(),
             ("unsupported" | "effort", AgentError::Unsupported { .. }) => fixture.eof(),
-            ("broader", AgentError::PermissionDenied { .. }) => fixture.eof(),
             (
                 "rate",
                 AgentError::RateLimited {
@@ -703,7 +709,6 @@ async fn d3_scheduler_retries_cools_down_suspends_or_blocks() {
             JournalState::Queued,
             Some(ProviderHealth::Suspended),
         ),
-        ("broader", JournalState::Blocked, None),
     ] {
         let fixture = Fixture::new(scenario, Duration::from_secs(4));
         let error = fixture.agent.discover().await.unwrap_err();
@@ -772,4 +777,23 @@ async fn d3_scheduler_retries_cools_down_suspends_or_blocks() {
         handle.shutdown("test complete".into()).await.unwrap();
         running.await.unwrap().unwrap();
     }
+}
+
+#[tokio::test]
+async fn codex_workspace_write_network_and_approval() {
+    let fixture = Fixture::new("standard", Duration::from_secs(4));
+    let mut session = fixture.open().await;
+    session
+        .start_turn(TurnInput::Initial {
+            prompt: "initial prompt".into(),
+            controller_feedback: None,
+        })
+        .await
+        .expect("Start a workspace-write network-enabled turn");
+    session.close().await.expect("close Standard session");
+    let wrong_echo = Fixture::new("standard_wrong_network", Duration::from_secs(4));
+    assert!(matches!(
+        wrong_echo.agent.open(wrong_echo.context.clone()).await,
+        Err(AgentError::PermissionDenied { message }) if message.contains("thread/start")
+    ));
 }

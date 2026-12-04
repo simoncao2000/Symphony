@@ -15,6 +15,7 @@ pub(super) struct ClaudeSession {
     id: String,
     generation: u64,
     deadline: Duration,
+    native_approval: Option<String>,
     turns: u64,
     active: Option<String>,
     stopped: bool,
@@ -23,7 +24,13 @@ pub(super) struct ClaudeSession {
 }
 
 impl ClaudeSession {
-    pub(super) fn new(process: Process, id: String, generation: u64, deadline: Duration) -> Self {
+    pub(super) fn new(
+        process: Process,
+        id: String,
+        generation: u64,
+        deadline: Duration,
+        native_approval: Option<String>,
+    ) -> Self {
         Self {
             process,
             pending: VecDeque::from([SessionEvent::ThreadStarted {
@@ -32,6 +39,7 @@ impl ClaudeSession {
             id,
             generation,
             deadline,
+            native_approval,
             turns: 0,
             active: None,
             stopped: false,
@@ -50,7 +58,7 @@ impl ClaudeSession {
         self.failure = None;
     }
 
-    fn handle(&mut self, frame: Value) -> Result<(), AgentError> {
+    async fn handle(&mut self, frame: Value) -> Result<(), AgentError> {
         if self.active.is_none() {
             return Ok(());
         }
@@ -124,6 +132,44 @@ impl ClaudeSession {
                     }
                 };
                 self.complete(outcome);
+            }
+            Some("control_request") if frame["request"]["subtype"] == "can_use_tool" => {
+                let request_id = frame["request_id"]
+                    .as_str()
+                    .ok_or_else(|| protocol("Claude Code permission request has no ID"))?;
+                let tool = frame["request"]["tool_name"].as_str().unwrap_or("tool");
+                let input = &frame["request"]["input"];
+                let fingerprint = input.is_object().then(|| {
+                    let operation = json!(["claude-code", tool, input]);
+                    symphony_core::WorkflowDigest::from_bytes(operation.to_string().as_bytes())
+                        .to_string()
+                });
+                if fingerprint.is_some() && self.native_approval == fingerprint {
+                    self.native_approval = None;
+                    self.process
+                        .send(json!({
+                            "type": "control_response",
+                            "response": {
+                                "subtype": "success", "request_id": request_id,
+                                "response": {"behavior": "allow", "updatedInput": input}
+                            }
+                        }))
+                        .await?;
+                } else {
+                    let target = input["command"]
+                        .as_str()
+                        .or_else(|| input["file_path"].as_str())
+                        .unwrap_or("");
+                    let detail = format!(
+                        "Claude Code permission requested for {tool} {}",
+                        target.chars().take(256).collect::<String>()
+                    );
+                    self.pending.push_back(SessionEvent::ApprovalRequested {
+                        request_id: request_id.to_owned(),
+                        detail,
+                        fingerprint,
+                    });
+                }
             }
             Some("control_request") => {
                 return Err(super::denied(
@@ -207,7 +253,7 @@ impl Session for ClaudeSession {
                     return None;
                 }
                 let result = match self.process.read().await {
-                    Ok(frame) => self.handle(frame),
+                    Ok(frame) => self.handle(frame).await,
                     Err(error) => Err(error),
                 };
                 if let Err(error) = result {

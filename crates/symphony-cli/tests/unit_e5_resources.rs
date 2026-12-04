@@ -252,7 +252,7 @@ codex:
   model: gpt-6.2-sol
   effort: high
   profile: symphony-worktree
-  approval_policy: never
+  approval_policy: on-request
 verification:
   commands:
     - - /usr/bin/true

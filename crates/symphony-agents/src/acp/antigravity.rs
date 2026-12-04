@@ -10,11 +10,9 @@ use std::{
 use serde_json::{Value, json};
 use symphony_core::{
     agent::{AdapterBuildContext, Agent, AgentError, AgentFactory, RunContext, Session},
-    confinement::{NativeApproval, NativeSecurity, SandboxProbe},
     policy::{
-        AccountClass, AccountObservation, ApprovalPolicy, AuthorizedExecution, Availability,
-        CapabilityStatus, ConfinementKind, ModelCapability, ModelId, ProfileConfinement,
-        ProfileObservation, ProviderCapabilities, ProviderId, ReasoningEffort,
+        AccountClass, AccountObservation, AuthorizedExecution, Availability, CapabilityStatus,
+        ModelCapability, ModelId, ProviderCapabilities, ProviderId, ReasoningEffort,
     },
     tracker::BoxFuture,
     workflow::ProviderConfig,
@@ -46,13 +44,6 @@ const FORBIDDEN_FLAGS: [&str; 7] = [
     "--remote-control",
     "--remote-agent",
     "--login",
-];
-
-const STRIPPED_API_KEY_VARS: [&str; 4] = [
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "OPENAI_API_KEY",
-    "ANTHROPIC_API_KEY",
 ];
 
 const GIT_ENV: [(&str, &str); 8] = [
@@ -185,9 +176,6 @@ impl AntigravityAcpAgent {
             .env("PATH", path_env)
             .env("TMPDIR", &tmp)
             .envs(GIT_ENV);
-        for key in STRIPPED_API_KEY_VARS {
-            command.env_remove(key);
-        }
 
         let transport = AcpTransport::spawn(command, root, self.timeout)?;
         Ok((transport, cwd))
@@ -381,25 +369,11 @@ impl AntigravityAcpAgent {
             }
         }
 
-        let effective_profile = ProfileObservation::Effective(ProfileConfinement {
-            profile_name: self.provider_config.profile.clone(),
-            approval_policy: self.provider_config.approval_policy.clone(),
-            confinement_kind: ConfinementKind::ProcessSandbox,
-            worktree_write_only: true,
-            restricted_reads: true,
-            network_disabled: true,
-            git_metadata_read_only: true,
-            local_sockets_denied: true,
-            integration_and_shell_isolation: true,
-            git_hooks_disabled: true,
-        });
-
         let provider = antigravity_acp_provider_id();
         let availability = Availability {
             provider: provider.clone(),
             account,
             models: Some(models),
-            effective_profile,
             app_server_capability: CapabilityStatus::Supported,
             capabilities: antigravity_acp_capabilities(),
             rate_limit_reset_at: None,
@@ -449,11 +423,12 @@ impl AntigravityAcpAgent {
         .unwrap_or_else(|_| Err(retry("Antigravity ACP session startup timed out")));
 
         match result {
-            Ok((session_id, authorized)) => Ok(AcpSession::new(
+            Ok((session_id, _)) => Ok(AcpSession::new(
                 transport,
                 session_id,
                 context.generation,
-                authorized.approval_policy,
+                context.native_approval,
+                self.provider_id(),
             )),
             Err(error) => {
                 transport.close().await?;
@@ -466,28 +441,6 @@ impl AntigravityAcpAgent {
 impl Agent for AntigravityAcpAgent {
     fn provider_id(&self) -> ProviderId {
         antigravity_acp_provider_id()
-    }
-
-    fn native_security(&self) -> NativeSecurity {
-        NativeSecurity {
-            approval: Some(NativeApproval {
-                mechanism: "acp session/request_permission (deny all under never) + mode=default",
-                policy: self.provider_config.approval_policy.clone(),
-            }),
-            isolation_mechanism: "agy --sandbox",
-            isolation: CapabilityStatus::Unknown {
-                reason: "agy 1.5.23 exposes --sandbox for agent tool execution but provides no standalone sandbox command to execute Symphony's confinement canary without a model turn".to_owned(),
-            },
-        }
-    }
-
-    fn sandbox_probe_command(
-        &self,
-        _probe: SandboxProbe<'_>,
-    ) -> Result<std::process::Command, AgentError> {
-        Err(unsupported(
-            "agy 1.5.23 does not expose a standalone sandbox command to run Symphony's confinement canary without a model turn",
-        ))
     }
 
     fn discover(&self) -> BoxFuture<'_, Result<Availability, AgentError>> {
@@ -529,6 +482,25 @@ impl AgentFactory for AntigravityAcpAgentFactory {
         antigravity_acp_capabilities()
     }
 
+    fn native_security(&self) -> symphony_core::NativeSecurity {
+        use symphony_core::SecurityControl::Advisory;
+        symphony_core::NativeSecurity {
+            workspace: Advisory(
+                "Task worktree with agy --sandbox and native default permission mode",
+            ),
+            network: Advisory("agy controls tool network access"),
+            credentials: Advisory(
+                "API-key environment overrides are stripped. agy handles access to credential files",
+            ),
+            destructive_commands: Advisory("Native ACP permission requests go to the operator"),
+            branch_protection: Advisory(
+                "Antigravity shell tools have host filesystem access to shared Git refs",
+            ),
+            limitations: "agy owns sandbox and permission coverage. Symphony has no per-command rules or credential path controls for agy.",
+            ..Default::default()
+        }
+    }
+
     fn validate_static_policy(&self, config: &ProviderConfig) -> Result<(), AgentError> {
         if config.account_class != AccountClass::OAuth {
             return Err(AgentError::Authentication {
@@ -538,9 +510,9 @@ impl AgentFactory for AntigravityAcpAgentFactory {
                 ),
             });
         }
-        if config.approval_policy != ApprovalPolicy::Never {
+        if config.approval_policy != symphony_core::ApprovalPolicy::OnRequest {
             return Err(denied(format!(
-                "antigravity-acp approval_policy `{}` must be `never`",
+                "antigravity-acp approval_policy `{}` must be on-request",
                 config.approval_policy
             )));
         }
@@ -569,6 +541,11 @@ fn validate_command_flags(command: &[String]) -> Result<(), AgentError> {
         return Err(unsupported("empty Antigravity ACP command"));
     }
     for arg in &command[1..] {
+        if arg.starts_with("--sandbox=") && arg != "--sandbox=true" {
+            return Err(denied(
+                "Antigravity ACP requires --sandbox or --sandbox=true".to_owned(),
+            ));
+        }
         for forbidden in FORBIDDEN_FLAGS {
             if arg == forbidden || arg.starts_with(&format!("{forbidden}=")) {
                 return Err(denied(format!(

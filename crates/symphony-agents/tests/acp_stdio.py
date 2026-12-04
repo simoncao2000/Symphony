@@ -264,14 +264,14 @@ def main():
                         })
                         break
                 continue
-            if scenario == "approval":
+            if scenario in ("approval", "standard_approval", "standard_approved"):
                 send({
                     "jsonrpc": "2.0",
                     "id": 99,
                     "method": "session/request_permission",
                     "params": {
                         "sessionId": session_id,
-                        "toolCall": {"toolCallId": "tc-1", "title": "run shell", "kind": "execute"},
+                        "toolCall": {"toolCallId": "tc-1", "title": "run shell", "kind": "execute", "rawInput": {"command": "rm ./disposable"}},
                         "options": [
                             {"optionId": "allow-1", "name": "Allow once", "kind": "allow_once"},
                             {"optionId": "reject-1", "name": "Reject once", "kind": "reject_once"},
@@ -282,7 +282,18 @@ def main():
                 reply = recv()
                 assert reply is not None and reply.get("id") == 99
                 outcome = reply.get("result", {}).get("outcome", {})
-                assert outcome.get("optionId") == "reject-1", f"expected reject-1, got {reply}"
+                if scenario != "standard_approved":
+                    assert outcome["outcome"] == "cancelled"
+                else:
+                    assert outcome.get("optionId") == "allow-1", reply
+                if scenario == "standard_approved":
+                    send({
+                        "jsonrpc": "2.0", "method": "session/update",
+                        "params": {"sessionId": session_id, "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": '{"status":"ready_for_review","summary":"Finished"}'},
+                        }},
+                    })
                 send({
                     "jsonrpc": "2.0",
                     "id": req_id,

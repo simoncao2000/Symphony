@@ -26,6 +26,8 @@ enum Frame {
     Request {
         method: String,
         id: RpcId,
+        #[serde(default)]
+        params: Value,
     },
     Notification {
         method: String,
@@ -58,6 +60,8 @@ pub(super) enum Notice {
         id: String,
         method: String,
         input: bool,
+        fingerprint: Option<String>,
+        target: String,
     },
 }
 
@@ -70,7 +74,8 @@ pub(super) struct Stdio {
     stderr_task: JoinHandle<VecDeque<u8>>,
     next_id: u64,
     pending: VecDeque<Notice>,
-    denial: Option<(Cursor<Vec<u8>>, Notice)>,
+    denial: Option<(Cursor<Vec<u8>>, Option<Notice>)>,
+    native_approval: Option<String>,
     deadline: Duration,
     _isolation: TempDir,
 }
@@ -112,6 +117,7 @@ impl Stdio {
             stderr_task,
             pending: VecDeque::new(),
             denial: None,
+            native_approval: None,
             next_id: 0,
             deadline,
             _isolation: isolation,
@@ -170,10 +176,44 @@ impl Stdio {
         }
     }
 
-    async fn deny(&mut self, id: RpcId, method: String) -> Result<Notice, AgentError> {
+    pub(super) fn set_native_approval(&mut self, grant: Option<String>) {
+        self.native_approval = grant;
+    }
+
+    async fn respond(
+        &mut self,
+        id: RpcId,
+        method: String,
+        params: Value,
+    ) -> Result<Option<Notice>, AgentError> {
         let input =
             method == "item/tool/requestUserInput" || method == "mcpServer/elicitation/request";
+        // Bind the operator grant to the command and its working directory because escalation can lift the sandbox.
+        let target = params["command"].as_str().unwrap_or_default();
+        let fingerprint = (method == "item/commandExecution/requestApproval"
+            && !target.is_empty()
+            && params["cwd"].is_string())
+        .then(|| {
+            let operation = json!([
+                "codex",
+                &method,
+                target,
+                params["cwd"],
+                params["additionalPermissions"],
+                params["proposedExecpolicyAmendment"],
+                params["networkApprovalContext"]
+            ]);
+            symphony_core::WorkflowDigest::from_bytes(operation.to_string().as_bytes()).to_string()
+        });
+        let allowed = fingerprint.is_some() && self.native_approval == fingerprint;
+        if allowed {
+            self.native_approval = None;
+        }
+        let target = target.chars().take(256).collect();
         let result = match method.as_str() {
+            "item/commandExecution/requestApproval" if allowed => {
+                Some(json!({"decision": "accept"}))
+            }
             "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
                 Some(json!({"decision": "decline"}))
             }
@@ -199,15 +239,15 @@ impl Stdio {
         bytes.push(b'\n');
         self.denial = Some((
             Cursor::new(bytes),
-            Notice::Denied {
+            (!allowed).then_some(Notice::Denied {
                 id: request_id,
                 method,
                 input,
-            },
+                fingerprint,
+                target,
+            }),
         ));
-        self.flush_denial()
-            .await?
-            .ok_or_else(|| protocol("missing denial response"))
+        self.flush_denial().await
     }
 
     async fn flush_denial(&mut self) -> Result<Option<Notice>, AgentError> {
@@ -224,7 +264,7 @@ impl Stdio {
             .await
             .map_err(|_| retry("App Server denial response timed out"))?
             .map_err(|error| retry(format!("App Server denial response failed: {error}")))?;
-        Ok(self.denial.take().map(|(_, notice)| notice))
+        Ok(self.denial.take().and_then(|(_, notice)| notice))
     }
 
     pub(super) fn denied_during_discovery(&self) -> bool {
@@ -260,7 +300,12 @@ impl Stdio {
                         Notice::Notification { method, params }
                     }
                     Frame::Notification { .. } => continue,
-                    Frame::Request { id, method } => self.deny(id, method).await?,
+                    Frame::Request { id, method, params } => {
+                        match self.respond(id, method, params).await? {
+                            Some(notice) => notice,
+                            None => continue,
+                        }
+                    }
                     _ => return Err(protocol("unexpected App Server response ID")),
                 };
                 self.queue(notice)?;
@@ -283,7 +328,11 @@ impl Stdio {
                     return Ok(Notice::Notification { method, params });
                 }
                 Frame::Notification { .. } => {}
-                Frame::Request { id, method } => return self.deny(id, method).await,
+                Frame::Request { id, method, params } => {
+                    if let Some(notice) = self.respond(id, method, params).await? {
+                        return Ok(notice);
+                    }
+                }
                 _ => return Err(protocol("unsolicited App Server response")),
             }
         }

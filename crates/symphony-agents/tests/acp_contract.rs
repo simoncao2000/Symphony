@@ -3,7 +3,7 @@
 #[path = "support/contract.rs"]
 mod contract;
 
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path};
 
 use symphony_agents::{
     AccountClass, AntigravityAcpAgent, AntigravityAcpAgentFactory, ApprovalPolicy,
@@ -11,18 +11,11 @@ use symphony_agents::{
     ReasoningEffort, antigravity_acp_capabilities, antigravity_acp_provider_id,
 };
 use symphony_core::{
-    agent::{Agent, AgentError, AgentFactory, RunContext, Session},
-    confinement::{NativeApproval, NativeSecurity, SandboxProbe, verify_native_sandbox},
-    tracker::BoxFuture,
+    agent::{Agent, AgentError, AgentFactory, SessionEvent, TurnInput, TurnOutcome},
     workflow::ProviderConfig,
 };
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/acp_stdio.py");
-const SANDBOX_SCRIPT: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../fixtures/scripted_native_sandbox.sh"
-);
-
 fn fixture_command(scenario: &str, marker: &Path) -> Vec<String> {
     let binary = fs::canonicalize("/usr/bin/python3").expect("canonical python3");
     vec![
@@ -40,57 +33,10 @@ fn base_provider_config(command: Vec<String>) -> ProviderConfig {
         model: ModelId::new("gemini-4-neon").expect("valid model id"),
         effort: Some(ReasoningEffort::Medium),
         profile: ProfileName::new("antigravity-sandbox").expect("valid profile name"),
-        approval_policy: ApprovalPolicy::Never,
+        approval_policy: ApprovalPolicy::OnRequest,
         authorized: true,
         max_concurrent_agents: Some(1),
         allowed_modes: None,
-    }
-}
-
-/// Test-only wrapper that delegates all ACP protocol, session, and teardown behavior to
-/// production [`AntigravityAcpAgent`] while supplying the test Seatbelt fixture script
-/// for `verify_native_sandbox` inside the scripted contract suite.
-struct ContractProbeAgent {
-    inner: AntigravityAcpAgent,
-    approval_policy: ApprovalPolicy,
-}
-
-impl Agent for ContractProbeAgent {
-    fn provider_id(&self) -> ProviderId {
-        self.inner.provider_id()
-    }
-
-    fn native_security(&self) -> NativeSecurity {
-        NativeSecurity {
-            approval: Some(NativeApproval {
-                mechanism: "acp session/request_permission (deny all under never) + mode=default",
-                policy: self.approval_policy.clone(),
-            }),
-            isolation_mechanism: "test-only Seatbelt fixture",
-            isolation: CapabilityStatus::Supported,
-        }
-    }
-
-    fn sandbox_probe_command(&self, probe: SandboxProbe<'_>) -> Result<Command, AgentError> {
-        let mut command = Command::new("/bin/sh");
-        command
-            .arg(SANDBOX_SCRIPT)
-            .arg("proven")
-            .arg(probe.worktree)
-            .arg(if probe.read_only {
-                "read-only"
-            } else {
-                "write"
-            });
-        Ok(command)
-    }
-
-    fn discover(&self) -> BoxFuture<'_, Result<symphony_core::Availability, AgentError>> {
-        self.inner.discover()
-    }
-
-    fn open(&self, context: RunContext) -> BoxFuture<'_, Result<Box<dyn Session>, AgentError>> {
-        self.inner.open(context)
     }
 }
 
@@ -112,7 +58,7 @@ impl contract::AdapterContractDriver for AcpContractDriver {
             model: ModelId::new("gemini-4-neon").expect("valid model id"),
             effort: Some(ReasoningEffort::Medium),
             profile: ProfileName::new("antigravity-sandbox").expect("valid profile name"),
-            approval_policy: ApprovalPolicy::Never,
+            approval_policy: ApprovalPolicy::OnRequest,
         }
     }
 
@@ -132,10 +78,8 @@ impl contract::AdapterContractDriver for AcpContractDriver {
             AuthError => "auth",
             UnsupportedModel => "unsupported",
             UnsupportedEffort => "effort",
-            BroaderConfinement => "broader",
             ReadOnlyBroader => "broader",
             ReadOnlyWorktreeWrite => "happy",
-            ConfinementProbe => "confinement_probe",
             RateLimited => "discover",
             ApprovalRequest => "approval",
             InputRequest => "discover",
@@ -146,15 +90,11 @@ impl contract::AdapterContractDriver for AcpContractDriver {
             HangOpen => "hang_open",
         };
         let config = base_provider_config(fixture_command(scenario_name, &env.marker_path));
-        let approval_policy = config.approval_policy.clone();
         let inner = AntigravityAcpAgent::from_provider_config(config)
             .expect("build AntigravityAcpAgent")
             .with_worktree(env.worktree_manager.clone(), env.worktree_record.clone())
             .with_rpc_timeout(env.rpc_timeout);
-        Box::new(ContractProbeAgent {
-            inner,
-            approval_policy,
-        })
+        Box::new(inner)
     }
 
     fn verify_clean_eof(
@@ -174,9 +114,8 @@ async fn phase4_antigravity_acp_adapter_contract() {
         "discovery_and_capabilities",
         "auth_error",
         "model_and_effort",
-        "confinement",
+        "unregistered_worktree_rejected",
         "open_rechecks_authorization",
-        "confinement_probe_os_enforced",
         "session_stream_tools_continuation",
         "approval_requests",
         "cancellation",
@@ -209,34 +148,6 @@ async fn phase4_antigravity_acp_adapter_contract() {
     ));
 }
 
-#[tokio::test]
-async fn antigravity_acp_strict_mode_refuses_unproven_native_sandbox() {
-    let config = base_provider_config(vec!["/usr/bin/true".to_owned()]);
-    let policy = config.security_policy();
-    let agent = AntigravityAcpAgent::from_provider_config(config).expect("build production agent");
-
-    let native = agent.native_security();
-    assert!(matches!(native.isolation, CapabilityStatus::Unknown { .. }));
-    assert_eq!(native.isolation_mechanism, "agy --sandbox");
-
-    let probe_err = agent
-        .sandbox_probe_command(SandboxProbe {
-            scratch: Path::new("/tmp"),
-            worktree: Path::new("/tmp"),
-            read_only: false,
-        })
-        .expect_err("production agy adapter has no standalone sandbox probe command");
-    assert!(matches!(probe_err, AgentError::Unsupported { .. }));
-
-    let strict_err = verify_native_sandbox(&agent, &policy, None, false)
-        .await
-        .expect_err("strict mode must refuse agy when native sandbox cannot run the canary");
-    assert!(
-        matches!(strict_err, AgentError::PermissionDenied { ref message } if message.contains("antigravity-acp") && message.contains("unproven")),
-        "expected PermissionDenied mentioning unproven isolation, got {strict_err:?}"
-    );
-}
-
 #[test]
 fn antigravity_acp_factory_rejects_forbidden_flags_and_wrong_policy() {
     let factory = AntigravityAcpAgentFactory;
@@ -261,6 +172,18 @@ fn antigravity_acp_factory_rejects_forbidden_flags_and_wrong_policy() {
         Err(AgentError::PermissionDenied { .. })
     ));
 
+    for value in ["false", "other", ""] {
+        let config = base_provider_config(vec![
+            "agy".into(),
+            "acp".into(),
+            format!("--sandbox={value}"),
+        ]);
+        assert!(matches!(
+            factory.validate_static_policy(&config),
+            Err(AgentError::PermissionDenied { .. })
+        ));
+    }
+
     let mut api_key = base_provider_config(vec!["agy".to_owned(), "acp".to_owned()]);
     api_key.account_class = AccountClass::ApiKey;
     assert!(matches!(
@@ -268,10 +191,62 @@ fn antigravity_acp_factory_rejects_forbidden_flags_and_wrong_policy() {
         Err(AgentError::Authentication { .. })
     ));
 
-    let mut on_request = base_provider_config(vec!["agy".to_owned(), "acp".to_owned()]);
-    on_request.approval_policy = ApprovalPolicy::OnRequest;
+    let mut never = base_provider_config(vec!["agy".to_owned(), "acp".to_owned()]);
+    never.approval_policy = ApprovalPolicy::Never;
     assert!(matches!(
-        factory.validate_static_policy(&on_request),
+        factory.validate_static_policy(&never),
         Err(AgentError::PermissionDenied { .. })
     ));
+}
+
+#[tokio::test]
+async fn antigravity_forwards_and_replays_an_exact_one_time_permission() {
+    use contract::AdapterContractDriver as _;
+    let mut authorized = AcpContractDriver.authorized_execution();
+    authorized.approval_policy = ApprovalPolicy::OnRequest;
+    let mut env =
+        contract::ContractFixtureEnv::create(authorized, std::time::Duration::from_secs(5));
+    for scenario in ["standard_approval", "standard_approved"] {
+        let mut config = base_provider_config(fixture_command(scenario, &env.marker_path));
+        config.approval_policy = ApprovalPolicy::OnRequest;
+        let agent = AntigravityAcpAgent::from_provider_config(config)
+            .unwrap()
+            .with_worktree(env.worktree_manager.clone(), env.worktree_record.clone());
+        let mut session = agent.open(env.context.clone()).await.unwrap();
+        session
+            .start_turn(TurnInput::Initial {
+                prompt: "fixture".into(),
+                controller_feedback: None,
+            })
+            .await
+            .unwrap();
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), session.next_event())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                SessionEvent::ApprovalRequested {
+                    fingerprint: Some(hash),
+                    detail,
+                    ..
+                } if scenario == "standard_approval" => {
+                    assert!(detail.contains("requested for"));
+                    env.context.native_approval = Some(hash);
+                    break;
+                }
+                SessionEvent::TurnCompleted {
+                    outcome: TurnOutcome::Completed { .. },
+                    ..
+                } if scenario == "standard_approved" => break,
+                SessionEvent::ApprovalRequested { .. }
+                | SessionEvent::TurnCompleted { .. }
+                | SessionEvent::TransportFailed { .. } => {
+                    panic!("unexpected permission outcome for {scenario}")
+                }
+                _ => {}
+            }
+        }
+        session.close().await.unwrap();
+    }
 }

@@ -177,7 +177,7 @@ impl WorkerSpawner for SupervisedFixtureWorker {
                     }
                 };
 
-                // 1. Prepare or reuse real detached Git worktree (if repo_dir provided).
+                // 1. Prepare or reuse real task Git worktree (if repo_dir provided).
                 let (worktree_path, base_commit, worktree_identity) =
                     if let Some(repo_dir) = &spec.repo_dir {
                         let existing_rec = launch
@@ -805,6 +805,7 @@ impl ReloadAuthorizer for RegistryReloadAuthorizer {
 
 #[derive(Clone)]
 struct ServiceContext {
+    registry: AdapterRegistry,
     workflow: Arc<std::sync::RwLock<Arc<Workflow>>>,
     supervisor_bin: PathBuf,
     is_autonomous: bool,
@@ -921,7 +922,7 @@ pub(crate) async fn run_service_with_registry(
     let (handle, scheduler_task) = match worker_mode {
         None => {
             let repo_dir = resolve_service_repo_dir(&workflow_path)?;
-            let adapters = RegistryRoutePrecheck::new(registry, auth_file);
+            let adapters = RegistryRoutePrecheck::new(registry.clone(), auth_file);
             let spawner = Arc::new(AutonomousWorker::new(
                 workflow.clone(),
                 repo_dir.clone(),
@@ -1032,11 +1033,14 @@ pub(crate) async fn run_service_with_registry(
 
     let shared_workflow = Arc::new(std::sync::RwLock::new(workflow.clone()));
     let svc_ctx = ServiceContext {
+        registry: registry.clone(),
         workflow: shared_workflow.clone(),
         supervisor_bin,
         is_autonomous: worker_mode.is_none(),
         logger: logger.clone(),
     };
+
+    write_security_snapshot(&paths.state_dir, &workflow, &registry);
 
     // 6. Spawn background workflow watcher polling file fingerprint every 150ms.
     let watcher_task = spawn_workflow_watcher(
@@ -1044,6 +1048,8 @@ pub(crate) async fn run_service_with_registry(
         handle.clone(),
         shared_workflow,
         logger.clone(),
+        paths.state_dir.clone(),
+        registry,
     );
 
     logger.write_event(
@@ -1156,11 +1162,59 @@ enum WatcherProbeState {
     Error(String),
 }
 
+fn configured_security(
+    registry: &AdapterRegistry,
+    workflow: &Workflow,
+) -> crate::adapters::ProviderSecurityReports {
+    crate::adapters::security_reports(registry, &workflow.config)
+}
+
+fn write_security_snapshot(
+    state_dir: &std::path::Path,
+    workflow: &Workflow,
+    registry: &AdapterRegistry,
+) {
+    let snapshot = serde_json::json!({
+        "version": 1,
+        "workflow_digest": workflow.digest,
+        "providers": configured_security(registry, workflow),
+    });
+    let temporary = state_dir.join("provider-security.json.tmp");
+    let durable = state_dir.join("provider-security.json");
+    if let Err(error) = std::fs::write(&temporary, snapshot.to_string())
+        .and_then(|()| std::fs::rename(&temporary, &durable))
+    {
+        tracing::warn!(%error, "could not persist provider security report");
+    }
+}
+
+pub(crate) fn read_security_snapshot(paths: &ProjectPaths, status: &mut crate::views::StatusView) {
+    let snapshot = std::fs::read(paths.state_dir.join("provider-security.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    if let Some(mut snapshot) = snapshot
+        && snapshot["version"] == 1
+        && snapshot["workflow_digest"].as_str() == status.workflow_digest.as_deref()
+    {
+        status.provider_security =
+            serde_json::from_value(snapshot["providers"].take()).unwrap_or_default();
+    } else if let Ok(workflow) = Workflow::load(&paths.workflow_path)
+        && status
+            .workflow_digest
+            .as_deref()
+            .is_none_or(|digest| digest == workflow.digest.as_str())
+    {
+        status.provider_security = configured_security(&production_registry(), &workflow);
+    }
+}
+
 fn spawn_workflow_watcher(
     workflow_path: PathBuf,
     handle: SchedulerHandle,
     shared_workflow: Arc<std::sync::RwLock<Arc<Workflow>>>,
     logger: Arc<RotatingLogWriter>,
+    state_dir: PathBuf,
+    registry: AdapterRegistry,
 ) -> tokio::task::JoinHandle<()> {
     let initial_state = match WorkflowFileFingerprint::probe(&workflow_path) {
         Ok(fp) => WatcherProbeState::Present(fp),
@@ -1224,6 +1278,7 @@ fn spawn_workflow_watcher(
                     reauthorized,
                 }) => {
                     if let Some(wf) = candidate_copy {
+                        write_security_snapshot(&state_dir, &wf, &registry);
                         *shared_workflow.write().unwrap_or_else(|e| e.into_inner()) = wf;
                     }
                     logger.write_event(
@@ -1373,12 +1428,19 @@ async fn dispatch_ipc(
                 let views = build_task_views_live(tracker, journal, None).await;
                 match views {
                     Ok(views) => {
-                        let status = build_live_status_view(
+                        let mut status = build_live_status_view(
                             paths.project_id.clone(),
                             paths.state_dir.to_string_lossy().into_owned(),
                             sched_status,
                             &views,
                         );
+                        let workflow = svc_ctx.current_workflow();
+                        if status.workflow_digest.as_deref() == Some(workflow.digest.as_str()) {
+                            status.provider_security =
+                                configured_security(&svc_ctx.registry, &workflow);
+                        } else {
+                            read_security_snapshot(paths, &mut status);
+                        }
                         (IpcResponse::ok(&status), None)
                     }
                     Err(err) => (IpcResponse::err("read_error", false, err), None),

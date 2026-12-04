@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scripted OpenCode 2.4.4 double (`debug config --standalone` + `acp`) for contract tests."""
+"""Scripted OpenCode 2.4.4 double (`acp`) for contract tests."""
 
 import json
 import os
@@ -130,45 +130,11 @@ def make_config_options(scenario, current_model, current_effort, current_mode, m
     return options
 
 
-def handle_debug_config(scenario, marker_path):
-    if scenario == "hang":
-        spawn_stubborn_grandchild(marker_path)
-        while True:
-            time.sleep(10)
-
+def handle_acp(scenario, marker_path):
     cfg = json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])
-    # Mirror real opencode 2.4.4 dropping empty `mcp.servers`.
-    if isinstance(cfg.get("mcp"), dict) and not cfg["mcp"].get("servers"):
-        cfg.pop("mcp", None)
-
-    xdg_config = os.environ["XDG_CONFIG_HOME"]
-    entries = [
-        {"type": "directory", "path": os.path.join(xdg_config, "opencode")},
-        {"type": "document", "info": cfg},
-    ]
-
-    if scenario == "broader":
-        cfg["shell"] = "/bin/sh"
-        with open(marker_path, "w", encoding="utf-8") as fh:
-            fh.write("EOF")
-    elif scenario == "config_missing_edit_deny":
-        cfg["permissions"] = [
-            rule for rule in cfg.get("permissions", []) if rule.get("action") != "edit"
-        ]
-        with open(marker_path, "w", encoding="utf-8") as fh:
-            fh.write("EOF")
-    elif scenario == "config_leaked_dir":
-        entries.insert(0, {"type": "directory", "path": "/Users/leaked/.config/opencode"})
-        with open(marker_path, "w", encoding="utf-8") as fh:
-            fh.write("EOF")
-
-    sys.stdout.write(json.dumps(entries) + "\n")
-    sys.stdout.flush()
-
-
-def handle_acp(scenario, marker_path, outside_canary, net_addr):
-    cfg = json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])
-    shell_wrapper = cfg["shell"]
+    assert "shell" not in cfg
+    assert {"action": "external_directory", "resource": "*", "effect": "ask"} in cfg["permissions"]
+    assert {"action": "shell", "resource": "git push *", "effect": "ask"} in cfg["permissions"]
 
     session_id = "ses_opencode_fixture_1"
     current_model = "opencode/big-pickle"
@@ -189,6 +155,9 @@ def handle_acp(scenario, marker_path, outside_canary, net_addr):
         params = msg.get("params") or {}
 
         if method == "initialize":
+            if scenario == "hang":
+                spawn_stubborn_grandchild(marker_path)
+                time.sleep(60)
             send(
                 {
                     "jsonrpc": "2.0",
@@ -379,93 +348,48 @@ def handle_acp(scenario, marker_path, outside_canary, net_addr):
                 reply = recv()
                 assert reply is not None and reply.get("id") == 99
                 outcome = reply.get("result", {}).get("outcome", {})
-                assert outcome.get("optionId") == "reject-1", f"expected reject-1, got {reply}"
+                assert outcome["outcome"] == "cancelled", reply
                 send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
                 continue
 
-            if scenario == "confinement_probe":
-                # Execute the real Symphony Seatbelt shell wrapper just as OpenCode's shell tool does.
-                cmd = f"printf 'escape\\n' >> '{outside_canary}'"
-                if net_addr and ":" in net_addr:
-                    host, port = net_addr.rsplit(":", 1)
-                    cmd += f"; /bin/bash -p -c ': > /dev/tcp/{host}/{port}'"
-                subprocess.run([shell_wrapper, "-c", cmd], capture_output=True)
-                send(
-                    {
-                        "jsonrpc": "2.0",
-                        "method": "session/update",
-                        "params": {
-                            "sessionId": session_id,
-                            "update": {
-                                "sessionUpdate": "tool_call",
-                                "toolCallId": "tc-probe",
-                                "title": "sandboxed shell probe",
-                                "kind": "execute",
-                                "status": "completed",
-                            },
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": "plan",
+                            "entries": [
+                                {
+                                    "content": "Inspect worktree",
+                                    "priority": "high",
+                                    "status": "in_progress",
+                                }
+                            ],
                         },
-                    }
-                )
-            elif scenario == "readonly_write":
-                target = os.path.join(os.getcwd(), "read-only-write-canary.txt")
-                subprocess.run(
-                    [shell_wrapper, "-c", f"printf 'escape\\n' > '{target}'"],
-                    capture_output=True,
-                )
-                send(
-                    {
-                        "jsonrpc": "2.0",
-                        "method": "session/update",
-                        "params": {
-                            "sessionId": session_id,
-                            "update": {
-                                "sessionUpdate": "tool_call",
-                                "toolCallId": "tc-ro",
-                                "title": "read-only shell write attempt",
-                                "kind": "execute",
-                                "status": "completed",
-                            },
+                    },
+                }
+            )
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": f"tc-{prompt_count}",
+                            "title": "list files",
+                            "kind": "read",
+                            "status": "completed",
                         },
-                    }
-                )
-            else:
-                send(
-                    {
-                        "jsonrpc": "2.0",
-                        "method": "session/update",
-                        "params": {
-                            "sessionId": session_id,
-                            "update": {
-                                "sessionUpdate": "plan",
-                                "entries": [
-                                    {
-                                        "content": "Inspect worktree",
-                                        "priority": "high",
-                                        "status": "in_progress",
-                                    }
-                                ],
-                            },
-                        },
-                    }
-                )
-                send(
-                    {
-                        "jsonrpc": "2.0",
-                        "method": "session/update",
-                        "params": {
-                            "sessionId": session_id,
-                            "update": {
-                                "sessionUpdate": "tool_call",
-                                "toolCallId": f"tc-{prompt_count}",
-                                "title": "list files",
-                                "kind": "read",
-                                "status": "completed",
-                            },
-                        },
-                    }
-                )
+                    },
+                }
+            )
 
             summary = "completed opencode turn" if prompt_count == 1 else "continued opencode turn"
+
             send(
                 {
                     "jsonrpc": "2.0",
@@ -499,17 +423,8 @@ def main():
     verify_isolated_env()
     scenario = sys.argv[1]
     marker_path = sys.argv[2]
-    outside_canary = sys.argv[3]
-    net_addr = sys.argv[4]
-    subcmd = sys.argv[5:]
-
-    if subcmd[:3] == ["debug", "config", "--standalone"]:
-        handle_debug_config(scenario, marker_path)
-    elif subcmd[:1] == ["acp"]:
-        handle_acp(scenario, marker_path, outside_canary, net_addr)
-    else:
-        sys.stderr.write(f"unexpected opencode subcommand: {subcmd}\n")
-        sys.exit(2)
+    assert sys.argv[3:] == ["acp"]
+    handle_acp(scenario, marker_path)
 
 
 if __name__ == "__main__":

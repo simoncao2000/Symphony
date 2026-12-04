@@ -2,10 +2,8 @@ use std::path::PathBuf;
 
 use symphony_core::{
     AccountClass, AccountObservation, ApprovalPolicy, Attempt, AuthorizationError, Availability,
-    BaseRef, CapabilityStatus, ConfinementKind, ExecutionMode, Issue, IssueBlocker,
-    ModelCapability, ModelId, ProfileConfinement, ProfileName, ProfileObservation, PromptError,
-    ProviderCapabilities, ProviderConfig, ProviderId, ReasoningEffort, Workflow, WorkflowDigest,
-    WorkflowError, authorize_discovery, authorize_provider_discovery,
+    BaseRef, CapabilityStatus, Issue, IssueBlocker, ModelCapability, ModelId, PromptError,
+    ReasoningEffort, Workflow, WorkflowDigest, WorkflowError, authorize_discovery,
 };
 
 fn repo_workflow_path() -> PathBuf {
@@ -25,7 +23,7 @@ codex:
   model: gpt-6.2-sol
   effort: high
   profile: symphony-worktree
-  approval_policy: never
+  approval_policy: on-request
 verification:
   commands:
     - - cargo
@@ -61,9 +59,6 @@ fn authorized_availability() -> Availability {
                 supported_efforts: vec![ReasoningEffort::Low, ReasoningEffort::Medium],
             },
         ]),
-        effective_profile: ProfileObservation::Effective(
-            ProfileConfinement::required_symphony_worktree(),
-        ),
         app_server_capability: CapabilityStatus::Supported,
         rate_limit_reset_at: None,
     }
@@ -96,7 +91,7 @@ fn a1_parses_example_workflow_and_hashes_raw_bytes() {
     );
     assert_eq!(
         workflow.config.codex().unwrap().approval_policy,
-        ApprovalPolicy::Never
+        ApprovalPolicy::OnRequest
     );
 
     let mut mutated = raw_bytes;
@@ -413,7 +408,7 @@ codex:
   model: gpt-6.2-sol
   effort: high
   profile: symphony-worktree
-  approval_policy: on-request
+  approval_policy: never
 verification:
   commands:
     - - cargo
@@ -687,7 +682,7 @@ fn a4_discovery_policy_authorizes_pinned_profile_and_fails_closed() {
     assert_eq!(ok.model.as_str(), "gpt-6.2-sol");
     assert_eq!(ok.effort, Some(ReasoningEffort::High));
     assert_eq!(ok.profile.as_str(), "symphony-worktree");
-    assert_eq!(ok.approval_policy, ApprovalPolicy::Never);
+    assert_eq!(ok.approval_policy, ApprovalPolicy::OnRequest);
 
     // 1. API-key account must fail preflight.
     let mut api_key = authorized_availability();
@@ -739,74 +734,14 @@ fn a4_discovery_policy_authorizes_pinned_profile_and_fails_closed() {
         authorize_discovery(config, &no_catalog),
         Err(AuthorizationError::ModelCatalogUnavailable)
     ));
-
-    // 6. Broader profile must fail preflight.
-    let mut broader_profile = authorized_availability();
-    broader_profile.effective_profile = ProfileObservation::Broader {
-        profile_name: Some("workspace-write".to_owned()),
-        reason: "legacy workspace-write cannot express read allowlist".to_owned(),
-    };
-    assert!(matches!(
-        authorize_discovery(config, &broader_profile),
-        Err(AuthorizationError::ProfileBroader { .. })
-    ));
-
-    // 7. Wrong profile name fails closed.
-    let mut mismatched_profile = authorized_availability();
-    let mut confinement = ProfileConfinement::required_symphony_worktree();
-    confinement.profile_name = ProfileName::new("other-profile").unwrap();
-    mismatched_profile.effective_profile = ProfileObservation::Effective(confinement);
-    assert!(matches!(
-        authorize_discovery(config, &mismatched_profile),
-        Err(AuthorizationError::ProfileMismatch { .. })
-    ));
-
-    // 8. Incomplete confinement controls (e.g., network enabled) fail closed.
-    let mut network_open = authorized_availability();
-    let mut confinement = ProfileConfinement::required_symphony_worktree();
-    confinement.network_disabled = false;
-    confinement.restricted_reads = false;
-    confinement.local_sockets_denied = false;
-    confinement.integration_and_shell_isolation = false;
-    confinement.git_hooks_disabled = false;
-    network_open.effective_profile = ProfileObservation::Effective(confinement);
-    assert!(matches!(
-        authorize_discovery(config, &network_open),
-        Err(AuthorizationError::ProfileConfinementIncomplete { ref missing_controls, .. })
-            if missing_controls.contains(&"network_disabled")
-                && missing_controls.contains(&"restricted_reads")
-                && missing_controls.contains(&"local_sockets_denied")
-                && missing_controls.contains(&"integration_and_shell_isolation")
-                && missing_controls.contains(&"git_hooks_disabled")
-    ));
-
-    // 9. Unavailable profile evidence fails closed.
-    let mut unavailable_profile = authorized_availability();
-    unavailable_profile.effective_profile = ProfileObservation::Unavailable {
-        reason: "profile probe not executed".to_owned(),
-    };
-    assert!(matches!(
-        authorize_discovery(config, &unavailable_profile),
-        Err(AuthorizationError::ProfileUnavailable { .. })
-    ));
-
-    // 10. Unsupported profile fails closed.
-    let mut unsupported_profile = authorized_availability();
-    unsupported_profile.effective_profile = ProfileObservation::Unsupported {
-        reason: "installed binary cannot enforce read allowlist".to_owned(),
-    };
-    assert!(matches!(
-        authorize_discovery(config, &unsupported_profile),
-        Err(AuthorizationError::ProfileUnsupported { .. })
-    ));
 }
 
 #[test]
 fn phase4_route_errors_identify_the_invalid_field_and_authorization_is_opt_in() {
     let legacy = valid_workflow_with(None, None);
     let explicit = legacy.replace("codex:\n", "providers:\n  codex:\n").replace(
-        "  model: gpt-6.2-sol\n  effort: high\n  profile: symphony-worktree\n  approval_policy: never",
-        "    model: gpt-6.2-sol\n    effort: high\n    profile: symphony-worktree\n    approval_policy: never",
+        "  model: gpt-6.2-sol\n  effort: high\n  profile: symphony-worktree\n  approval_policy: on-request",
+        "    model: gpt-6.2-sol\n    effort: high\n    profile: symphony-worktree\n    approval_policy: on-request",
     );
     assert!(
         Workflow::parse_str(&legacy)
@@ -838,84 +773,4 @@ fn phase4_route_errors_identify_the_invalid_field_and_authorization_is_opt_in() 
         let error = Workflow::parse_str(&invalid).expect_err("route should be rejected");
         assert!(error.to_string().contains(field), "{error}");
     }
-}
-
-#[test]
-fn phase4_non_codex_confinement_requires_process_sandbox_evidence() {
-    let provider = ProviderId::new("claude").unwrap();
-    let config = ProviderConfig {
-        command: vec!["claude".to_owned()],
-        account_class: AccountClass::Local,
-        model: ModelId::new("claude-sonnet-5-5").unwrap(),
-        effort: None,
-        profile: ProfileName::required(),
-        approval_policy: ApprovalPolicy::Never,
-        authorized: true,
-        allowed_modes: Some(vec![ExecutionMode::Auto]),
-        max_concurrent_agents: None,
-    };
-
-    let base_availability = |confinement_kind| Availability {
-        provider: provider.clone(),
-        account: AccountObservation::Observed(AccountClass::Local),
-        models: Some(vec![ModelCapability {
-            id: config.model.clone(),
-            supported_efforts: Vec::new(),
-        }]),
-        effective_profile: ProfileObservation::Effective(ProfileConfinement {
-            profile_name: ProfileName::required(),
-            approval_policy: ApprovalPolicy::Never,
-            confinement_kind,
-            worktree_write_only: true,
-            restricted_reads: true,
-            network_disabled: true,
-            git_metadata_read_only: true,
-            local_sockets_denied: true,
-            integration_and_shell_isolation: true,
-            git_hooks_disabled: true,
-        }),
-        app_server_capability: CapabilityStatus::Supported,
-        capabilities: ProviderCapabilities::codex_observed(),
-        rate_limit_reset_at: None,
-    };
-
-    // 1. Bare self-declared AdapterBoundary is rejected even with all booleans true.
-    let adapter_boundary = base_availability(ConfinementKind::AdapterBoundary);
-    assert!(matches!(
-        authorize_provider_discovery(
-            &provider,
-            &config,
-            ExecutionMode::Auto,
-            &adapter_boundary,
-            None
-        ),
-        Err(AuthorizationError::ProfileUnsupported { .. })
-    ));
-
-    // 2. Non-Codex adapter cannot claim CodexNamedProfile.
-    let codex_kind = base_availability(ConfinementKind::CodexNamedProfile);
-    assert!(matches!(
-        authorize_provider_discovery(&provider, &config, ExecutionMode::Auto, &codex_kind, None),
-        Err(AuthorizationError::ProfileBroader { .. })
-    ));
-
-    // 3. ProcessSandbox without evidence is rejected.
-    let no_evidence = base_availability(ConfinementKind::ProcessSandbox);
-    assert!(matches!(
-        authorize_provider_discovery(&provider, &config, ExecutionMode::Auto, &no_evidence, None),
-        Err(AuthorizationError::ProfileUnavailable { .. })
-    ));
-
-    let mut claimed = serde_json::to_value(&no_evidence).unwrap();
-    claimed["effective_profile"]["Effective"]["evidence"] = serde_json::json!({
-        "mechanism": "adapter-supplied",
-        "probe": "invented",
-        "outside_worktree_write_denied": true,
-        "network_egress_denied": true,
-    });
-    let claimed: Availability = serde_json::from_value(claimed).unwrap();
-    assert!(matches!(
-        authorize_provider_discovery(&provider, &config, ExecutionMode::Auto, &claimed, None),
-        Err(AuthorizationError::ProfileUnavailable { .. })
-    ));
 }

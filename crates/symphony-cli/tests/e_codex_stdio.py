@@ -54,28 +54,6 @@ def notify(method, payload):
     send({"method": method, "params": payload})
 
 
-def load_config():
-    tree = {}
-    section = tree
-    for line in (home / "config.toml").read_text().splitlines():
-        if not line:
-            continue
-        if line.startswith("["):
-            section = tree
-            for name in line[1:-1].split("."):
-                section = section.setdefault(name.strip('"'), {})
-        else:
-            key, _, value = line.partition(" = ")
-            section[key.strip('"')] = json.loads(value)
-    profile = tree["permissions"]["symphony-worktree"]
-    assert profile["filesystem"][canonical] == "read"
-    assert profile["filesystem"][":workspace_roots"] == {".": "write", ".git": "read"}
-    assert profile["network"] == {"enabled": False}
-    assert tree["shell_environment_policy"]["inherit"] == "none"
-    assert tree["approval_policy"] == "never"
-    tree["model_providers"] = {}
-    return tree
-
 
 def bump_counter(name):
     path = control_dir / f"{name}.count"
@@ -158,12 +136,6 @@ def handshake():
         "nextCursor": None,
     })
 
-    read("config/read")
-    reply({"config": load_config()})
-
-    read("mcpServerStatus/list")
-    reply({"data": [], "nextCursor": None})
-
     read("account/rateLimits/read")
     if scenario == "rate_limited":
         reset_epoch = int(time.time()) + 30
@@ -205,7 +177,7 @@ reply({
     "sandbox": {
         "type": "workspaceWrite",
         "writableRoots": [],
-        "networkAccess": False,
+        "networkAccess": True,
         "excludeTmpdirEnvVar": True,
         "excludeSlashTmp": True,
     },

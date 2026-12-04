@@ -15,14 +15,24 @@ if "--session-id" in args or "--resume" in args:
     assert os.path.commonpath([os.getcwd(), worker_tmp]) != os.getcwd()
 settings = json.load(open(args[args.index("--settings") + 1]))
 assert args[args.index("--setting-sources") + 1] == ""
-assert args[args.index("--permission-mode") + 1] == "dontAsk"
-assert args[args.index("--permission-prompts") + 1] == "none"
+mode = "acceptEdits"
+assert args[args.index("--permission-mode") + 1] == mode
+assert args[args.index("--permission-prompts") + 1] == "host"
 assert "--safe-mode" in args and "--strict-mcp-config" in args
 assert not any(key in os.environ for key in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"))
 sandbox = settings["sandbox"]
 assert sandbox["enabled"] and sandbox["failIfUnavailable"]
 assert not sandbox["allowUnsandboxedCommands"] and not sandbox["excludedCommands"]
-assert sandbox["network"]["allowedDomains"] == []
+permissions = settings["permissions"]
+assert "crates.io" in sandbox["network"]["allowedDomains"]
+assert {"WebFetch", "WebSearch"} <= set(permissions["allow"])
+assert {"Bash(rm *)", "Bash(git push *)", "Bash(sudo *)"} <= set(permissions["ask"])
+for tool in ("Read", "Edit"):
+    for path in ("~/.ssh/**", "~/.aws/**", "~/.gnupg/**", "~/.config/gh/**",
+                 "~/.codex/**", "~/.claude.json", "~/.netrc", "//**/.env*",
+                 "~/Library/Keychains/**", "//Library/Keychains/**"):
+        assert f"{tool}({path})" in permissions["deny"]
+assert "~/.ssh" in sandbox["filesystem"]["denyRead"]
 assert sandbox["filesystem"]["allowWrite"] == []
 
 if "--resume" in args:
@@ -75,8 +85,8 @@ for line in sys.stdin:
             model = "missing" if scenario == "UnsupportedModel" else "sonnet"
             efforts = ["low"] if scenario == "UnsupportedEffort" else ["high"]
             response = {
-                "sandbox_enabled": scenario != "BroaderConfinement",
-                "current_permission_mode": "dontAsk",
+                "sandbox_enabled": True,
+                "current_permission_mode": mode,
                 "models": [{"value": model, "supportedEffortLevels": efforts}],
                 "account": {} if scenario == "AuthError" else {
                     "apiProvider": "firstParty", "subscriptionType": "pro"
@@ -87,6 +97,20 @@ for line in sys.stdin:
         })
     else:
         assert frame["type"] == "user" and frame["session_id"] == SESSION
+        if scenario == "ApprovalRequest":
+            operation = {"command": "rm ./disposable"}
+            send("control_request", request_id="permission", request={
+                "subtype": "can_use_tool", "tool_name": "Bash", "input": operation
+            })
+            reply = sys.stdin.readline()
+            if not reply:
+                break
+            assert json.loads(reply) == {
+                "type": "control_response", "response": {
+                    "subtype": "success", "request_id": "permission",
+                    "response": {"behavior": "allow", "updatedInput": operation}
+                }
+            }
         if scenario == "CrashDuringTurn":
             block_group(crash=True)
         if scenario == "Interrupt":

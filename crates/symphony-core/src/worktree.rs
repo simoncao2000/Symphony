@@ -9,7 +9,6 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::domain::TaskId;
-use crate::policy::REQUIRED_PROFILE_NAME;
 use crate::workflow::BaseRef;
 
 #[cfg(unix)]
@@ -109,7 +108,7 @@ pub fn validate_task_key(key: &str) -> Result<(), WorktreeError> {
     }
 }
 
-/// Controller-owned durable record of a detached Git worktree bound to one task.
+/// Controller-owned durable record of a task Git worktree bound to one task.
 ///
 /// Serialized into `JournalTaskRecord.worktree_identity` so restarts and subsequent
 /// inspections always pin the validated `--git-dir` and `--work-tree` from controller state.
@@ -168,7 +167,7 @@ pub struct WorktreeFileStatus {
     pub is_untracked: bool,
 }
 
-/// Result of preparing a detached Git worktree, distinguishing fresh creation
+/// Result of preparing a task Git worktree, distinguishing fresh creation
 /// (`created_now == true`, which gates `hooks.after_create`) from validated reuse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedWorktree {
@@ -186,116 +185,6 @@ pub struct WorktreeInspection {
     pub diff_stat: String,
     pub diff_patch: String,
     pub content_digest: String,
-}
-
-/// Configuration used to materialize a restricted `symphony-worktree` Codex profile
-/// config (matching the verified A3 macOS canary and P-D confinement rules).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorktreeConfinementConfig {
-    pub profile_name: String,
-    pub git_common_dir: PathBuf,
-    pub extra_read_roots: Vec<PathBuf>,
-}
-
-impl WorktreeConfinementConfig {
-    pub fn for_worktree(record: &WorktreeRecord, extra_read_roots: Vec<PathBuf>) -> Self {
-        Self {
-            profile_name: REQUIRED_PROFILE_NAME.to_owned(),
-            git_common_dir: record.git_common_dir.clone(),
-            extra_read_roots,
-        }
-    }
-
-    /// Renders a Codex `config.toml` that enforces default-deny reads, denies temporary
-    /// roots (`:tmpdir`, `:slash_tmp`), disables network/MCP/plugins/login-shell/ambient env,
-    /// allows read-only access to Command Line Tools, extra toolchain roots, and the
-    /// authorized Git common directory, and makes the worktree writable while keeping its
-    /// `.git` pointer read-only.
-    pub fn render_codex_config_toml(&self) -> String {
-        let mut out = String::new();
-        out.push_str(&format!(
-            "default_permissions = \"{}\"\n",
-            escape_toml_basic(&self.profile_name)
-        ));
-        out.push_str("approval_policy = \"never\"\n");
-        out.push_str("allow_login_shell = false\n\n");
-        out.push_str("[features]\n");
-        out.push_str("plugins = false\n");
-        out.push_str("apps = false\n");
-        out.push_str("remote_plugin = false\n");
-        out.push_str("tool_suggest = false\n\n");
-        out.push_str("[shell_environment_policy]\n");
-        out.push_str("inherit = \"none\"\n\n");
-        out.push_str("[mcp_servers]\n\n");
-        out.push_str(&format!("[permissions.{}.filesystem]\n", self.profile_name));
-        out.push_str("\":root\" = \"deny\"\n");
-        out.push_str("\":minimal\" = \"read\"\n");
-        out.push_str("\":tmpdir\" = \"deny\"\n");
-        out.push_str("\":slash_tmp\" = \"deny\"\n");
-        out.push_str("\"/Library/Developer/CommandLineTools\" = \"read\"\n");
-        for root in &self.extra_read_roots {
-            let escaped = escape_toml_basic(&root.to_string_lossy());
-            out.push_str(&format!("\"{escaped}\" = \"read\"\n"));
-        }
-        let git_common = escape_toml_basic(&self.git_common_dir.to_string_lossy());
-        out.push_str(&format!("\"{git_common}\" = \"read\"\n\n"));
-        out.push_str(&format!(
-            "[permissions.{}.filesystem.\":workspace_roots\"]\n",
-            self.profile_name
-        ));
-        out.push_str("\".\" = \"write\"\n");
-        out.push_str("\".git\" = \"read\"\n\n");
-        out.push_str(&format!("[permissions.{}.network]\n", self.profile_name));
-        out.push_str("enabled = false\n");
-        out
-    }
-
-    /// Writes `config.toml` into `codex_home` with owner-only permissions.
-    pub fn write_to_codex_home(&self, codex_home: &Path) -> Result<PathBuf, WorktreeError> {
-        ensure_owner_only_dir(codex_home)?;
-        let config_path = codex_home.join("config.toml");
-        let content = self.render_codex_config_toml();
-        fs::write(&config_path, content).map_err(|source| WorktreeError::Io {
-            path: config_path.clone(),
-            source,
-        })?;
-        #[cfg(unix)]
-        {
-            fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).map_err(
-                |source| WorktreeError::Io {
-                    path: config_path.clone(),
-                    source,
-                },
-            )?;
-        }
-        Ok(config_path)
-    }
-}
-
-/// Builds a `codex sandbox -P <profile> -C <worktree> -- <argv...>` command with a
-/// restricted trusted environment, preserving exact argument boundaries.
-pub fn build_confined_sandbox_command(
-    codex_bin: &Path,
-    codex_home: &Path,
-    isolated_home: &Path,
-    worktree_path: &Path,
-    profile_name: &str,
-    argv: &[String],
-) -> Command {
-    let mut cmd = Command::new(codex_bin);
-    cmd.arg("sandbox")
-        .arg("-P")
-        .arg(profile_name)
-        .arg("-C")
-        .arg(worktree_path)
-        .arg("--")
-        .args(argv);
-    cmd.current_dir(worktree_path);
-    cmd.env_clear();
-    for (k, v) in trusted_minimal_env(Some(isolated_home), Some(codex_home)) {
-        cmd.env(k, v);
-    }
-    cmd
 }
 
 /// Returns the restricted minimal environment used for controller Git calls and
@@ -325,7 +214,7 @@ pub fn trusted_minimal_env(
     env
 }
 
-/// Owns detached Git worktree creation, validation, reuse, and trusted controller-side
+/// Owns task Git worktree creation, validation, reuse, and trusted controller-side
 /// Git inspection for one canonical repository and owner-only workspace root.
 #[derive(Debug, Clone)]
 pub struct WorktreeManager {
@@ -444,7 +333,7 @@ impl WorktreeManager {
         Ok(sha)
     }
 
-    /// Creates a new detached Git worktree for `task_id` at the resolved `base_ref`, or
+    /// Creates a new task Git worktree for `task_id` at the resolved `base_ref`, or
     /// strictly revalidates and reuses an existing `WorktreeRecord` without modifying,
     /// resetting, or deleting any tracked or untracked files.
     pub fn prepare_worktree(
@@ -458,7 +347,7 @@ impl WorktreeManager {
             .record)
     }
 
-    /// Creates a new detached Git worktree or revalidates an existing one, also reporting
+    /// Creates a worktree at the pinned base or revalidates an existing one, also reporting
     /// whether the worktree was newly created (`created_now = true`) for `hooks.after_create`.
     pub fn prepare_worktree_with_status(
         &self,
@@ -539,20 +428,32 @@ impl WorktreeManager {
         let git_dir_arg = format!("--git-dir={}", self.git_common_dir.display());
         let target_str = target_path.to_string_lossy().into_owned();
 
-        // Detached worktree at the exact pinned commit SHA: excludes uncommitted edits
-        // in the human checkout and leaves the main checkout completely untouched.
+        let branch = format!("symphony/{task_id}");
         run_git_capture(
             &self.git_bin,
-            &[
-                &git_dir_arg,
-                "worktree",
-                "add",
-                "--detach",
-                &target_str,
-                &base_commit,
-            ],
+            &["check-ref-format", "--branch", &branch],
             None,
         )?;
+        let branch_ref = format!("refs/heads/{branch}");
+        let exists = match run_git_capture(
+            &self.git_bin,
+            &[&git_dir_arg, "show-ref", "--verify", "--quiet", &branch_ref],
+            None,
+        ) {
+            Ok(_) => true,
+            Err(WorktreeError::GitCommandFailed {
+                status: Some(1), ..
+            }) => false,
+            Err(error) => return Err(error),
+        };
+        let mut args = vec![git_dir_arg.as_str(), "worktree", "add"];
+        if exists {
+            // Git rejects a branch already checked out by another worktree.
+            args.extend([target_str.as_str(), branch.as_str()]);
+        } else {
+            args.extend(["-b", &branch, &target_str, &base_commit]);
+        }
+        run_git_capture(&self.git_bin, &args, None)?;
 
         let canonical_target =
             fs::canonicalize(&target_path).map_err(|source| WorktreeError::Io {
@@ -848,7 +749,7 @@ impl WorktreeManager {
         })
     }
 
-    /// Revalidates every ownership invariant and removes a positively owned detached
+    /// Revalidates every ownership invariant and removes a positively owned
     /// worktree via `git worktree remove --force`. Refuses to touch symlinks, unowned
     /// paths, or mismatched Git admin pointers.
     pub fn remove_worktree(&self, record: &WorktreeRecord) -> Result<(), WorktreeError> {
@@ -1233,8 +1134,4 @@ fn is_full_commit_sha(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn escape_toml_basic(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
 }

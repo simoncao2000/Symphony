@@ -14,17 +14,15 @@ use std::{
 use serde_json::{Value, json};
 use symphony_core::{
     AccountClass, AccountObservation, AdapterBuildContext, Agent, AgentError, AgentFactory,
-    ApprovalPolicy, Availability, BoxFuture, CapabilityStatus, ModelCapability, ModelId,
-    NativeApproval, NativeSecurity, ProfileObservation, ProviderCapabilities, ProviderConfig,
-    ProviderId, ReasoningEffort, RunContext, SandboxProbe, Session, WorktreeManager,
-    WorktreeRecord, trusted_minimal_env, verify_native_sandbox,
+    Availability, BoxFuture, CapabilityStatus, ModelCapability, ModelId, ProviderCapabilities,
+    ProviderConfig, ProviderId, ReasoningEffort, RunContext, Session, WorktreeManager,
+    WorktreeRecord, trusted_minimal_env,
 };
 use tempfile::TempDir;
 use tokio::{process::Command, time::timeout};
 
 use self::{process::Process, session::ClaudeSession};
 
-const ISOLATION_REASON: &str = "Claude Code exposes sandbox status at initialize, but has no verified zero-turn invocation that executes Symphony's canary through the native tool sandbox";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub struct ClaudeAgentFactory;
@@ -50,7 +48,7 @@ impl AgentFactory for ClaudeAgentFactory {
             streamed_output: Supported,
             tools: Supported,
             input_requests: unattended(),
-            approval_requests: unattended(),
+            approval_requests: Supported,
             usage: Supported,
             rate_limits: Supported,
             cancellation: Supported,
@@ -59,8 +57,31 @@ impl AgentFactory for ClaudeAgentFactory {
                 reason: "only controller-started turns are supported".into(),
             },
             read_only_sandbox: CapabilityStatus::Unknown {
-                reason: ISOLATION_REASON.into(),
+                reason: "Claude Code does not expose a read-only worker mode".into(),
             },
+        }
+    }
+
+    fn native_security(&self) -> symphony_core::NativeSecurity {
+        use symphony_core::SecurityControl::{Advisory, Enforced};
+        symphony_core::NativeSecurity {
+            workspace: Advisory(
+                "Claude Code bounds file tools to its working directories and runs Bash in its native sandbox",
+            ),
+            network: Advisory(
+                "The Bash sandbox applies Claude Code’s domain allowlist and prompts. WebFetch and WebSearch bypass it",
+            ),
+            credentials: Advisory(
+                "Read and Edit deny sensitive paths. Shell denyRead applies inside the native Bash sandbox",
+            ),
+            destructive_commands: Advisory(
+                "acceptEdits with native ask rules and host approval prompts, including git push and gh pr merge",
+            ),
+            branch_protection: Enforced(
+                "Bash denyWrite protects the Git common directory and native Edit rules deny edits there",
+            ),
+            limitations: "Native rules match tool calls and command patterns. Other access paths and arbitrary programs can fall outside those rules.",
+            ..Default::default()
         }
     }
 
@@ -68,8 +89,8 @@ impl AgentFactory for ClaudeAgentFactory {
         if config.account_class != AccountClass::Subscription {
             return Err(authentication());
         }
-        if config.approval_policy != ApprovalPolicy::Never {
-            return Err(denied("Claude Code requires approval_policy: never"));
+        if config.approval_policy != symphony_core::ApprovalPolicy::OnRequest {
+            return Err(denied("Claude Code approval policy must be on-request"));
         }
         if config.command.len() != 1 {
             return Err(unsupported(
@@ -126,9 +147,8 @@ impl ClaudeAgent {
         fs::create_dir(&worker_tmp)
             .map_err(|_| transient("could not create Claude Code worker temp directory"))?;
         let settings_path = scratch.path().join("settings.json");
-        let settings = json!({
+        let mut settings = json!({
             "disableAllHooks": true,
-            "permissions": {"defaultMode": "dontAsk", "deny": ["WebFetch", "WebSearch", "Agent"]},
             "sandbox": {
                 "enabled": true,
                 "failIfUnavailable": true,
@@ -140,6 +160,64 @@ impl ClaudeAgent {
                             "allowAllUnixSockets": false, "allowUnixSockets": []}
             }
         });
+        let credentials = [
+            "~/.ssh",
+            "~/.ssh/**",
+            "~/.aws",
+            "~/.aws/**",
+            "~/.gnupg",
+            "~/.gnupg/**",
+            "~/.config/gh",
+            "~/.config/gh/**",
+            "~/.codex",
+            "~/.codex/**",
+            "~/.claude.json",
+            "~/.netrc",
+            "//**/.env*",
+            "~/Library/Keychains",
+            "~/Library/Keychains/**",
+            "//Library/Keychains",
+            "//Library/Keychains/**",
+        ];
+        let deny: Vec<_> = ["Read", "Edit"]
+            .into_iter()
+            .flat_map(|tool| credentials.map(|path| format!("{tool}({path})")))
+            .collect();
+        let mut deny = deny;
+        deny.push("Agent".into());
+        for root in &deny_write {
+            deny.push(format!("Edit(/{}/**)", root.display()));
+        }
+        settings["permissions"] = json!({
+            "defaultMode": "acceptEdits",
+            "allow": ["WebFetch", "WebSearch"],
+            "ask": crate::CONSEQUENTIAL_COMMANDS.iter().map(|prefix| format!("Bash({prefix} *)")).collect::<Vec<_>>(),
+            "deny": deny,
+        });
+        settings["sandbox"]["filesystem"]["denyRead"] = json!([
+            "~/.ssh",
+            "~/.aws",
+            "~/.gnupg",
+            "~/.config/gh",
+            "~/.codex",
+            "~/.claude.json",
+            "~/.netrc",
+            "/**/.env*",
+            "~/Library/Keychains",
+            "/Library/Keychains",
+        ]);
+        settings["sandbox"]["network"]["allowedDomains"] = json!([
+            "github.com",
+            "*.github.com",
+            "*.githubusercontent.com",
+            "crates.io",
+            "*.crates.io",
+            "registry.npmjs.org",
+            "pypi.org",
+            "files.pythonhosted.org",
+            "proxy.golang.org",
+            "sum.golang.org",
+        ]);
         fs::write(&settings_path, settings.to_string())
             .map_err(|_| transient("could not write Claude Code settings"))?;
 
@@ -166,9 +244,9 @@ impl ClaudeAgent {
                 "",
                 "--strict-mcp-config",
                 "--permission-mode",
-                "dontAsk",
+                "acceptEdits",
                 "--permission-prompts",
-                "none",
+                "host",
                 "--settings",
             ])
             .arg(settings_path)
@@ -213,10 +291,8 @@ impl ClaudeAgent {
         {
             return Err(authentication());
         }
-        if init["sandbox_enabled"] != true || init["current_permission_mode"] != "dontAsk" {
-            return Err(denied(
-                "Claude Code did not confirm sandbox enabled and dontAsk",
-            ));
+        if init["current_permission_mode"] != "acceptEdits" {
+            return Err(denied("Claude Code did not confirm acceptEdits"));
         }
         let models = models(&init)?;
         let selected = models
@@ -238,9 +314,6 @@ impl ClaudeAgent {
             provider: self.provider_id(),
             account: AccountObservation::Observed(AccountClass::Subscription),
             models: Some(models),
-            effective_profile: ProfileObservation::Unavailable {
-                reason: ISOLATION_REASON.into(),
-            },
             app_server_capability: CapabilityStatus::Unsupported {
                 reason: "Claude Code uses stream-json".into(),
             },
@@ -299,6 +372,7 @@ impl ClaudeAgent {
                 id,
                 context.generation,
                 self.timeout,
+                context.native_approval,
             ))),
             Err(err) => {
                 process.close(true).await?;
@@ -313,26 +387,6 @@ impl Agent for ClaudeAgent {
         ClaudeAgentFactory.provider_id()
     }
 
-    fn native_security(&self) -> NativeSecurity {
-        NativeSecurity {
-            approval: Some(NativeApproval {
-                mechanism: "Claude Code dontAsk and permission-prompts none",
-                policy: ApprovalPolicy::Never,
-            }),
-            isolation_mechanism: "Claude Code native tool sandbox",
-            isolation: CapabilityStatus::Unknown {
-                reason: ISOLATION_REASON.into(),
-            },
-        }
-    }
-
-    fn sandbox_probe_command(
-        &self,
-        _probe: SandboxProbe<'_>,
-    ) -> Result<std::process::Command, AgentError> {
-        Err(unsupported(ISOLATION_REASON))
-    }
-
     fn discover(&self) -> BoxFuture<'_, Result<Availability, AgentError>> {
         Box::pin(async {
             let mut process = self.launch(None, None)?;
@@ -345,16 +399,7 @@ impl Agent for ClaudeAgent {
     }
 
     fn open(&self, context: RunContext) -> BoxFuture<'_, Result<Box<dyn Session>, AgentError>> {
-        Box::pin(async move {
-            verify_native_sandbox(
-                self,
-                &self.config.security_policy(),
-                Some(&context.worktree_path),
-                context.read_only,
-            )
-            .await?;
-            self.open_protocol(context, None).await
-        })
+        Box::pin(self.open_protocol(context, None))
     }
 }
 

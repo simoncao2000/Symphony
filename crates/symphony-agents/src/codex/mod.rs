@@ -22,14 +22,13 @@ use symphony_core::{
     interaction::ExecutionMode,
     journal::{Journal, JournalError},
     policy::{
-        AccountClass, AccountObservation, ApprovalPolicy, AuthorizationError, AuthorizedExecution,
-        Availability, CapabilityStatus, ModelCapability, ModelId, ProfileConfinement,
-        ProfileObservation, ProviderCapabilities, ProviderId, REQUIRED_PROFILE_NAME,
-        authorize_provider_evidence,
+        AccountClass, AccountObservation, AuthorizationError, AuthorizedExecution, Availability,
+        CapabilityStatus, ModelCapability, ModelId, ProviderCapabilities, ProviderId,
+        REQUIRED_PROFILE_NAME, authorize_provider_evidence,
     },
     tracker::BoxFuture,
     workflow::{ProviderConfig, WorkflowConfig},
-    worktree::{WorktreeConfinementConfig, WorktreeManager, WorktreeRecord, trusted_minimal_env},
+    worktree::{WorktreeManager, WorktreeRecord, trusted_minimal_env},
 };
 use tempfile::TempDir;
 use tokio::{process::Command, time::timeout};
@@ -116,21 +115,43 @@ impl CodexAgent {
             .and_then(|()| fs::create_dir(&empty))
             .map_err(local_io)?;
         let cwd = worktree.map_or(empty, |record| record.worktree_path.clone());
-        let confinement = WorktreeConfinementConfig {
-            profile_name: self.provider_config.profile.as_str().to_owned(),
-            git_common_dir: worktree
-                .map_or_else(|| cwd.clone(), |record| record.git_common_dir.clone()),
-            extra_read_roots: vec![self.executable.clone()],
-        };
-        let config_path = confinement
-            .write_to_codex_home(&codex_home)
-            .map_err(unsupported)?;
-        use std::io::Write;
+        fs::create_dir(&codex_home).map_err(local_io)?;
+        let rules = codex_home.join("rules");
+        fs::create_dir(&rules).map_err(local_io)?;
+        let mut text = String::new();
+        for prefix in crate::CONSEQUENTIAL_COMMANDS {
+            let pattern: Vec<&str> = prefix.split_ascii_whitespace().collect();
+            text.push_str(&format!(
+                "prefix_rule(pattern={pattern:?}, decision=\"prompt\")\n"
+            ));
+        }
+        fs::write(rules.join("symphony.rules"), text).map_err(local_io)?;
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
         let mut file = fs::OpenOptions::new()
-            .append(true)
-            .open(config_path)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(codex_home.join("config.toml"))
             .map_err(local_io)?;
-        writeln!(file, "\n[shell_environment_policy.set]").map_err(local_io)?;
+        writeln!(
+            file,
+            r#"approval_policy = "on-request"
+allow_login_shell = false
+
+[features]
+plugins = false
+apps = false
+remote_plugin = false
+tool_suggest = false
+
+[mcp_servers]
+
+[shell_environment_policy]
+inherit = "none"
+
+[shell_environment_policy.set]"#
+        )
+        .map_err(local_io)?;
         for (key, value) in GIT_ENV {
             writeln!(file, "{key} = \"{value}\"").map_err(local_io)?;
         }
@@ -144,11 +165,7 @@ impl CodexAgent {
             .env_clear()
             .envs(trusted_minimal_env(Some(&home), Some(&codex_home)))
             .env("TMPDIR", tmp);
-        let policy = LaunchPolicy {
-            cwd,
-            codex_home,
-            confinement,
-        };
+        let policy = LaunchPolicy { cwd, codex_home };
         Ok((Stdio::spawn(command, root, self.timeout)?, policy))
     }
 
@@ -192,33 +209,11 @@ impl CodexAgent {
         };
 
         let models = models(stdio).await?;
-        let effective = stdio
-            .call(
-                "config/read",
-                json!({"cwd": policy.cwd, "includeLayers": false}),
-            )
-            .await?;
-        let mcp: Page<Value> = decode(
-            stdio.call("mcpServerStatus/list", json!({})).await?,
-            "mcpServerStatus/list",
-        )?;
-        let effective_profile = if mcp.data.is_empty()
-            && mcp.next_cursor.is_none()
-            && policy.matches(&effective["config"])
-        {
-            ProfileObservation::Effective(ProfileConfinement::required_symphony_worktree())
-        } else {
-            ProfileObservation::Broader {
-                profile_name: effective["config"]["default_permissions"].as_str().map(str::to_owned),
-                reason: "effective App Server permissions or integrations differ from the private profile".into(),
-            }
-        };
         let codex_id = ProviderId::codex();
         let mut availability = Availability {
             provider: codex_id.clone(),
             account,
             models: Some(models),
-            effective_profile,
             app_server_capability: CapabilityStatus::Supported,
             capabilities: ProviderCapabilities::codex_observed(),
             rate_limit_reset_at: None,
@@ -288,15 +283,21 @@ impl CodexAgent {
             let effort = authorized
                 .effort
                 .ok_or_else(|| unsupported("Codex requires an explicit reasoning effort"))?;
+            let approval = authorized.approval_policy.to_string();
             let mut thread_start_params = json!({
-                "cwd": policy.cwd, "ephemeral": true, "approvalPolicy": "never",
+                "cwd": policy.cwd, "ephemeral": true, "approvalPolicy": approval, "approvalsReviewer": "user",
                 "model": authorized.model, "modelProvider": "openai",
                 "config": {"model_reasoning_effort": effort}
             });
-            if context.read_only
-                && let Some(obj) = thread_start_params.as_object_mut()
-            {
-                obj.insert("sandbox".to_owned(), json!("read-only"));
+            if context.read_only {
+                thread_start_params["sandbox"] = json!("read-only");
+            } else {
+                thread_start_params["sandbox"] = json!("workspace-write");
+                thread_start_params["config"]["sandbox_workspace_write"] = json!({
+                    "network_access": true,
+                    "exclude_tmpdir_env_var": true,
+                    "exclude_slash_tmp": true,
+                });
             }
             let reply: ThreadReply = decode(
                 stdio.call("thread/start", thread_start_params).await?,
@@ -308,12 +309,12 @@ impl CodexAgent {
             } else {
                 reply.sandbox
                     == json!({"type": "workspaceWrite", "writableRoots": [],
-                    "networkAccess": false, "excludeTmpdirEnvVar": true, "excludeSlashTmp": true})
+                    "networkAccess": true, "excludeTmpdirEnvVar": true, "excludeSlashTmp": true})
             };
             if reply.cwd != policy.cwd
                 || reply.thread.cwd != policy.cwd
                 || !reply.thread.ephemeral
-                || reply.approval_policy != "never"
+                || reply.approval_policy != approval
                 || reply.model != authorized.model.as_str()
                 || reply.model_provider != "openai"
                 || reply.reasoning_effort != effort.as_str()
@@ -344,12 +345,17 @@ impl CodexAgent {
         .await
         .unwrap_or_else(|_| Err(retry("App Server session startup timed out")));
         match result {
-            Ok(thread_id) => Ok(CodexSession::new(
-                stdio,
-                thread_id,
-                context.generation,
-                context.execution,
-            )),
+            Ok(thread_id) => {
+                stdio.set_native_approval(context.native_approval);
+                let turn_worktree = (!context.read_only).then_some(context.worktree_path);
+                Ok(CodexSession::new(
+                    stdio,
+                    thread_id,
+                    context.generation,
+                    context.execution,
+                    turn_worktree,
+                ))
+            }
             Err(error) => {
                 stdio.close().await?;
                 Err(error)
@@ -392,6 +398,27 @@ impl AgentFactory for CodexAgentFactory {
         ProviderCapabilities::codex_observed()
     }
 
+    fn native_security(&self) -> symphony_core::NativeSecurity {
+        use symphony_core::SecurityControl::{Advisory, Enforced};
+        symphony_core::NativeSecurity {
+            workspace: Enforced(
+                "Codex OS workspace-write sandbox limits ordinary writes to the task worktree",
+            ),
+            network: Advisory("Network allowed, unrestricted"),
+            credentials: Advisory(
+                "Private Codex home and stripped child environment. Workspace-write allows host reads",
+            ),
+            destructive_commands: Advisory(
+                "App Server on-request and native prefix rules, including git push and gh pr merge",
+            ),
+            branch_protection: Enforced(
+                "Workspace-write blocks ordinary writes to shared Git refs outside the task worktree",
+            ),
+            limitations: "Workspace-write allows host reads. Native prefix rules cover recognized commands. An approved escalation may run outside the sandbox.",
+            ..Default::default()
+        }
+    }
+
     fn validate_static_policy(&self, config: &ProviderConfig) -> Result<(), AgentError> {
         if config.account_class != AccountClass::ChatGpt {
             return Err(AgentError::Authentication {
@@ -410,9 +437,9 @@ impl AgentFactory for CodexAgentFactory {
                 config.profile
             )));
         }
-        if config.approval_policy != ApprovalPolicy::Never {
+        if config.approval_policy != symphony_core::ApprovalPolicy::OnRequest {
             return Err(denied(format!(
-                "codex approval_policy `{}` must be `never`",
+                "codex approval_policy `{}` must be on-request",
                 config.approval_policy
             )));
         }
@@ -437,56 +464,6 @@ impl AgentFactory for CodexAgentFactory {
 struct LaunchPolicy {
     cwd: PathBuf,
     codex_home: PathBuf,
-    confinement: WorktreeConfinementConfig,
-}
-
-impl LaunchPolicy {
-    fn matches(&self, config: &Value) -> bool {
-        let profile = &config["permissions"][&self.confinement.profile_name];
-        let mut expected_fs = json!({
-            ":root": "deny", ":minimal": "read", ":tmpdir": "deny", ":slash_tmp": "deny",
-            "/Library/Developer/CommandLineTools": "read", ":workspace_roots": {".": "write", ".git": "read"}
-        });
-        for path in self
-            .confinement
-            .extra_read_roots
-            .iter()
-            .chain([&self.confinement.git_common_dir])
-        {
-            expected_fs[path.to_string_lossy().as_ref()] = json!("read");
-        }
-        let mut fs = profile["filesystem"].clone();
-        let mut network = profile["network"].clone();
-        for value in [&mut fs, &mut network] {
-            if let Some(fields) = value.as_object_mut() {
-                fields.retain(|_, value| !value.is_null());
-            }
-        }
-        let shell = &config["shell_environment_policy"];
-        config["default_permissions"] == self.confinement.profile_name
-            && config["approval_policy"] == "never"
-            && config["allow_login_shell"] == false
-            && config["sandbox_mode"].is_null()
-            && config["sandbox_workspace_write"].is_null()
-            && config["model_providers"] == json!({})
-            && config["mcp_servers"] == json!({})
-            && config["hooks"].is_null()
-            && ["plugins", "apps", "remote_plugin", "tool_suggest"]
-                .iter()
-                .all(|&key| config["features"][key] == false)
-            && shell["inherit"] == "none"
-            && shell["set"]
-                == json!(
-                    GIT_ENV
-                        .into_iter()
-                        .collect::<std::collections::BTreeMap<_, _>>()
-                )
-            && profile["extends"].is_null()
-            && profile["workspace_roots"].is_null()
-            && profile["credentials"].is_null()
-            && fs == expected_fs
-            && network == json!({"enabled": false})
-    }
 }
 
 #[derive(Deserialize)]
@@ -634,10 +611,7 @@ fn authorization(error: AuthorizationError) -> AgentError {
                 .map(|time| time.to_utc()),
             message,
         },
-        AuthorizationError::ProfileBroader { .. }
-        | AuthorizationError::ProfileMismatch { .. }
-        | AuthorizationError::ApprovalPolicyMismatch { .. }
-        | AuthorizationError::ProfileConfinementIncomplete { .. } => denied(message),
+        AuthorizationError::ApprovalPolicyMismatch { .. } => denied(message),
         _ => unsupported(message),
     }
 }

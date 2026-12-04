@@ -746,6 +746,7 @@ impl Journal {
 
                 // 2. Load existing journal row (if any) and enforce admission rules.
                 let existing = load_task_record(&tx, tracker_str, task_str)?;
+                let mut native_grant_current = false;
                 let (
                     prev_gen,
                     cumulative_attempts,
@@ -835,6 +836,8 @@ impl Journal {
                             });
                         }
 
+                        native_grant_current = rec.workflow_digest.as_ref() == Some(&req.workflow_digest)
+                            && rec.tracker_revision_at_claim == Some(req.expected_tracker_revision);
                         (
                             rec.current_generation,
                             rec.cumulative_attempts,
@@ -980,11 +983,21 @@ impl Journal {
                     req.now,
                 )?;
 
-                let record = load_task_record(&tx, tracker_str, task_str)?.ok_or_else(|| {
+                let mut record = load_task_record(&tx, tracker_str, task_str)?.ok_or_else(|| {
                     JournalError::CorruptState {
                         detail: "claimed task missing after insert".to_owned(),
                     }
                 })?;
+                if record.approval_grant.as_ref().is_some_and(|grant| grant.native_approval.is_some()) {
+                    // A crash before replay requires re-approval so the next claim fails closed.
+                    tx.execute(
+                        "UPDATE journal_tasks SET approval_grant_json = NULL WHERE tracker_id = ?1 AND task_id = ?2",
+                        params![tracker_str, task_str],
+                    )?;
+                    if !native_grant_current {
+                        record.approval_grant = None;
+                    }
+                }
                 tx.commit()?;
                 Ok(ClaimReceipt {
                     generation: next_gen,
@@ -5387,6 +5400,19 @@ fn resolve_interaction_request_conn(
                 request_id: request_id.to_owned(),
                 action: action.unwrap_or(ConsequentialAction::Edit),
                 approved_at_revision: new_rev,
+                native_approval: plan
+                    .as_deref()
+                    .filter(|_| action == Some(ConsequentialAction::Command))
+                    .and_then(|plan| plan.strip_prefix("Native approval fingerprint: "))
+                    .filter(|hash| {
+                        hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+                    .map(str::to_owned),
+                approved_operation: rec
+                    .pending_request
+                    .as_ref()
+                    .filter(|_| action == Some(ConsequentialAction::Command))
+                    .and_then(|request| request.detail.clone()),
                 note: note.clone(),
                 granted_at: now,
             };

@@ -114,29 +114,11 @@ def usage(total):
            "v2/ThreadTokenUsageUpdatedNotification" if total is not None else None)
 
 
-def config():
-    # Parse the adapter's deliberately narrow TOML subset independently.
-    tree = {}
-    section = tree
-    for line in (home / "config.toml").read_text().splitlines():
-        if not line:
-            continue
-        if line.startswith("["):
-            section = tree
-            for name in line[1:-1].split("."):
-                section = section.setdefault(name.strip('"'), {})
-        else:
-            key, _, value = line.partition(" = ")
-            section[key.strip('"')] = json.loads(value)
-    profile = tree["permissions"]["symphony-worktree"]
-    assert profile["filesystem"][canonical] == "read"
-    assert profile["filesystem"][":workspace_roots"] == {".": "write", ".git": "read"}
-    assert profile["network"] == {"enabled": False}
-    assert tree["shell_environment_policy"]["inherit"] == "none"
-    assert tree["approval_policy"] == "never"
-    tree["model_providers"] = {}
-    return tree
-
+approval = "on-request"
+config = (home / "config.toml").read_text()
+assert 'approval_policy = "on-request"' in config
+assert 'inherit = "none"' in config
+assert 'pattern=["git", "push"], decision="prompt"' in (home / "rules" / "symphony.rules").read_text()
 
 assert read("initialize")["clientInfo"]["name"] == "symphony"
 if scenario == "hang":
@@ -184,14 +166,7 @@ model_entry = {
     "upgrade": None, "upgradeInfo": None,
 }
 reply({"data": [model_entry]}, "v2/ModelListResponse")
-assert read("config/read") == {"cwd": cwd, "includeLayers": False}
-observed = config()
-if scenario == "broader":
-    observed["permissions"]["symphony-worktree"]["network"]["enabled"] = True
-reply({"config": observed, "origins": {}}, "v2/ConfigReadResponse")
-assert read("mcpServerStatus/list") == {}
-reply({"data": []}, "v2/ListMcpServerStatusResponse")
-if scenario in {"auth", "unsupported", "effort", "broader"}:
+if scenario in {"auth", "unsupported", "effort"}:
     finish()
 assert read("account/rateLimits/read") is None
 limit = {"primary": {"usedPercent": 100, "resetsAt": 4102444800}} if scenario == "rate" else {}
@@ -203,13 +178,19 @@ request = read("thread/start")
 expected_thread_start = {
     "cwd": cwd,
     "ephemeral": True,
-    "approvalPolicy": "never",
+    "approvalPolicy": approval,
+    "approvalsReviewer": "user",
     "model": model,
     "modelProvider": "openai",
     "config": {"model_reasoning_effort": effort},
 }
 if scenario in {"read_only_write", "read_only_broader"}:
     expected_thread_start["sandbox"] = "read-only"
+else:
+    expected_thread_start["sandbox"] = "workspace-write"
+    expected_thread_start["config"]["sandbox_workspace_write"] = {
+        "network_access": True, "exclude_tmpdir_env_var": True, "exclude_slash_tmp": True,
+    }
 assert request == expected_thread_start, request
 if scenario == "hang_open":
     spawn_grandchild_and_record_pids()
@@ -224,10 +205,10 @@ thread = {"id": thread_id, "sessionId": thread_id, "cwd": cwd, "ephemeral": True
 sandbox_reply = (
     {"type": "readOnly", "networkAccess": False}
     if scenario == "read_only_write"
-    else {"type": "workspaceWrite", "writableRoots": [], "networkAccess": False,
+    else {"type": "workspaceWrite", "writableRoots": [], "networkAccess": scenario != "standard_wrong_network",
           "excludeTmpdirEnvVar": True, "excludeSlashTmp": True}
 )
-thread_reply = {"thread": thread, "cwd": cwd, "approvalPolicy": "never", "approvalsReviewer": "user",
+thread_reply = {"thread": thread, "cwd": cwd, "approvalPolicy": approval, "approvalsReviewer": "user",
                 "model": model, "modelProvider": "openai", "reasoningEffort": effort,
                 "sandbox": sandbox_reply}
 if scenario == "happy":
@@ -240,11 +221,16 @@ if scenario != "happy":
 
 for index in range(2 if scenario == "happy" else 1):
     request = read("turn/start")
+    if scenario != "read_only_write":
+        assert request["sandboxPolicy"] == {
+            "type": "workspaceWrite", "writableRoots": [cwd], "networkAccess": True,
+            "excludeTmpdirEnvVar": True, "excludeSlashTmp": True,
+        }
     turn_id = f"turn-{index + 1}"
     assert request["threadId"] == thread_id and request["effort"] == effort and request["model"] == model
     assert request["input"][0]["text"] == ("initial prompt" if index == 0 else "Continue."), request
     assert request["outputSchema"]["required"] == ["status", "summary"]
-    if scenario in {"read_only_write", "confinement_probe"}:
+    if scenario == "read_only_write":
         notify(
             "item/started",
             {
@@ -259,6 +245,14 @@ for index in range(2 if scenario == "happy" else 1):
         notify("item/agentMessage/delta", {"threadId": thread_id, "turnId": turn_id, "itemId": "msg", "delta": "partial"},
                "v2/AgentMessageDeltaNotification")
     reply({"turn": turn(turn_id, "inProgress")}, "v2/TurnStartResponse")
+
+    if scenario == "approved_command":
+        send({"id": "command", "method": "item/commandExecution/requestApproval", "params": {
+            "threadId": thread_id, "turnId": turn_id, "itemId": "command",
+            "command": "echo approved", "cwd": cwd,
+        }})
+        response = json.loads(sys.stdin.readline())
+        assert response == {"id": "command", "result": {"decision": "accept"}}, response
 
     if scenario in {"approval", "input"}:
         notify("item/agentMessage/delta", {"threadId": thread_id, "turnId": turn_id, "itemId": "msg",
@@ -282,7 +276,10 @@ for index in range(2 if scenario == "happy" else 1):
                 params.update(cwd=cwd, permissions={})
             record(approval_schemas[request_id] + "Params", params)
             send({"id": request_id, "method": method, "params": params})
-            response = json.loads(sys.stdin.readline())
+            line = sys.stdin.readline()
+            if not line:
+                finish()
+            response = json.loads(line)
             assert response == {"id": request_id, "result": expected}, response
             record(approval_schemas[request_id] + "Response", response["result"])
 
@@ -305,7 +302,7 @@ for index in range(2 if scenario == "happy" else 1):
     if scenario.startswith("usage"):
         for count in {"usage": [100, 100, 90, 140], "usage_replay": [140], "usage_new": [10, None]}[scenario]:
             usage(count)
-    if scenario in {"read_only_write", "confinement_probe"}:
+    if scenario == "read_only_write":
         notify(
             "item/started",
             {
