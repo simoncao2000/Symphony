@@ -13,6 +13,11 @@ impl RoutePrecheck for FixturePrecheck {
         _config: &'a ProviderConfig,
         _mode: ExecutionMode,
     ) -> BoxFuture<'a, RouteCheckOutcome> {
-        Box::pin(async { RouteCheckOutcome::Eligible { execution: None } })
+        Box::pin(async {
+            RouteCheckOutcome::Eligible {
+                execution: None,
+                limits: None,
+            }
+        })
     }
 }

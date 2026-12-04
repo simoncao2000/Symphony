@@ -1,7 +1,10 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use symphony_core::agent::{AgentError, FinalResult, FinalResultStatus, UsageSnapshot};
+use symphony_core::{
+    agent::{AgentError, FinalResult, FinalResultStatus, UsageSnapshot},
+    policy::{ProviderLimitSnapshot, ProviderLimitWindow},
+};
 
 const MAX_SUMMARY: usize = 4096;
 
@@ -109,7 +112,11 @@ pub(super) fn classify(code: Option<i64>, message: &str, data: &Value) -> AgentE
         )
         | (_, Some(429)) => {
             let reset_at = timestamp(&data["resetAt"]).or_else(|| timestamp(&data["resetsAt"]));
-            AgentError::RateLimited { reset_at, message }
+            AgentError::RateLimited {
+                reset_at,
+                message,
+                limits: None,
+            }
         }
         (
             Some(
@@ -264,7 +271,8 @@ pub(super) enum TurnStatus {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct RateLimits {
-    rate_limits: RateSnapshot,
+    #[serde(default)]
+    rate_limits: Option<RateSnapshot>,
     rate_limits_by_limit_id: Option<std::collections::BTreeMap<String, RateSnapshot>>,
     ordinary_usage_allowed: Option<bool>,
 }
@@ -272,6 +280,8 @@ pub(super) struct RateLimits {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RateSnapshot {
+    limit_id: Option<String>,
+    plan_type: Option<String>,
     primary: Option<RateWindow>,
     secondary: Option<RateWindow>,
     rate_limit_reached_type: Option<String>,
@@ -280,15 +290,44 @@ struct RateSnapshot {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RateWindow {
-    used_percent: f64,
+    used_percent: Option<f64>,
+    window_duration_mins: Option<u64>,
     resets_at: Option<i64>,
+}
+
+impl RateWindow {
+    fn to_limit_window(
+        &self,
+        name: String,
+        reached_type: Option<&str>,
+    ) -> Option<ProviderLimitWindow> {
+        let used_percent = self.used_percent.filter(|pct| pct.is_finite());
+        let resets_at = self
+            .resets_at
+            .and_then(|seconds| DateTime::from_timestamp(seconds, 0));
+        if used_percent.is_none() && self.window_duration_mins.is_none() && resets_at.is_none() {
+            return None;
+        }
+        let status = if used_percent.is_some_and(|pct| pct >= 100.0) {
+            Some(reached_type.unwrap_or("reached").to_owned())
+        } else {
+            None
+        };
+        Some(ProviderLimitWindow {
+            name,
+            used_percent,
+            window_duration_mins: self.window_duration_mins,
+            resets_at,
+            status,
+        })
+    }
 }
 
 impl RateLimits {
     pub(super) fn active(&self, now: DateTime<Utc>) -> (bool, Option<DateTime<Utc>>) {
         let mut active = self.ordinary_usage_allowed == Some(false);
         let mut reset = None;
-        let snapshots = std::iter::once(&self.rate_limits).chain(
+        let snapshots = self.rate_limits.iter().chain(
             self.rate_limits_by_limit_id
                 .iter()
                 .flat_map(|limits| limits.values()),
@@ -299,12 +338,155 @@ impl RateLimits {
                 let ends = window
                     .resets_at
                     .and_then(|seconds| DateTime::from_timestamp(seconds, 0));
-                if window.used_percent >= 100.0 && ends.is_none_or(|ends| ends > now) {
+                if window.used_percent.is_some_and(|pct| pct >= 100.0)
+                    && ends.is_none_or(|ends| ends > now)
+                {
                     active = true;
                     reset = reset.max(ends);
                 }
             }
         }
         (active, reset)
+    }
+
+    pub(super) fn to_limit_snapshot(
+        &self,
+        source: &str,
+        observed_at: DateTime<Utc>,
+    ) -> Option<ProviderLimitSnapshot> {
+        let mut windows = Vec::new();
+        let mut plan_type: Option<String> = None;
+        let mut primary_limit_id: Option<&str> = None;
+
+        if let Some(snapshot) = &self.rate_limits {
+            primary_limit_id = snapshot.limit_id.as_deref();
+            if plan_type.is_none() {
+                plan_type.clone_from(&snapshot.plan_type);
+            }
+            if let Some(window) = &snapshot.primary
+                && let Some(parsed) = window.to_limit_window(
+                    "primary".to_owned(),
+                    snapshot.rate_limit_reached_type.as_deref(),
+                )
+            {
+                windows.push(parsed);
+            }
+            if let Some(window) = &snapshot.secondary
+                && let Some(parsed) = window.to_limit_window(
+                    "secondary".to_owned(),
+                    snapshot.rate_limit_reached_type.as_deref(),
+                )
+            {
+                windows.push(parsed);
+            }
+        }
+
+        if let Some(by_id) = &self.rate_limits_by_limit_id {
+            for (limit_id, snapshot) in by_id {
+                if primary_limit_id.is_some_and(|id| id == limit_id.as_str()) {
+                    continue;
+                }
+                if plan_type.is_none() {
+                    plan_type.clone_from(&snapshot.plan_type);
+                }
+                if let Some(window) = &snapshot.primary
+                    && let Some(parsed) = window.to_limit_window(
+                        format!("{limit_id}:primary"),
+                        snapshot.rate_limit_reached_type.as_deref(),
+                    )
+                {
+                    windows.push(parsed);
+                }
+                if let Some(window) = &snapshot.secondary
+                    && let Some(parsed) = window.to_limit_window(
+                        format!("{limit_id}:secondary"),
+                        snapshot.rate_limit_reached_type.as_deref(),
+                    )
+                {
+                    windows.push(parsed);
+                }
+            }
+        }
+
+        if windows.is_empty() {
+            return None;
+        }
+        Some(ProviderLimitSnapshot {
+            windows,
+            plan_type,
+            advisory: true,
+            source: source.to_owned(),
+            observed_at,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+
+    use super::*;
+
+    #[test]
+    fn codex_rate_limits_read_populates_sub_100_percent_snapshot() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 4, 15, 0, 0).unwrap();
+        let raw = json!({
+            "rateLimits": {
+                "limitId": "codex",
+                "planType": "plus",
+                "primary": {
+                    "usedPercent": 42.5,
+                    "windowDurationMins": 300,
+                    "resetsAt": 1_800_000_000
+                },
+                "secondary": {
+                    "usedPercent": 12.0,
+                    "windowDurationMins": 10080,
+                    "resetsAt": 1_800_500_000
+                }
+            }
+        });
+        let parsed: RateLimits = decode(raw, "account/rateLimits/read").unwrap();
+        let (active, reset_at) = parsed.active(now);
+        assert!(!active);
+        assert!(reset_at.is_none());
+
+        let snapshot = parsed
+            .to_limit_snapshot("codex/account/rateLimits/read", now)
+            .expect("sub-100% windows must produce an advisory snapshot");
+        assert!(snapshot.advisory);
+        assert_eq!(snapshot.plan_type.as_deref(), Some("plus"));
+        assert_eq!(snapshot.source, "codex/account/rateLimits/read");
+        assert_eq!(snapshot.windows.len(), 2);
+        assert_eq!(snapshot.windows[0].name, "primary");
+        assert_eq!(snapshot.windows[0].used_percent, Some(42.5));
+        assert_eq!(snapshot.windows[0].window_duration_mins, Some(300));
+        assert_eq!(
+            snapshot.windows[0].resets_at.map(|ts| ts.timestamp()),
+            Some(1_800_000_000)
+        );
+        assert_eq!(snapshot.windows[1].name, "secondary");
+        assert_eq!(snapshot.windows[1].used_percent, Some(12.0));
+        assert_eq!(snapshot.windows[1].window_duration_mins, Some(10080));
+    }
+
+    #[test]
+    fn codex_sparse_rate_limits_updated_does_not_fabricate_zero_percent() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 4, 15, 0, 0).unwrap();
+        for raw in [
+            json!({}),
+            json!({"rateLimits": {}}),
+            json!({"rateLimits": {"primary": {}, "secondary": {}}}),
+        ] {
+            let parsed: RateLimits = decode(raw, "account/rateLimits/updated").unwrap();
+            let (active, _) = parsed.active(now);
+            assert!(!active);
+            assert!(
+                parsed
+                    .to_limit_snapshot("codex/account/rateLimits/updated", now)
+                    .is_none(),
+                "sparse update must not fabricate a snapshot or 0% utilization"
+            );
+        }
     }
 }

@@ -251,3 +251,122 @@ async fn antigravity_forwards_and_replays_an_exact_one_time_permission() {
         session.close().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn acp_emits_unknown_usage_when_turn_completes_without_token_counts() {
+    use contract::AdapterContractDriver as _;
+    use symphony_core::UsageSnapshot;
+
+    let authorized = AcpContractDriver.authorized_execution();
+    let env = contract::ContractFixtureEnv::create(authorized, std::time::Duration::from_secs(5));
+    let config = base_provider_config(fixture_command("happy", &env.marker_path));
+    let agent = AntigravityAcpAgent::from_provider_config(config)
+        .unwrap()
+        .with_worktree(env.worktree_manager.clone(), env.worktree_record.clone());
+    let mut session = agent.open(env.context.clone()).await.unwrap();
+    session
+        .start_turn(TurnInput::Initial {
+            prompt: "fixture".into(),
+            controller_feedback: None,
+        })
+        .await
+        .unwrap();
+
+    let mut saw_unknown_usage_before_completion = false;
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), session.next_event())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            SessionEvent::UsageUpdated { snapshot, .. } => {
+                assert_eq!(snapshot, UsageSnapshot::unknown());
+                saw_unknown_usage_before_completion = true;
+            }
+            SessionEvent::TurnCompleted {
+                outcome: TurnOutcome::Completed { .. },
+                ..
+            } => break,
+            SessionEvent::TurnCompleted { outcome, .. } => {
+                panic!("unexpected turn outcome: {outcome:?}");
+            }
+            SessionEvent::TransportFailed { error } => {
+                panic!("unexpected transport failure: {error:?}");
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_unknown_usage_before_completion,
+        "ACP turn completing without real token counts must emit unknown UsageUpdated"
+    );
+    session.close().await.unwrap();
+}
+
+#[test]
+fn parse_agy_usage_json_handles_valid_buckets_groups_and_malformed_inputs() {
+    use chrono::{TimeZone, Utc};
+    use symphony_agents::parse_agy_usage_json;
+
+    let now = Utc.with_ymd_and_hms(2026, 12, 4, 15, 0, 0).unwrap();
+
+    let buckets_json = r#"{
+        "planType": "ultra",
+        "buckets": [
+            {
+                "bucketId": "gemini-pro",
+                "displayName": "Gemini Pro",
+                "remainingFraction": 0.25,
+                "resetTime": "2026-12-04T20:00:00Z"
+            },
+            {
+                "bucketId": "claude-family",
+                "remainingFraction": 0.9,
+                "resetTime": "2026-12-05T00:00:00Z",
+                "status": "healthy"
+            }
+        ]
+    }"#;
+    let parsed = parse_agy_usage_json(buckets_json, now).expect("valid buckets payload");
+    assert!(parsed.advisory);
+    assert_eq!(parsed.plan_type.as_deref(), Some("ultra"));
+    assert_eq!(parsed.source, "antigravity/agy-usage");
+    assert_eq!(parsed.windows.len(), 2);
+    assert_eq!(parsed.windows[0].name, "Gemini Pro");
+    assert_eq!(parsed.windows[0].used_percent, Some(75.0));
+    assert_eq!(
+        parsed.windows[0].resets_at.map(|ts| ts.to_rfc3339()),
+        Some("2026-12-04T20:00:00+00:00".to_owned())
+    );
+    assert_eq!(parsed.windows[1].name, "claude-family");
+    assert!((parsed.windows[1].used_percent.unwrap() - 10.0).abs() < 1e-6);
+    assert_eq!(parsed.windows[1].status.as_deref(), Some("healthy"));
+
+    let groups_json = r#"{
+        "groups": [
+            {"bucketId": "flash", "remainingFraction": 0.0, "resetTime": 1800000000}
+        ]
+    }"#;
+    let parsed_groups = parse_agy_usage_json(groups_json, now).expect("valid groups payload");
+    assert_eq!(parsed_groups.windows.len(), 1);
+    assert_eq!(parsed_groups.windows[0].name, "flash");
+    assert_eq!(parsed_groups.windows[0].used_percent, Some(100.0));
+    assert_eq!(
+        parsed_groups.windows[0].resets_at.map(|ts| ts.timestamp()),
+        Some(1_800_000_000)
+    );
+
+    for invalid in [
+        "",
+        "   ",
+        "{not json",
+        "{}",
+        r#"{"buckets": []}"#,
+        r#"{"buckets": [{}]}"#,
+    ] {
+        assert!(
+            parse_agy_usage_json(invalid, now).is_none(),
+            "invalid/empty agy usage payload must yield None: {invalid:?}"
+        );
+    }
+}

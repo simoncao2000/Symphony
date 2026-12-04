@@ -9,6 +9,8 @@ mod fixture_route;
 mod phase5a_fallback;
 #[path = "support/phase5b_fallback.rs"]
 mod phase5b_fallback;
+#[path = "support/phase5c_accounting.rs"]
+mod phase5c_accounting;
 
 use chrono::{DateTime, TimeZone, Utc};
 use symphony_core::{

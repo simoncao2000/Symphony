@@ -1384,6 +1384,99 @@ async fn run_status(paths: &ProjectPaths, json: bool) -> Result<()> {
             if let Some(reason) = &ps.reason {
                 println!("    reason: {reason}");
             }
+            println!(
+                "    advisory_limits (advisory): {}",
+                format_provider_limits(ps.limits.as_ref())
+            );
+        }
+        if !view.active_quota_cooldowns.is_empty() {
+            println!("  active_quota_cooldowns:");
+            for cd in &view.active_quota_cooldowns {
+                let reset = cd
+                    .reset_at
+                    .map_or_else(|| "unknown".to_owned(), |ts| ts.to_rfc3339());
+                println!(
+                    "    - group={} source_provider={} reset_at={} reason={}",
+                    cd.quota_group, cd.source_provider, reset, cd.reason
+                );
+            }
+        }
+        if !view.budgets.is_empty() {
+            println!("  budgets:");
+            for ceiling in &view.budgets {
+                println!("    - {}", format_budget_ceiling(ceiling));
+            }
+        }
+        if view.total_usage.is_some()
+            || !view.usage_by_provider.is_empty()
+            || !view.usage_by_quota_group.is_empty()
+        {
+            println!("  usage:");
+            if let Some(total) = &view.total_usage {
+                println!(
+                    "    total: {} (coverage={} reset_anomaly={})",
+                    total.display, total.coverage, total.reset_anomaly_detected
+                );
+            }
+            for prov in &view.usage_by_provider {
+                let group = prov
+                    .quota_group
+                    .as_ref()
+                    .map_or_else(|| "-".to_owned(), ToString::to_string);
+                println!(
+                    "    provider {}: {} (coverage={} quota_group={} tasks={})",
+                    prov.provider, prov.usage.display, prov.usage.coverage, group, prov.task_count
+                );
+            }
+            for grp in &view.usage_by_quota_group {
+                let providers = grp
+                    .providers
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let cooldown = match &grp.active_cooldown {
+                    Some(cd) => format!(
+                        " cooldown(source={} reset_at={})",
+                        cd.source_provider,
+                        cd.reset_at
+                            .map_or_else(|| "unknown".to_owned(), |ts| ts.to_rfc3339())
+                    ),
+                    None => String::new(),
+                };
+                println!(
+                    "    quota_group {}: {} (coverage={} providers=[{}]){}",
+                    grp.quota_group, grp.usage.display, grp.usage.coverage, providers, cooldown
+                );
+            }
+        }
+        if !view.fallback_decisions.is_empty() {
+            println!("  fallback_decisions:");
+            for summary in &view.fallback_decisions {
+                println!(
+                    "    - {} {}",
+                    summary.decision.task_id,
+                    format_fallback_decision(&summary.decision)
+                );
+                if !summary.failed_providers.is_empty() {
+                    let failed = summary
+                        .failed_providers
+                        .iter()
+                        .map(|c| format!("{}({}: {})", c.provider, c.kind, c.reason))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    println!("      failed_providers: {failed}");
+                }
+            }
+        }
+        if !view.exhausted_limits.is_empty() {
+            println!("  exhausted_limits:");
+            for lim in &view.exhausted_limits {
+                println!(
+                    "    - {} [{}] {}: {}",
+                    lim.identifier, lim.enforcement, lim.kind, lim.reason
+                );
+            }
         }
         println!(
             "  tasks: total={} queued={} active={} retry_wait={} awaiting_human={} human_review={} blocked={} budget_exhausted={} done={} canceled={}",
@@ -1566,18 +1659,51 @@ fn read_task_show_offline(paths: &ProjectPaths, reference: &str) -> Result<TaskV
     } else {
         None
     };
-    Ok(TaskView::from_parts(false, task, jrec).with_route_status(route))
+    let provider_usage = journal
+        .task_provider_usage_blocking(tracker.tracker_id(), &task.id)
+        .unwrap_or_default();
+    let fallback_decisions = journal
+        .list_fallback_decisions_for_task_blocking(&task.id)
+        .unwrap_or_default();
+    let failed_providers = journal
+        .fallback_summaries_blocking(tracker.tracker_id(), Some(&task.id))
+        .unwrap_or_default()
+        .into_iter()
+        .next()
+        .map(|summary| summary.failed_providers)
+        .unwrap_or_default();
+    let meta = journal.get_service_meta_blocking().unwrap_or_default();
+    let workflow = load_matching_offline_workflow(paths, meta.workflow_digest.as_deref());
+    Ok(TaskView::from_parts(false, task, jrec)
+        .with_route_status(route)
+        .with_accounting(
+            provider_usage,
+            fallback_decisions,
+            failed_providers,
+            workflow.as_ref().map(|wf| &wf.config),
+            views::env_advisory_token_budget(),
+        ))
 }
 
 fn read_status_offline(paths: &ProjectPaths) -> Result<StatusView> {
     if !paths.db_path.exists() {
-        return Ok(build_offline_status_view(
+        let mut status = build_offline_status_view(
             paths.project_id.clone(),
             paths.state_dir.to_string_lossy().into_owned(),
             ServiceMetaRecord::default(),
             Vec::new(),
             &[],
-        ));
+        );
+        let workflow = load_matching_offline_workflow(paths, None);
+        status.apply_accounting(
+            symphony_core::UsageReport::default(),
+            Vec::new(),
+            Vec::new(),
+            &[],
+            workflow.as_ref().map(|wf| &wf.config),
+            views::env_advisory_token_budget(),
+        );
+        return Ok(status);
     }
     let db = ProjectDb::open_read_only(&paths.db_path)?;
     let tracker = LocalTracker::from_read_only(db.clone());
@@ -1605,13 +1731,45 @@ fn read_status_offline(paths: &ProjectPaths) -> Result<StatusView> {
     let provider_statuses = journal
         .list_provider_statuses_blocking()
         .unwrap_or_default();
-    Ok(build_offline_status_view(
+    let now = Utc::now();
+    let usage_report = journal
+        .usage_report_blocking(tracker.tracker_id(), now)
+        .unwrap_or_default();
+    let active_cooldowns = journal
+        .list_active_quota_cooldowns_blocking(now)
+        .unwrap_or_default();
+    let fallback_decisions = journal
+        .fallback_summaries_blocking(tracker.tracker_id(), None)
+        .unwrap_or_default();
+    let workflow = load_matching_offline_workflow(paths, meta.workflow_digest.as_deref());
+    let mut status = build_offline_status_view(
         paths.project_id.clone(),
         paths.state_dir.to_string_lossy().into_owned(),
         meta,
         provider_statuses,
         &views,
-    ))
+    );
+    status.apply_accounting(
+        usage_report,
+        active_cooldowns,
+        fallback_decisions,
+        &views,
+        workflow.as_ref().map(|wf| &wf.config),
+        views::env_advisory_token_budget(),
+    );
+    Ok(status)
+}
+
+fn load_matching_offline_workflow(
+    paths: &ProjectPaths,
+    expected_digest: Option<&str>,
+) -> Option<Workflow> {
+    let workflow = Workflow::load(&paths.workflow_path).ok()?;
+    if expected_digest.is_none_or(|digest| digest == workflow.digest.as_str()) {
+        Some(workflow)
+    } else {
+        None
+    }
 }
 
 fn read_logs_offline(paths: &ProjectPaths, reference: &str, limit: usize) -> Result<LogsView> {
@@ -1954,18 +2112,31 @@ fn print_task_view(view: &TaskView, json: bool) -> Result<()> {
             if let Some(reason) = &j.cleanup_reason {
                 println!("  cleanup_reason: {reason}");
             }
-            if j.usage.has_unknown_usage && j.usage.known_total_tokens == 0 {
-                println!(
-                    "  usage: unknown (has_unknown=true reset_anomaly={})",
-                    j.usage.reset_anomaly_detected
-                );
-            } else {
-                println!(
-                    "  usage: known_total_tokens={} has_unknown={} reset_anomaly={}",
-                    j.usage.known_total_tokens,
-                    j.usage.has_unknown_usage,
-                    j.usage.reset_anomaly_detected
-                );
+            let usage_display = views::format_usage_coverage(&j.usage);
+            println!(
+                "  usage: {} (coverage={} reset_anomaly={})",
+                usage_display,
+                j.usage.coverage_kind(),
+                j.usage.reset_anomaly_detected
+            );
+            if !view.provider_usage.is_empty() {
+                println!("  usage_by_provider:");
+                for entry in &view.provider_usage {
+                    let group = entry
+                        .quota_group
+                        .as_ref()
+                        .map_or_else(|| "-".to_owned(), ToString::to_string);
+                    println!(
+                        "    - {} (quota_group={}): {} (coverage={})",
+                        entry.provider, group, entry.usage.display, entry.usage.coverage
+                    );
+                }
+            }
+            if !view.budgets.is_empty() {
+                println!("  budgets:");
+                for ceiling in &view.budgets {
+                    println!("    - {}", format_budget_ceiling(ceiling));
+                }
             }
             if let Some(review) = &view.review {
                 println!(
@@ -1978,6 +2149,123 @@ fn print_task_view(view: &TaskView, json: bool) -> Result<()> {
                 );
             }
         }
+        if !view.fallback_decisions.is_empty() {
+            println!("  fallback_decisions:");
+            for decision in &view.fallback_decisions {
+                println!("    - {}", format_fallback_decision(decision));
+            }
+        }
+        if !view.failed_providers.is_empty() {
+            println!("  failed_providers:");
+            for candidate in &view.failed_providers {
+                let group = candidate
+                    .quota_group
+                    .as_ref()
+                    .map_or_else(String::new, |g| format!(" quota_group={g}"));
+                println!(
+                    "    - {} kind={}{}: {}",
+                    candidate.provider, candidate.kind, group, candidate.reason
+                );
+            }
+        }
+        if !view.exhausted_limits.is_empty() {
+            println!("  exhausted_limits:");
+            for lim in &view.exhausted_limits {
+                println!("    - [{}] {}: {}", lim.enforcement, lim.kind, lim.reason);
+            }
+        }
     }
     Ok(())
+}
+
+fn format_provider_limits(limits: Option<&symphony_core::ProviderLimitSnapshot>) -> String {
+    let Some(snapshot) = limits else {
+        return "unknown".to_owned();
+    };
+    if snapshot.windows.is_empty() {
+        return "unknown".to_owned();
+    }
+    let windows = snapshot
+        .windows
+        .iter()
+        .map(|w| {
+            let pct = w
+                .used_percent
+                .map_or_else(|| "unknown%".to_owned(), |p| format!("{p:.1}%"));
+            let mut parts = vec![format!("{}={}", w.name, pct)];
+            if let Some(mins) = w.window_duration_mins {
+                parts.push(format!("window={}m", mins));
+            }
+            if let Some(reset) = w.resets_at {
+                parts.push(format!("resets_at={}", reset.to_rfc3339()));
+            }
+            if let Some(status) = &w.status {
+                parts.push(format!("status={status}"));
+            }
+            parts.join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    match &snapshot.plan_type {
+        Some(plan) => format!("{windows} (plan={plan} source={})", snapshot.source),
+        None => format!("{windows} (source={})", snapshot.source),
+    }
+}
+
+fn format_budget_ceiling(ceiling: &views::BudgetCeilingView) -> String {
+    let value = match (ceiling.used, ceiling.limit) {
+        (Some(used), Some(limit)) => format!("{used}/{limit} {}", ceiling.unit),
+        (Some(used), None) => format!("{used}/unconfigured {}", ceiling.unit),
+        (None, Some(limit)) => format!("{limit} {}", ceiling.unit),
+        (None, None) => format!("unconfigured {}", ceiling.unit),
+    };
+    let extra = ceiling
+        .extra_allowance
+        .map_or_else(String::new, |e| format!(" (+{e} extra)"));
+    let detail = ceiling
+        .detail
+        .as_deref()
+        .map_or_else(String::new, |d| format!(" — {d}"));
+    format!(
+        "[{}] {}: {value}{extra}{detail}",
+        ceiling.enforcement, ceiling.name
+    )
+}
+
+fn format_fallback_decision(decision: &symphony_core::FallbackDecision) -> String {
+    let outcome = if decision.exhausted {
+        match &decision.stop_reason {
+            Some(reason) => format!("exhausted ({reason})"),
+            None => "exhausted".to_owned(),
+        }
+    } else if let Some(chosen) = &decision.chosen_route {
+        format!("chosen={}", chosen.provider)
+    } else {
+        "none".to_owned()
+    };
+    let excluded = if decision.excluded_candidates.is_empty() {
+        String::new()
+    } else {
+        let items = decision
+            .excluded_candidates
+            .iter()
+            .map(|c| {
+                let group = c
+                    .quota_group
+                    .as_ref()
+                    .map_or_else(String::new, |g| format!("/{g}"));
+                format!("{}[{}{}]: {}", c.provider, c.kind, group, c.reason)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(" excluded=[{items}]")
+    };
+    format!(
+        "primary={} trigger={} ({}) -> {}{}",
+        decision.primary_provider,
+        decision.trigger_class,
+        decision.trigger_reason,
+        outcome,
+        excluded
+    )
 }

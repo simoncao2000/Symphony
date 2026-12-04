@@ -9,7 +9,7 @@ pub mod opencode;
 
 pub use acp::{
     ANTIGRAVITY_ACP_PROVIDER_ID, AntigravityAcpAgent, AntigravityAcpAgentFactory,
-    antigravity_acp_capabilities, antigravity_acp_provider_id,
+    antigravity_acp_capabilities, antigravity_acp_provider_id, parse_agy_usage_json,
 };
 pub use codex::{CodexAgent, CodexAgentFactory};
 pub use opencode::{

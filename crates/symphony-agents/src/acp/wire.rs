@@ -99,6 +99,7 @@ pub fn classify_rpc_error(code: i64, message: &str, data: &Value) -> AgentError 
         return AgentError::RateLimited {
             reset_at,
             message: bounded,
+            limits: None,
         };
     }
 

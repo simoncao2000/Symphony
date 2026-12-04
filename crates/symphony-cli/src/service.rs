@@ -31,7 +31,7 @@ use crate::logging::{MAX_FEEDBACK_BYTES, RotatingLogWriter, redact_and_bound, re
 use crate::project::{ProjectLock, ProjectPaths};
 use crate::views::{
     DecomposeView, LearnHintView, LogsView, ModeView, SNAPSHOT_MODE_LIVE, TaskAddView,
-    TaskListView, TaskView, build_live_status_view,
+    TaskListView, TaskView, build_live_status_view, env_advisory_token_budget,
 };
 use crate::worker::{
     AutonomousWorker, VerificationRunOutcome, format_verification_feedback,
@@ -736,7 +736,12 @@ impl RoutePrecheck for FixtureWorkerPrecheck {
         _config: &'a ProviderConfig,
         _mode: ExecutionMode,
     ) -> BoxFuture<'a, RouteCheckOutcome> {
-        Box::pin(async { RouteCheckOutcome::Eligible { execution: None } })
+        Box::pin(async {
+            RouteCheckOutcome::Eligible {
+                execution: None,
+                limits: None,
+            }
+        })
     }
 }
 
@@ -1428,6 +1433,7 @@ async fn dispatch_ipc(
                 let views = build_task_views_live(tracker, journal, None).await;
                 match views {
                     Ok(views) => {
+                        let now = Utc::now();
                         let mut status = build_live_status_view(
                             paths.project_id.clone(),
                             paths.state_dir.to_string_lossy().into_owned(),
@@ -1441,6 +1447,26 @@ async fn dispatch_ipc(
                         } else {
                             read_security_snapshot(paths, &mut status);
                         }
+                        let usage_report = journal
+                            .usage_report(tracker.tracker_id(), now)
+                            .await
+                            .unwrap_or_default();
+                        let active_cooldowns = journal
+                            .list_active_quota_cooldowns(now)
+                            .await
+                            .unwrap_or_default();
+                        let fallback_decisions = journal
+                            .fallback_summaries(tracker.tracker_id(), None)
+                            .await
+                            .unwrap_or_default();
+                        status.apply_accounting(
+                            usage_report,
+                            active_cooldowns,
+                            fallback_decisions,
+                            &views,
+                            Some(&workflow.config),
+                            env_advisory_token_budget(),
+                        );
                         (IpcResponse::ok(&status), None)
                     }
                     Err(err) => (IpcResponse::err("read_error", false, err), None),
@@ -1536,7 +1562,32 @@ async fn dispatch_ipc(
                 } else {
                     None
                 };
-                let view = TaskView::from_parts(true, task, jrec).with_route_status(route);
+                let provider_usage = journal
+                    .task_provider_usage(tracker.tracker_id(), &task.id)
+                    .await
+                    .unwrap_or_default();
+                let fallback_decisions = journal
+                    .list_fallback_decisions_for_task(&task.id)
+                    .await
+                    .unwrap_or_default();
+                let failed_providers = journal
+                    .fallback_summaries(tracker.tracker_id(), Some(&task.id))
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .next()
+                    .map(|summary| summary.failed_providers)
+                    .unwrap_or_default();
+                let workflow = svc_ctx.current_workflow();
+                let view = TaskView::from_parts(true, task, jrec)
+                    .with_route_status(route)
+                    .with_accounting(
+                        provider_usage,
+                        fallback_decisions,
+                        failed_providers,
+                        Some(&workflow.config),
+                        env_advisory_token_budget(),
+                    );
                 (IpcResponse::ok(&view), None)
             }
             Err(err) => (tracker_err_to_ipc(err), None),

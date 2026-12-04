@@ -61,6 +61,7 @@ fn authorized_availability() -> Availability {
         ]),
         app_server_capability: CapabilityStatus::Supported,
         rate_limit_reset_at: None,
+        limits: None,
     }
 }
 

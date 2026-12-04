@@ -1,10 +1,10 @@
 use std::{collections::VecDeque, time::Duration};
 
-use chrono::DateTime;
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use symphony_core::{
-    AgentError, BoxFuture, Session, SessionEvent, TurnInput, TurnOutcome, UsageSnapshot,
-    agent::FinalResult,
+    AgentError, BoxFuture, ProviderLimitSnapshot, ProviderLimitWindow, Session, SessionEvent,
+    TurnInput, TurnOutcome, UsageSnapshot, agent::FinalResult,
 };
 use tokio::time::timeout;
 
@@ -65,14 +65,16 @@ impl ClaudeSession {
         if frame["session_id"].as_str().is_some_and(|id| id != self.id) {
             return Err(protocol("Claude Code emitted an event for another session"));
         }
-        if let Some(error) = rate_limit(&frame) {
-            if let AgentError::RateLimited { reset_at, message } = &error {
-                self.pending.push_back(SessionEvent::RateLimitUpdated {
-                    reset_at: *reset_at,
-                    detail: message.clone(),
-                });
+        if let Some(observed) = parse_rate_limit_event(&frame, Utc::now()) {
+            self.pending.push_back(SessionEvent::RateLimitUpdated {
+                reset_at: observed.reset_at,
+                detail: observed.detail,
+                active: observed.active,
+                limits: observed.limits.clone(),
+            });
+            if let Some(error) = observed.error {
+                self.failure = Some(error);
             }
-            self.failure = Some(error);
         }
         match frame["type"].as_str() {
             Some("assistant") => {
@@ -308,16 +310,137 @@ fn usage(frame: &Value) -> UsageSnapshot {
     }
 }
 
-pub(super) fn rate_limit(frame: &Value) -> Option<AgentError> {
-    let info = &frame["rate_limit_info"];
-    (frame["type"] == "rate_limit_event" && info["status"] == "rejected").then(|| {
-        AgentError::RateLimited {
-            reset_at: info["resetsAt"]
-                .as_i64()
-                .and_then(|seconds| DateTime::from_timestamp(seconds, 0)),
-            message: "Claude Code reported a rejected rate limit".into(),
-        }
+pub(super) struct ClaudeRateLimitEvent {
+    pub(super) reset_at: Option<DateTime<Utc>>,
+    pub(super) detail: String,
+    pub(super) active: bool,
+    pub(super) limits: Option<ProviderLimitSnapshot>,
+    pub(super) error: Option<AgentError>,
+}
+
+fn parse_claude_window(name: &str, obj: &Value) -> Option<ProviderLimitWindow> {
+    let used_percent = obj
+        .get("utilization")
+        .and_then(Value::as_f64)
+        .filter(|u| u.is_finite() && *u >= 0.0)
+        .map(|u| u * 100.0);
+    let resets_at = obj
+        .get("resetsAt")
+        .or_else(|| obj.get("resets_at"))
+        .and_then(Value::as_i64)
+        .and_then(|seconds| DateTime::from_timestamp(seconds, 0));
+    let status = obj
+        .get("status")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    if used_percent.is_none() && resets_at.is_none() && status.is_none() {
+        return None;
+    }
+    let window_duration_mins =
+        obj.get("windowDurationMins")
+            .and_then(Value::as_u64)
+            .or(match name {
+                "five_hour" => Some(300),
+                "seven_day" | "seven_day_overage_included" => Some(10_080),
+                _ => None,
+            });
+    Some(ProviderLimitWindow {
+        name: name.to_owned(),
+        used_percent,
+        window_duration_mins,
+        resets_at,
+        status,
     })
+}
+
+pub(super) fn parse_rate_limit_event(
+    frame: &Value,
+    observed_at: DateTime<Utc>,
+) -> Option<ClaudeRateLimitEvent> {
+    if frame["type"] != "rate_limit_event" {
+        return None;
+    }
+    let info = &frame["rate_limit_info"];
+    if !info.is_object() {
+        return None;
+    }
+    let status = info["status"].as_str();
+    let reset_at = info["resetsAt"]
+        .as_i64()
+        .and_then(|seconds| DateTime::from_timestamp(seconds, 0));
+
+    let mut windows = Vec::new();
+    if let Some(unified) = info.get("unifiedWindows").and_then(Value::as_object) {
+        let preferred_order = ["five_hour", "seven_day", "seven_day_overage_included"];
+        for key in preferred_order {
+            if let Some(entry) = unified.get(key)
+                && let Some(window) = parse_claude_window(key, entry)
+            {
+                windows.push(window);
+            }
+        }
+        let mut extra_keys: Vec<&String> = unified
+            .keys()
+            .filter(|k| !preferred_order.contains(&k.as_str()))
+            .collect();
+        extra_keys.sort();
+        for key in extra_keys {
+            if let Some(entry) = unified.get(key)
+                && let Some(window) = parse_claude_window(key, entry)
+            {
+                windows.push(window);
+            }
+        }
+    }
+
+    let top_name = info["rateLimitType"].as_str().unwrap_or("default");
+    if !windows.iter().any(|window| window.name == top_name)
+        && let Some(window) = parse_claude_window(top_name, info)
+    {
+        windows.push(window);
+    }
+
+    let snapshot = (!windows.is_empty()).then(|| ProviderLimitSnapshot {
+        windows,
+        plan_type: None,
+        advisory: true,
+        source: "claude-code/rate_limit_event".to_owned(),
+        observed_at,
+    });
+
+    match status {
+        Some("rejected") => {
+            let message = "Claude Code reported a rejected rate limit".to_owned();
+            Some(ClaudeRateLimitEvent {
+                reset_at,
+                detail: message.clone(),
+                active: true,
+                limits: snapshot.clone(),
+                error: Some(AgentError::RateLimited {
+                    reset_at,
+                    message,
+                    limits: snapshot.map(Box::new),
+                }),
+            })
+        }
+        Some(st @ ("allowed" | "allowed_warning")) => {
+            if snapshot.is_none() && reset_at.is_none() {
+                return None;
+            }
+            Some(ClaudeRateLimitEvent {
+                reset_at,
+                detail: format!("Claude Code advisory rate limit status: {st}"),
+                active: false,
+                limits: snapshot,
+                error: None,
+            })
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn rate_limit(frame: &Value) -> Option<AgentError> {
+    parse_rate_limit_event(frame, Utc::now()).and_then(|event| event.error)
 }
 
 fn result_error(frame: &Value) -> AgentError {
@@ -366,6 +489,7 @@ pub(super) fn classify(code: &str) -> AgentError {
         AgentError::RateLimited {
             reset_at: None,
             message: "Claude Code rate limited the request".into(),
+            limits: None,
         }
     } else if [
         "overloaded",
@@ -382,6 +506,97 @@ pub(super) fn classify(code: &str) -> AgentError {
     } else {
         AgentError::Permanent {
             message: "Claude Code reported a terminal failure".into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+
+    use super::*;
+
+    #[test]
+    fn claude_rate_limit_event_parses_allowed_warning_and_unified_windows() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 4, 15, 0, 0).unwrap();
+        let frame = json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "allowed_warning",
+                "rateLimitType": "five_hour",
+                "utilization": 0.85,
+                "resetsAt": 1_800_000_000,
+                "unifiedWindows": {
+                    "five_hour": {
+                        "status": "allowed_warning",
+                        "utilization": 0.85,
+                        "resetsAt": 1_800_000_000
+                    },
+                    "seven_day": {
+                        "status": "allowed",
+                        "utilization": 0.42,
+                        "resetsAt": 1_800_500_000
+                    },
+                    "seven_day_overage_included": {
+                        "status": "allowed",
+                        "utilization": 0.40,
+                        "resetsAt": 1_800_500_000
+                    }
+                }
+            }
+        });
+        let event = parse_rate_limit_event(&frame, now).expect("parsed rate_limit_event");
+        assert!(
+            !event.active,
+            "allowed_warning must stay advisory/non-active"
+        );
+        assert!(
+            event.error.is_none(),
+            "allowed_warning must not fail the turn"
+        );
+        let snapshot = event.limits.expect("advisory limits snapshot");
+        assert!(snapshot.advisory);
+        assert_eq!(snapshot.source, "claude-code/rate_limit_event");
+        assert_eq!(snapshot.windows.len(), 3);
+        assert_eq!(snapshot.windows[0].name, "five_hour");
+        assert_eq!(snapshot.windows[0].used_percent, Some(85.0));
+        assert_eq!(snapshot.windows[0].window_duration_mins, Some(300));
+        assert_eq!(
+            snapshot.windows[0].status.as_deref(),
+            Some("allowed_warning")
+        );
+        assert_eq!(snapshot.windows[1].name, "seven_day");
+        assert_eq!(snapshot.windows[1].used_percent, Some(42.0));
+        assert_eq!(snapshot.windows[1].window_duration_mins, Some(10_080));
+        assert_eq!(snapshot.windows[2].name, "seven_day_overage_included");
+        assert_eq!(snapshot.windows[2].used_percent, Some(40.0));
+    }
+
+    #[test]
+    fn claude_rate_limit_event_rejected_triggers_rate_limited_with_limits() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 4, 15, 0, 0).unwrap();
+        let frame = json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "rejected",
+                "rateLimitType": "five_hour",
+                "utilization": 1.0,
+                "resetsAt": 1_800_000_000
+            }
+        });
+        let event = parse_rate_limit_event(&frame, now).expect("rejected event");
+        assert!(event.active);
+        match event.error {
+            Some(AgentError::RateLimited {
+                reset_at: Some(reset),
+                limits: Some(limits),
+                ..
+            }) => {
+                assert_eq!(reset.timestamp(), 1_800_000_000);
+                assert!(limits.advisory);
+                assert_eq!(limits.windows[0].used_percent, Some(100.0));
+            }
+            other => panic!("expected AgentError::RateLimited with limits, got {other:?}"),
         }
     }
 }

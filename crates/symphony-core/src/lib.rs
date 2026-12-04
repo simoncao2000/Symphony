@@ -27,8 +27,8 @@ pub use agent::{
     AdapterBuildContext, AdapterRegistry, Agent, AgentError, AgentFactory, FallbackHandoff,
     FinalResult, FinalResultStatus, MAX_HANDOFF_REASON_BYTES, MAX_HANDOFF_SUMMARY_BYTES,
     ProgressEvent, RunContext, Session, SessionEvent, TeardownReceipt, ThreadUsage, TurnInput,
-    TurnOutcome, UsageCoverage, UsageSnapshot, WorkerCommand, WorkerEvent, WorkerEventEnvelope,
-    WorkerLaunch, WorkerSpawner,
+    TurnOutcome, UsageCoverage, UsageCoverageKind, UsageSnapshot, WorkerCommand, WorkerEvent,
+    WorkerEventEnvelope, WorkerLaunch, WorkerSpawner,
 };
 pub use cleanup::{CleanupAction, CleanupContext, CleanupReport, reconcile_terminal_worktrees};
 pub use clock::{Clock, SystemClock, TokioAnchoredClock};
@@ -46,15 +46,16 @@ pub use interaction::{
 pub use journal::{
     CancelOutcome, ClaimReceipt, ClaimRequest, GenerationRecord, Journal, JournalError,
     JournalEventRecord, JournalState, JournalTaskRecord, OperatorRetryRequest, ProviderHealth,
-    ProviderStatus, QuotaCooldown, ReconciliationReport, SeedJournalTask, ServiceMetaRecord,
-    compute_failure_backoff_seconds,
+    ProviderStatus, ProviderUsageSummary, QuotaCooldown, QuotaGroupUsageSummary,
+    ReconciliationReport, SeedJournalTask, ServiceMetaRecord, TaskFallbackSummary,
+    TaskProviderUsage, UsageReport, compute_failure_backoff_seconds,
 };
 pub use policy::{
     AccountClass, AccountObservation, ApprovalPolicy, AuthorizationError, AuthorizedExecution,
     Availability, CODEX_PROVIDER_ID, CapabilityStatus, FailureClass, ModelCapability, ModelId,
-    NativeSecurity, ProfileName, ProviderCapabilities, ProviderId, QuotaGroupId,
-    REQUIRED_PROFILE_NAME, ReasoningEffort, SecurityControl, TaskCategory, authorize_discovery,
-    authorize_provider_discovery,
+    NativeSecurity, ProfileName, ProviderCapabilities, ProviderId, ProviderLimitSnapshot,
+    ProviderLimitWindow, QuotaGroupId, REQUIRED_PROFILE_NAME, ReasoningEffort, SecurityControl,
+    TaskCategory, authorize_discovery, authorize_provider_discovery,
 };
 pub use prompt::{MAX_PROMPT_TEMPLATE_BYTES, PromptError, PromptTemplate};
 pub use redaction::{redact_and_bound, redact_secrets};

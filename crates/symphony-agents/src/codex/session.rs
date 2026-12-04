@@ -176,11 +176,22 @@ impl CodexSession {
             }));
         }
         if method == "account/rateLimits/updated" {
+            let now = Utc::now();
             let limits: RateLimits = decode(params, &method)?;
-            let (active, reset_at) = limits.active(Utc::now());
-            return Ok(active.then(|| SessionEvent::RateLimitUpdated {
+            let (active, reset_at) = limits.active(now);
+            let snapshot = limits.to_limit_snapshot("codex/account/rateLimits/updated", now);
+            if !active && snapshot.is_none() {
+                return Ok(None);
+            }
+            return Ok(Some(SessionEvent::RateLimitUpdated {
                 reset_at,
-                detail: "Codex account limit reached".into(),
+                detail: if active {
+                    "Codex account limit reached".into()
+                } else {
+                    "Codex advisory rate-limit snapshot updated".into()
+                },
+                active,
+                limits: snapshot,
             }));
         }
         let TurnState::Active(turn) = &mut self.turn else {

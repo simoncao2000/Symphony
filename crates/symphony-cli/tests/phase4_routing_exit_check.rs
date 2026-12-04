@@ -167,6 +167,7 @@ impl Agent for ScriptedAdapter {
                 app_server_capability: CapabilityStatus::Supported,
                 capabilities: ProviderCapabilities::codex_observed(),
                 rate_limit_reset_at: None,
+                limits: None,
             })
         })
     }

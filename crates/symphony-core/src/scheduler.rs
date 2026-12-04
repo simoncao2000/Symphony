@@ -26,7 +26,10 @@ use crate::journal::{
     ProviderHealth, ProviderStatus, QuotaCooldown, ReconciliationReport, RoutingProviderStatus,
     ServiceMetaRecord, compute_failure_backoff_seconds,
 };
-use crate::policy::{AuthorizedExecution, FailureClass, ProviderId, QuotaGroupId, TaskCategory};
+use crate::policy::{
+    AuthorizedExecution, FailureClass, ProviderId, ProviderLimitSnapshot, QuotaGroupId,
+    TaskCategory,
+};
 use crate::redaction::redact_and_bound;
 use crate::reload::{
     FailClosedReloadAuthorizer, PermissionChange, ReloadAuthorizer, ReloadOutcome,
@@ -148,7 +151,7 @@ pub struct ActiveWorkerSummary {
 }
 
 /// Live scheduler status snapshot returned by `SchedulerHandle::status()`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SchedulerStatus {
     pub running: bool,
     pub shutting_down: bool,
@@ -872,7 +875,7 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                 }
 
                 Some(result) = self.discovery_jobs.join_next_with_id() => {
-                    if self.finish_discovery(result) {
+                    if self.finish_discovery(result).await {
                         self.run_tick().await;
                     }
                 }
@@ -1605,7 +1608,9 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
             return DispatchRouteCheck::Pending;
         };
         match outcome {
-            RouteCheckOutcome::Eligible { execution } => DispatchRouteCheck::Eligible(execution),
+            RouteCheckOutcome::Eligible { execution, .. } => {
+                DispatchRouteCheck::Eligible(execution)
+            }
             RouteCheckOutcome::Transient { reason } => {
                 let mut failure =
                     RouteRejection::new(route, RouteIneligibleKind::Unavailable, reason);
@@ -1617,6 +1622,7 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                 reason,
                 rate_limit_reset_at,
                 suspend_provider,
+                limits,
             } => {
                 let mut failure = RouteRejection::new(route, kind, reason);
                 let now = self.clock.now_utc();
@@ -1627,6 +1633,7 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                         quota_group,
                         &failure.candidate.reason,
                         rate_limit_reset_at,
+                        limits,
                         now,
                     )
                     .await
@@ -1637,6 +1644,7 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                         reason: Some(failure.candidate.reason.clone()),
                         rate_limit_reset_at: None,
                         updated_at: now,
+                        limits,
                     };
                     self.journal
                         .store_provider_status(status.clone(), failure.trigger, None)
@@ -1725,6 +1733,7 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
         quota_group: Option<QuotaGroupId>,
         reason: &str,
         reset_at: Option<DateTime<Utc>>,
+        limits: Option<ProviderLimitSnapshot>,
         now: DateTime<Utc>,
     ) -> Result<(ProviderStatus, Option<QuotaCooldown>), JournalError> {
         let reset_at = reset_at
@@ -1735,6 +1744,7 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
             reason: Some(reason.to_owned()),
             rate_limit_reset_at: Some(reset_at),
             updated_at: now,
+            limits,
         };
         let cooldown = quota_group.map(|quota_group| QuotaCooldown {
             quota_group,
@@ -1787,15 +1797,19 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
         None
     }
 
-    fn finish_discovery(&mut self, result: Result<(Id, RouteCheckOutcome), JoinError>) -> bool {
+    async fn finish_discovery(
+        &mut self,
+        result: Result<(Id, RouteCheckOutcome), JoinError>,
+    ) -> bool {
         let id = result.as_ref().map_or_else(JoinError::id, |(id, _)| *id);
-        let Some(state) = self
+        let Some((provider, state)) = self
             .discovery
-            .values_mut()
-            .find(|state| state.in_flight.as_ref().is_some_and(|probe| probe.id == id))
+            .iter_mut()
+            .find(|(_, state)| state.in_flight.as_ref().is_some_and(|probe| probe.id == id))
         else {
             return false;
         };
+        let provider = provider.clone();
         let probe = state.in_flight.take().expect("matching discovery probe");
         if probe.revision.as_ref() != Some(&self.workflow_digest) {
             // The old slot is torn down. A tick may now start discovery for the new revision.
@@ -1810,8 +1824,14 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                     reason: "provider discovery task failed".to_owned(),
                     rate_limit_reset_at: None,
                     suspend_provider: true,
+                    limits: None,
                 }
             }
+        };
+        let observed_limits = match &outcome {
+            RouteCheckOutcome::Eligible { limits, .. }
+            | RouteCheckOutcome::Ineligible { limits, .. } => limits.clone(),
+            RouteCheckOutcome::Transient { .. } => None,
         };
         if let RouteCheckOutcome::Transient { reason } = outcome {
             state.consecutive_failures = state.consecutive_failures.saturating_add(1);
@@ -1847,6 +1867,11 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                     expires_at,
                 },
             );
+        }
+        if let Some(limits) = observed_limits
+            && let Err(error) = self.journal.record_provider_limits(&provider, limits).await
+        {
+            warn!(%provider, %error, "failed to persist advisory provider limits from discovery");
         }
         true
     }
@@ -2331,13 +2356,20 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                 thread_id,
                 snapshot,
             } => {
+                let attribution = self
+                    .active_workers
+                    .get(&envelope.task_id)
+                    .map(|worker| (worker.route.provider.clone(), worker.quota_group.clone()));
                 let _ = self
                     .journal
-                    .record_thread_usage(
+                    .record_routed_thread_usage(
                         &envelope.tracker_id,
                         &envelope.task_id,
                         &thread_id,
                         snapshot,
+                        attribution
+                            .as_ref()
+                            .map(|(provider, group)| (provider, group.as_ref())),
                         now_utc,
                     )
                     .await;
@@ -2531,23 +2563,38 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                     .await;
                 true
             }
-            WorkerEvent::RateLimitUpdated { reset_at, detail } => {
+            WorkerEvent::RateLimitUpdated {
+                reset_at,
+                detail,
+                active,
+                limits,
+            } => {
                 // handle_worker_event rejects events for inactive tasks before dispatch.
                 let Some(worker) = self.active_workers.get(&envelope.task_id) else {
                     warn!(task_id = %envelope.task_id, "rate-limit event for inactive worker ignored");
                     return true;
                 };
-                if let Err(error) = self
-                    .record_rate_limit(
-                        &worker.route.provider,
-                        worker.quota_group.clone(),
-                        &detail,
-                        reset_at,
-                        now_utc,
-                    )
-                    .await
+                if active {
+                    if let Err(error) = self
+                        .record_rate_limit(
+                            &worker.route.provider,
+                            worker.quota_group.clone(),
+                            &detail,
+                            reset_at,
+                            limits,
+                            now_utc,
+                        )
+                        .await
+                    {
+                        warn!(provider = %worker.route.provider, %error, "failed to persist worker rate limit");
+                    }
+                } else if let Some(limits) = limits
+                    && let Err(error) = self
+                        .journal
+                        .record_provider_limits(&worker.route.provider, limits)
+                        .await
                 {
-                    warn!(provider = %worker.route.provider, %error, "failed to persist worker rate limit");
+                    warn!(provider = %worker.route.provider, %error, "failed to persist advisory provider limits");
                 }
                 false
             }
@@ -2951,7 +2998,9 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
 
         let clean_message = redact_and_bound(error.message(), MAX_HANDOFF_REASON_BYTES);
         let effective_rate_limit_reset = match &error {
-            AgentError::RateLimited { reset_at, .. } => {
+            AgentError::RateLimited {
+                reset_at, limits, ..
+            } => {
                 let effective_reset = reset_at.unwrap_or_else(|| {
                     now_utc + ChronoDuration::seconds(UNKNOWN_RATE_LIMIT_RECHECK_SECS)
                 });
@@ -2961,6 +3010,7 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                         quota_group.clone(),
                         &clean_message,
                         Some(effective_reset),
+                        limits.as_deref().cloned(),
                         now_utc,
                     )
                     .await
@@ -2978,6 +3028,7 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                     reason: Some(clean_message.clone()),
                     rate_limit_reset_at: None,
                     updated_at: now_utc,
+                    limits: None,
                 };
                 if let Err(err) = self
                     .journal
