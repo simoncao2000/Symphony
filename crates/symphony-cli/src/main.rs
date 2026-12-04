@@ -6,6 +6,7 @@ mod ipc;
 mod logging;
 mod project;
 mod service;
+mod tui;
 mod views;
 mod worker;
 
@@ -100,6 +101,13 @@ enum Command {
     Task {
         #[command(subcommand)]
         action: TaskAction,
+    },
+
+    /// Open the terminal task monitor.
+    Tui {
+        /// Override the workflow path used for offline reads and mutations.
+        #[arg(long)]
+        workflow: Option<PathBuf>,
     },
 
     /// Inspect live service status or the last committed offline snapshot.
@@ -525,7 +533,9 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    init_tracing();
+    if !matches!(cli.command, Command::Tui { .. }) {
+        init_tracing();
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -556,6 +566,13 @@ async fn run_async_cli(cli: Cli) -> Result<()> {
         Command::Task { action } => {
             let paths = ProjectPaths::resolve(cli.state_dir)?;
             run_task_action(&paths, action).await
+        }
+        Command::Tui { workflow } => {
+            let mut paths = ProjectPaths::resolve(cli.state_dir)?;
+            if let Some(workflow) = workflow {
+                paths.workflow_path = workflow;
+            }
+            tui::run(&paths).await
         }
         Command::Status { json } => {
             let paths = ProjectPaths::resolve(cli.state_dir)?;
@@ -807,55 +824,7 @@ async fn run_task_action(paths: &ProjectPaths, action: TaskAction) -> Result<()>
                 category,
                 created_at: None,
             };
-            let req = IpcRequest::TaskAdd {
-                input: input.clone(),
-                mode,
-                owner,
-                parent: parent.clone(),
-                workspace_key: workspace_key.clone(),
-            };
-            let view: TaskAddView = match send_request(&paths.socket_path, &req).await {
-                Ok(resp) => parse_ipc_data(resp)?,
-                Err(IpcClientError::Unavailable) => {
-                    ensure_local_tracker_offline(paths, "task add")?;
-                    // Offline mutation: acquire the project lock and run the exact same SQLite transaction.
-                    let _lock = acquire_offline_mutation_lock(paths)?;
-                    paths.ensure_dirs()?;
-                    let db = ProjectDb::open(&paths.db_path)?;
-                    let journal = Journal::new(db.clone())?;
-                    let tracker = LocalTracker::new(db)?;
-                    let parent_id = match parent {
-                        Some(ref pref) => Some(tracker.resolve_task_id_blocking(pref)?),
-                        None => None,
-                    };
-                    let outcome = tracker.add_task_blocking(input)?;
-                    if mode.is_some()
-                        || owner.is_some()
-                        || parent_id.is_some()
-                        || workspace_key.is_some()
-                    {
-                        let meta = journal.get_service_meta_blocking().unwrap_or_default();
-                        let resolved =
-                            resolve_effective_mode(mode, meta.project_mode, meta.global_mode);
-                        journal.initialize_task_interaction_blocking(
-                            tracker.tracker_id(),
-                            &outcome.task.id,
-                            mode,
-                            resolved.mode,
-                            owner.unwrap_or_default(),
-                            parent_id,
-                            workspace_key,
-                            Utc::now(),
-                        )?;
-                    }
-                    TaskAddView {
-                        service_running: false,
-                        replayed: outcome.replayed,
-                        task: outcome.task,
-                    }
-                }
-                Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
-            };
+            let view = add_task(paths, input, mode, owner, parent, workspace_key).await?;
 
             if json {
                 println!("{}", serde_json::to_string_pretty(&view)?);
@@ -879,12 +848,7 @@ async fn run_task_action(paths: &ProjectPaths, action: TaskAction) -> Result<()>
         }
 
         TaskAction::List { state, json } => {
-            let req = IpcRequest::TaskList { state };
-            let view: TaskListView = match send_request(&paths.socket_path, &req).await {
-                Ok(resp) => parse_ipc_data(resp)?,
-                Err(IpcClientError::Unavailable) => read_task_list_offline(paths, state)?,
-                Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
-            };
+            let view = list_tasks(paths, state).await?;
 
             if json {
                 println!("{}", serde_json::to_string_pretty(&view)?);
@@ -924,14 +888,7 @@ async fn run_task_action(paths: &ProjectPaths, action: TaskAction) -> Result<()>
         }
 
         TaskAction::Show { id, json } => {
-            let req = IpcRequest::TaskShow {
-                reference: id.clone(),
-            };
-            let view: TaskView = match send_request(&paths.socket_path, &req).await {
-                Ok(resp) => parse_ipc_data(resp)?,
-                Err(IpcClientError::Unavailable) => read_task_show_offline(paths, &id)?,
-                Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
-            };
+            let view = show_task(paths, id).await?;
 
             print_task_view(&view, json)
         }
@@ -942,38 +899,14 @@ async fn run_task_action(paths: &ProjectPaths, action: TaskAction) -> Result<()>
             expected_revision,
             json,
         } => {
-            let req = IpcRequest::TaskPriority {
-                reference: id.clone(),
-                priority: Some(priority),
-                expected_revision,
-            };
-            let view: TaskView = match send_request(&paths.socket_path, &req).await {
-                Ok(resp) => parse_ipc_data(resp)?,
-                Err(IpcClientError::Unavailable) => {
-                    ensure_local_tracker_offline(paths, "task priority")?;
-                    let _lock = acquire_offline_mutation_lock(paths)?;
-                    paths.ensure_dirs()?;
-                    let db = ProjectDb::open(&paths.db_path)?;
-                    let journal = Journal::new(db.clone())?;
-                    let tracker = LocalTracker::new(db)?;
-                    let task =
-                        tracker.set_priority_blocking(&id, Some(priority), expected_revision)?;
-                    let jrec = journal.get_task_blocking(tracker.tracker_id(), &task.id)?;
-                    TaskView::from_parts(false, task, jrec)
-                }
-                Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
-            };
+            let view = set_task_priority(paths, id, priority, expected_revision).await?;
 
             print_task_view(&view, json)
         }
 
         TaskAction::Cancel { id, reason, json } => {
-            let req = IpcRequest::TaskCancel {
-                reference: id,
-                reason,
-            };
-            let data = require_live_service(paths, &req).await?;
-            let view: TaskView = serde_json::from_value(data)?;
+            let view = cancel_task(paths, id, reason).await?;
+
             print_task_view(&view, json)
         }
 
@@ -986,16 +919,17 @@ async fn run_task_action(paths: &ProjectPaths, action: TaskAction) -> Result<()>
             expected_revision,
             json,
         } => {
-            let req = IpcRequest::TaskRetry {
-                reference: id,
+            let view = retry_task(
+                paths,
+                id,
                 changes,
                 add_turns,
                 add_seconds,
                 add_tokens,
                 expected_revision,
-            };
-            let data = require_live_service(paths, &req).await?;
-            let view: TaskView = serde_json::from_value(data)?;
+            )
+            .await?;
+
             print_task_view(&view, json)
         }
 
@@ -1294,6 +1228,144 @@ async fn run_task_action(paths: &ProjectPaths, action: TaskAction) -> Result<()>
     }
 }
 
+async fn add_task(
+    paths: &ProjectPaths,
+    input: CreateTaskInput,
+    mode: Option<ExecutionMode>,
+    owner: Option<TaskOwner>,
+    parent: Option<String>,
+    workspace_key: Option<String>,
+) -> Result<TaskAddView> {
+    let req = IpcRequest::TaskAdd {
+        input: input.clone(),
+        mode,
+        owner,
+        parent: parent.clone(),
+        workspace_key: workspace_key.clone(),
+    };
+    let view: TaskAddView = match send_request(&paths.socket_path, &req).await {
+        Ok(resp) => parse_ipc_data(resp)?,
+        Err(IpcClientError::Unavailable) => {
+            ensure_local_tracker_offline(paths, "task add")?;
+            // Offline mutation: acquire the project lock and run the exact same SQLite transaction.
+            let _lock = acquire_offline_mutation_lock(paths)?;
+            paths.ensure_dirs()?;
+            let db = ProjectDb::open(&paths.db_path)?;
+            let journal = Journal::new(db.clone())?;
+            let tracker = LocalTracker::new(db)?;
+            let parent_id = match parent {
+                Some(ref pref) => Some(tracker.resolve_task_id_blocking(pref)?),
+                None => None,
+            };
+            let outcome = tracker.add_task_blocking(input)?;
+            if mode.is_some() || owner.is_some() || parent_id.is_some() || workspace_key.is_some() {
+                let meta = journal.get_service_meta_blocking().unwrap_or_default();
+                let resolved = resolve_effective_mode(mode, meta.project_mode, meta.global_mode);
+                journal.initialize_task_interaction_blocking(
+                    tracker.tracker_id(),
+                    &outcome.task.id,
+                    mode,
+                    resolved.mode,
+                    owner.unwrap_or_default(),
+                    parent_id,
+                    workspace_key,
+                    Utc::now(),
+                )?;
+            }
+            TaskAddView {
+                service_running: false,
+                replayed: outcome.replayed,
+                task: outcome.task,
+            }
+        }
+        Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
+    };
+    Ok(view)
+}
+
+async fn list_tasks(paths: &ProjectPaths, state: Option<TrackerState>) -> Result<TaskListView> {
+    let req = IpcRequest::TaskList { state };
+    let view: TaskListView = match send_request(&paths.socket_path, &req).await {
+        Ok(resp) => parse_ipc_data(resp)?,
+        Err(IpcClientError::Unavailable) => read_task_list_offline(paths, state)?,
+        Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
+    };
+    Ok(view)
+}
+
+async fn show_task(paths: &ProjectPaths, id: String) -> Result<TaskView> {
+    let req = IpcRequest::TaskShow {
+        reference: id.clone(),
+    };
+    let view: TaskView = match send_request(&paths.socket_path, &req).await {
+        Ok(resp) => parse_ipc_data(resp)?,
+        Err(IpcClientError::Unavailable) => read_task_show_offline(paths, &id)?,
+        Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
+    };
+    Ok(view)
+}
+
+async fn set_task_priority(
+    paths: &ProjectPaths,
+    id: String,
+    priority: u8,
+    expected_revision: Option<u64>,
+) -> Result<TaskView> {
+    let req = IpcRequest::TaskPriority {
+        reference: id.clone(),
+        priority: Some(priority),
+        expected_revision,
+    };
+    let view: TaskView = match send_request(&paths.socket_path, &req).await {
+        Ok(resp) => parse_ipc_data(resp)?,
+        Err(IpcClientError::Unavailable) => {
+            ensure_local_tracker_offline(paths, "task priority")?;
+            let _lock = acquire_offline_mutation_lock(paths)?;
+            paths.ensure_dirs()?;
+            let db = ProjectDb::open(&paths.db_path)?;
+            let journal = Journal::new(db.clone())?;
+            let tracker = LocalTracker::new(db)?;
+            let task = tracker.set_priority_blocking(&id, Some(priority), expected_revision)?;
+            let jrec = journal.get_task_blocking(tracker.tracker_id(), &task.id)?;
+            TaskView::from_parts(false, task, jrec)
+        }
+        Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
+    };
+    Ok(view)
+}
+
+async fn cancel_task(paths: &ProjectPaths, id: String, reason: String) -> Result<TaskView> {
+    let req = IpcRequest::TaskCancel {
+        reference: id,
+        reason,
+    };
+    let data = require_live_service(paths, &req).await?;
+    let view: TaskView = serde_json::from_value(data)?;
+    Ok(view)
+}
+
+async fn retry_task(
+    paths: &ProjectPaths,
+    id: String,
+    changes: Option<String>,
+    add_turns: Option<u32>,
+    add_seconds: Option<u64>,
+    add_tokens: Option<u64>,
+    expected_revision: Option<u64>,
+) -> Result<TaskView> {
+    let req = IpcRequest::TaskRetry {
+        reference: id,
+        changes,
+        add_turns,
+        add_seconds,
+        add_tokens,
+        expected_revision,
+    };
+    let data = require_live_service(paths, &req).await?;
+    let view: TaskView = serde_json::from_value(data)?;
+    Ok(view)
+}
+
 fn security_summary(report: &serde_json::Value) -> String {
     let levels = [
         "workspace",
@@ -1315,7 +1387,7 @@ fn security_summary(report: &serde_json::Value) -> String {
     format!("{levels} | {limitations}")
 }
 
-async fn run_status(paths: &ProjectPaths, json: bool) -> Result<()> {
+async fn read_status(paths: &ProjectPaths) -> Result<StatusView> {
     let mut view: StatusView = match send_request(&paths.socket_path, &IpcRequest::Status).await {
         Ok(resp) => parse_ipc_data(resp)?,
         Err(IpcClientError::Unavailable) => read_status_offline(paths)?,
@@ -1326,6 +1398,11 @@ async fn run_status(paths: &ProjectPaths, json: bool) -> Result<()> {
         service::read_security_snapshot(paths, &mut view);
     }
 
+    Ok(view)
+}
+
+async fn run_status(paths: &ProjectPaths, json: bool) -> Result<()> {
+    let view = read_status(paths).await?;
     if json {
         println!("{}", serde_json::to_string_pretty(&view)?);
     } else {
@@ -2251,31 +2328,8 @@ fn print_task_view(view: &TaskView, json: bool) -> Result<()> {
             if let Some(reason) = &j.cleanup_reason {
                 println!("  cleanup_reason: {reason}");
             }
-            let usage_display = views::format_usage_coverage(&j.usage);
-            println!(
-                "  usage: {} (coverage={} reset_anomaly={})",
-                usage_display,
-                j.usage.coverage_kind(),
-                j.usage.reset_anomaly_detected
-            );
-            if !view.provider_usage.is_empty() {
-                println!("  usage_by_provider:");
-                for entry in &view.provider_usage {
-                    let group = entry
-                        .quota_group
-                        .as_ref()
-                        .map_or_else(|| "-".to_owned(), ToString::to_string);
-                    println!(
-                        "    - {} (quota_group={}): {} (coverage={})",
-                        entry.provider, group, entry.usage.display, entry.usage.coverage
-                    );
-                }
-            }
-            if !view.budgets.is_empty() {
-                println!("  budgets:");
-                for ceiling in &view.budgets {
-                    println!("    - {}", format_budget_ceiling(ceiling));
-                }
+            for line in task_usage_lines(view) {
+                println!("{line}");
             }
             if let Some(review) = &view.review {
                 println!(
@@ -2307,14 +2361,58 @@ fn print_task_view(view: &TaskView, json: bool) -> Result<()> {
                 );
             }
         }
-        if !view.exhausted_limits.is_empty() {
-            println!("  exhausted_limits:");
-            for lim in &view.exhausted_limits {
-                println!("    - [{}] {}: {}", lim.enforcement, lim.kind, lim.reason);
-            }
+        for line in task_exhausted_limit_lines(view) {
+            println!("{line}");
         }
     }
     Ok(())
+}
+
+fn task_usage_lines(view: &TaskView) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(j) = &view.journal {
+        let usage_display = views::format_usage_coverage(&j.usage);
+        lines.push(format!(
+            "  usage: {} (coverage={} reset_anomaly={})",
+            usage_display,
+            j.usage.coverage_kind(),
+            j.usage.reset_anomaly_detected
+        ));
+        if !view.provider_usage.is_empty() {
+            lines.push("  usage_by_provider:".to_owned());
+            for entry in &view.provider_usage {
+                let group = entry
+                    .quota_group
+                    .as_ref()
+                    .map_or_else(|| "-".to_owned(), ToString::to_string);
+                lines.push(format!(
+                    "    - {} (quota_group={}): {} (coverage={})",
+                    entry.provider, group, entry.usage.display, entry.usage.coverage
+                ));
+            }
+        }
+        if !view.budgets.is_empty() {
+            lines.push("  budgets:".to_owned());
+            for ceiling in &view.budgets {
+                lines.push(format!("    - {}", format_budget_ceiling(ceiling)));
+            }
+        }
+    }
+    lines
+}
+
+fn task_exhausted_limit_lines(view: &TaskView) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !view.exhausted_limits.is_empty() {
+        lines.push("  exhausted_limits:".to_owned());
+        for lim in &view.exhausted_limits {
+            lines.push(format!(
+                "    - [{}] {}: {}",
+                lim.enforcement, lim.kind, lim.reason
+            ));
+        }
+    }
+    lines
 }
 
 fn format_provider_limits(limits: Option<&symphony_core::ProviderLimitSnapshot>) -> String {
