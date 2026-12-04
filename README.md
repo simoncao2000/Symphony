@@ -116,6 +116,27 @@ Runtime fallback waits for a confirmed teardown receipt from the prior worker be
 - Replay-safe usage rollups per task, provider, and `quota_group`, preserving `unknown` coverage (never coerced to `0`) and reporting mixed totals as `partial`.
 - Independently `[enforced]` ceilings (`max_concurrent_agents`, `max_task_turns`, `task_timeout_seconds`) distinct from `[advisory]` budgets and provider-reported limits.
 
+### Jira Cloud tracker (read-only, Phase 6B)
+
+Symphony also supports Jira Cloud as a read-only external task source (`tracker.kind: jira`, fixture-verified; live Jira Cloud verification remains open pending separate operator authorization). Keep credentials in environment variables and reference only the variable names in your workflow file (not the root [`WORKFLOW.md`](WORKFLOW.md)):
+
+```yaml
+tracker:
+  kind: jira
+  required_labels: [symphony]
+  base_url: https://your-site.atlassian.net # or https://api.atlassian.com/ex/jira/<cloudId>
+  project: ENG
+  # Optional additional JQL filter (at least one of `project` or `jql` is required):
+  # jql: "project = ENG AND issuetype = Task"
+  email_env: SYMPHONY_JIRA_EMAIL
+  api_token_env: SYMPHONY_JIRA_API_TOKEN
+  canceled_statuses:
+    - Canceled
+    - "Won't Do"
+```
+
+When `tracker.kind: jira` is active, Symphony discovers issues via `POST /rest/api/3/search/jql` and refreshes active issues via `POST /rest/api/3/issue/bulkfetch`. Local-only mutating commands (`task add`, `task priority`, `task done`, `task decompose`) refuse cleanly because Jira is read-only; `status`, `task list`, `task show`, and `logs` keep working from the journal. See [docs/SPEC.md](docs/SPEC.md#jira-cloud-read-only-tracker-phase-6b) for normalization and reconciliation details.
+
 ## Verification recipe
 
 [`fixtures/verify_cli_recipe.sh`](fixtures/verify_cli_recipe.sh) is the single executable CLI check. It builds a disposable Git repo and workflow, runs the real binary against the scripted Codex fixture (`crates/symphony-cli/tests/e_codex_stdio.py`) through `preflight`, `start`, `status --json`, `task add`, `task show --json`, `logs --json`, `task verify`, `task done`, and `stop`, then asserts no leaked processes. It uses no live provider.

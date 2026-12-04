@@ -73,20 +73,26 @@ pub enum WorkflowError {
 #[serde(rename_all = "lowercase")]
 pub enum TrackerKind {
     Local,
+    Jira,
 }
 
 impl fmt::Display for TrackerKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Local => f.write_str("local"),
+            Self::Jira => f.write_str("jira"),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrackerConfig {
     pub kind: TrackerKind,
     pub required_labels: Vec<String>,
+    /// Opaque adapter-specific configuration passed through to `symphony-trackers`.
+    /// `symphony-core` never parses adapter-specific schemas or eligibility rules.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub settings: BTreeMap<String, serde_json::Value>,
 }
 
 /// Unambiguous Git base reference: either a fully qualified ref (`refs/heads/...`,
@@ -280,7 +286,7 @@ impl HooksConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowConfig {
     pub tracker: TrackerConfig,
     pub workspace: WorkspaceConfig,
@@ -504,11 +510,12 @@ struct RawHooksConfig {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawTrackerConfig {
     kind: String,
     #[serde(default)]
     required_labels: Vec<String>,
+    #[serde(flatten)]
+    settings: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -571,13 +578,25 @@ struct RawVerificationConfig {
 fn validate_raw_config(raw: RawWorkflowConfig) -> Result<WorkflowConfig, WorkflowError> {
     let tracker_kind = match raw.tracker.kind.trim() {
         "local" => TrackerKind::Local,
+        "jira" => TrackerKind::Jira,
         other => {
             return Err(WorkflowError::InvalidField {
                 field: "tracker.kind".to_owned(),
-                reason: format!("unsupported tracker adapter `{other}`; Phase 1 supports `local`"),
+                reason: format!(
+                    "unsupported tracker adapter `{other}`; supported adapters are `local` and `jira`"
+                ),
             });
         }
     };
+
+    if tracker_kind == TrackerKind::Local
+        && let Some(unknown_key) = raw.tracker.settings.keys().next()
+    {
+        return Err(WorkflowError::InvalidField {
+            field: format!("tracker.{unknown_key}"),
+            reason: "unknown field for `local` tracker".to_owned(),
+        });
+    }
 
     let mut required_labels = Vec::with_capacity(raw.tracker.required_labels.len());
     for label in raw.tracker.required_labels {
@@ -792,6 +811,7 @@ fn validate_raw_config(raw: RawWorkflowConfig) -> Result<WorkflowConfig, Workflo
         tracker: TrackerConfig {
             kind: tracker_kind,
             required_labels,
+            settings: raw.tracker.settings,
         },
         workspace: WorkspaceConfig {
             root: PathBuf::from(root_raw),

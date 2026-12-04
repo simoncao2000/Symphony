@@ -152,6 +152,15 @@ fn permission_expansion(
         }
     }
 
+    if old.tracker.kind != new.tracker.kind {
+        reasons.push(format!(
+            "tracker.kind changed from `{}` to `{}`",
+            old.tracker.kind, new.tracker.kind
+        ));
+    } else if old.tracker.settings != new.tracker.settings {
+        reasons.push("tracker settings changed".to_owned());
+    }
+
     if old.workspace.root != new.workspace.root {
         reasons.push(format!(
             "workspace.root changed from `{}` to `{}`",

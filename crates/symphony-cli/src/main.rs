@@ -20,11 +20,12 @@ use serde::Serialize;
 use symphony_core::{
     Attempt, ExecutionMode, InteractionDecision, Issue, Journal, ModeChangeReceipt, ProjectDb,
     ProviderCapabilities, ProviderId, ServiceMetaRecord, SessionMessageOutcome, ShutdownReport,
-    SubtaskSpec, TaskCategory, TaskOwner, TaskRouteStatus, Tracker, TrackerState, Workflow,
-    resolve_effective_mode,
+    SubtaskSpec, TaskCategory, TaskId, TaskOwner, TaskRouteStatus, Tracker, TrackerId, TrackerKind,
+    TrackerState, Workflow, resolve_effective_mode,
 };
 use symphony_trackers::{
-    CreateTaskInput, LOCAL_TRACKER_ID, LocalTracker, LocalTrackerHook, phase1_tracker_kind,
+    CreateTaskInput, JIRA_TRACKER_ID, LOCAL_TRACKER_ID, LocalTracker, LocalTrackerHook,
+    validate_tracker_config,
 };
 
 use crate::ipc::{IpcClientError, IpcRequest, IpcResponse, send_request};
@@ -578,11 +579,12 @@ fn init_tracing() {
 
 fn run_preflight(workflow_path: PathBuf, json: bool) -> Result<()> {
     let workflow = Workflow::load(&workflow_path)?;
-    anyhow::ensure!(
-        workflow.config.tracker.kind == phase1_tracker_kind(),
-        "tracker kind `{}` is not supported by symphony-trackers",
-        workflow.config.tracker.kind
-    );
+    validate_tracker_config(&workflow.config.tracker).with_context(|| {
+        format!(
+            "invalid tracker configuration for kind `{}`",
+            workflow.config.tracker.kind
+        )
+    })?;
     let registry = adapters::production_registry();
     let default_provider = workflow.config.effective_default_provider();
     let mut providers = Vec::new();
@@ -815,6 +817,7 @@ async fn run_task_action(paths: &ProjectPaths, action: TaskAction) -> Result<()>
             let view: TaskAddView = match send_request(&paths.socket_path, &req).await {
                 Ok(resp) => parse_ipc_data(resp)?,
                 Err(IpcClientError::Unavailable) => {
+                    ensure_local_tracker_offline(paths, "task add")?;
                     // Offline mutation: acquire the project lock and run the exact same SQLite transaction.
                     let _lock = acquire_offline_mutation_lock(paths)?;
                     paths.ensure_dirs()?;
@@ -947,6 +950,7 @@ async fn run_task_action(paths: &ProjectPaths, action: TaskAction) -> Result<()>
             let view: TaskView = match send_request(&paths.socket_path, &req).await {
                 Ok(resp) => parse_ipc_data(resp)?,
                 Err(IpcClientError::Unavailable) => {
+                    ensure_local_tracker_offline(paths, "task priority")?;
                     let _lock = acquire_offline_mutation_lock(paths)?;
                     paths.ensure_dirs()?;
                     let db = ProjectDb::open(&paths.db_path)?;
@@ -1014,6 +1018,7 @@ async fn run_task_action(paths: &ProjectPaths, action: TaskAction) -> Result<()>
             let view: TaskView = match send_request(&paths.socket_path, &req).await {
                 Ok(resp) => parse_ipc_data(resp)?,
                 Err(IpcClientError::Unavailable) => {
+                    ensure_local_tracker_offline(paths, "task done")?;
                     // Offline closure of an already verified HumanReview task under project lock.
                     let _lock = acquire_offline_mutation_lock(paths)?;
                     paths.ensure_dirs()?;
@@ -1060,14 +1065,8 @@ async fn run_task_action(paths: &ProjectPaths, action: TaskAction) -> Result<()>
                     paths.ensure_dirs()?;
                     let db = ProjectDb::open(&paths.db_path)?;
                     let journal = Journal::new(db.clone())?;
-                    let tracker = LocalTracker::new(db)?;
-                    let task_id = tracker.resolve_task_id_blocking(&id)?;
-                    journal.set_task_mode_blocking(
-                        tracker.tracker_id(),
-                        &task_id,
-                        mode,
-                        Utc::now(),
-                    )?
+                    let (tracker_id, task_id) = resolve_offline_task_id(paths, &db, &journal, &id)?;
+                    journal.set_task_mode_blocking(&tracker_id, &task_id, mode, Utc::now())?
                 }
                 Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
             };
@@ -1100,15 +1099,14 @@ async fn run_task_action(paths: &ProjectPaths, action: TaskAction) -> Result<()>
                     paths.ensure_dirs()?;
                     let db = ProjectDb::open(&paths.db_path)?;
                     let journal = Journal::new(db.clone())?;
-                    let tracker = LocalTracker::new(db)?;
-                    let task_id = tracker.resolve_task_id_blocking(&id)?;
+                    let (tracker_id, task_id) = resolve_offline_task_id(paths, &db, &journal, &id)?;
                     let jrec = journal.set_task_owner_blocking(
-                        tracker.tracker_id(),
+                        &tracker_id,
                         &task_id,
                         owner,
                         Utc::now(),
                     )?;
-                    let task = tracker.get_task_blocking(task_id.as_str())?;
+                    let task = load_offline_task(paths, &db, &journal, &tracker_id, &task_id)?;
                     TaskView::from_parts(false, task, Some(jrec))
                 }
                 Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
@@ -1603,6 +1601,80 @@ fn parse_ipc_data<T: serde::de::DeserializeOwned>(resp: IpcResponse) -> Result<T
     serde_json::from_value(raw).context("failed to decode service response payload")
 }
 
+fn offline_tracker_kind(paths: &ProjectPaths) -> TrackerKind {
+    if let Some(state) = service::read_tracker_state(&paths.state_dir) {
+        return state.kind;
+    }
+    if let Ok(workflow) = Workflow::load(&paths.workflow_path) {
+        return workflow.config.tracker.kind;
+    }
+    TrackerKind::Local
+}
+
+fn offline_tracker_id(paths: &ProjectPaths) -> TrackerId {
+    if let Some(state) = service::read_tracker_state(&paths.state_dir)
+        && let Some(id) = TrackerId::new(state.tracker_id)
+    {
+        return id;
+    }
+    match offline_tracker_kind(paths) {
+        TrackerKind::Local => TrackerId::new(LOCAL_TRACKER_ID).expect("local"),
+        TrackerKind::Jira => TrackerId::new(JIRA_TRACKER_ID).expect("jira"),
+    }
+}
+
+fn ensure_local_tracker_offline(paths: &ProjectPaths, command: &str) -> Result<()> {
+    if offline_tracker_kind(paths) == TrackerKind::Jira {
+        bail!("`{command}` is only supported for the local tracker; the Jira tracker is read-only");
+    }
+    Ok(())
+}
+
+fn resolve_offline_task_id(
+    paths: &ProjectPaths,
+    db: &ProjectDb,
+    journal: &Journal,
+    reference: &str,
+) -> Result<(TrackerId, TaskId)> {
+    match offline_tracker_kind(paths) {
+        TrackerKind::Local => {
+            let tracker = LocalTracker::new(db.clone())?;
+            let task_id = tracker.resolve_task_id_blocking(reference)?;
+            Ok((tracker.tracker_id().clone(), task_id))
+        }
+        TrackerKind::Jira => {
+            let tracker_id = offline_tracker_id(paths);
+            let task_id = TaskId::new(reference.trim())
+                .ok_or_else(|| anyhow::anyhow!("invalid task id `{reference}`"))?;
+            if journal.get_task_blocking(&tracker_id, &task_id)?.is_none() {
+                bail!("task `{reference}` not found in runtime journal");
+            }
+            Ok((tracker_id, task_id))
+        }
+    }
+}
+
+fn load_offline_task(
+    paths: &ProjectPaths,
+    db: &ProjectDb,
+    journal: &Journal,
+    tracker_id: &TrackerId,
+    task_id: &TaskId,
+) -> Result<symphony_core::Task> {
+    match offline_tracker_kind(paths) {
+        TrackerKind::Local => {
+            let tracker = LocalTracker::from_read_only(db.clone());
+            Ok(tracker.get_task_blocking(task_id.as_str())?)
+        }
+        TrackerKind::Jira => {
+            let jrec = journal
+                .get_task_blocking(tracker_id, task_id)?
+                .ok_or_else(|| anyhow::anyhow!("task `{task_id}` not found in runtime journal"))?;
+            Ok(service::synthesize_task_from_journal(&jrec))
+        }
+    }
+}
+
 fn read_task_list_offline(
     paths: &ProjectPaths,
     state_filter: Option<TrackerState>,
@@ -1615,23 +1687,41 @@ fn read_task_list_offline(
         });
     }
     let db = ProjectDb::open_read_only(&paths.db_path)?;
-    let tracker = LocalTracker::from_read_only(db.clone());
-    let journal = Journal::from_read_only(db);
-    let tasks = match state_filter {
-        Some(st) => tracker.by_states_blocking(&[st])?,
-        None => tracker.list_all_blocking()?,
+    let journal = Journal::from_read_only(db.clone());
+    let views = match offline_tracker_kind(paths) {
+        TrackerKind::Local => {
+            let tracker = LocalTracker::from_read_only(db);
+            let tasks = match state_filter {
+                Some(st) => tracker.by_states_blocking(&[st])?,
+                None => tracker.list_all_blocking()?,
+            };
+            let jrows = journal
+                .list_tasks_blocking(tracker.tracker_id())
+                .unwrap_or_default();
+            let jmap: HashMap<_, _> = jrows.into_iter().map(|r| (r.task_id.clone(), r)).collect();
+            tasks
+                .into_iter()
+                .map(|task| {
+                    let jrec = jmap.get(&task.id).cloned();
+                    TaskView::from_parts(false, task, jrec)
+                })
+                .collect()
+        }
+        TrackerKind::Jira => {
+            let tracker_id = offline_tracker_id(paths);
+            let jrows = journal.list_tasks_blocking(&tracker_id).unwrap_or_default();
+            jrows
+                .into_iter()
+                .filter_map(|jrec| {
+                    let task = service::synthesize_task_from_journal(&jrec);
+                    if state_filter.is_some_and(|st| task.state != st) {
+                        return None;
+                    }
+                    Some(TaskView::from_parts(false, task, Some(jrec)))
+                })
+                .collect()
+        }
     };
-    let jrows = journal
-        .list_tasks_blocking(tracker.tracker_id())
-        .unwrap_or_default();
-    let jmap: HashMap<_, _> = jrows.into_iter().map(|r| (r.task_id.clone(), r)).collect();
-    let views = tasks
-        .into_iter()
-        .map(|task| {
-            let jrec = jmap.get(&task.id).cloned();
-            TaskView::from_parts(false, task, jrec)
-        })
-        .collect();
     Ok(TaskListView {
         service_running: false,
         snapshot_mode: SNAPSHOT_MODE_OFFLINE.to_owned(),
@@ -1644,29 +1734,46 @@ fn read_task_show_offline(paths: &ProjectPaths, reference: &str) -> Result<TaskV
         bail!("task `{reference}` not found (no project database initialized)");
     }
     let db = ProjectDb::open_read_only(&paths.db_path)?;
-    let tracker = LocalTracker::from_read_only(db.clone());
-    let journal = Journal::from_read_only(db);
-    let task = tracker.get_task_blocking(reference)?;
-    let jrec = journal
-        .get_task_blocking(tracker.tracker_id(), &task.id)
-        .ok()
-        .flatten();
+    let journal = Journal::from_read_only(db.clone());
+    let (tracker_id, task, jrec) = match offline_tracker_kind(paths) {
+        TrackerKind::Local => {
+            let tracker = LocalTracker::from_read_only(db);
+            let task = tracker.get_task_blocking(reference)?;
+            let jrec = journal
+                .get_task_blocking(tracker.tracker_id(), &task.id)
+                .ok()
+                .flatten();
+            (tracker.tracker_id().clone(), task, jrec)
+        }
+        TrackerKind::Jira => {
+            let tracker_id = offline_tracker_id(paths);
+            let task_id = TaskId::new(reference.trim())
+                .ok_or_else(|| anyhow::anyhow!("invalid task id `{reference}`"))?;
+            let jrec = journal
+                .get_task_blocking(&tracker_id, &task_id)?
+                .ok_or_else(|| {
+                    anyhow::anyhow!("task `{reference}` not found in runtime journal")
+                })?;
+            let task = service::synthesize_task_from_journal(&jrec);
+            (tracker_id, task, Some(jrec))
+        }
+    };
     let route = if jrec.is_none() {
         journal
-            .get_route_status_blocking(tracker.tracker_id(), &task.id)
+            .get_route_status_blocking(&tracker_id, &task.id)
             .ok()
             .flatten()
     } else {
         None
     };
     let provider_usage = journal
-        .task_provider_usage_blocking(tracker.tracker_id(), &task.id)
+        .task_provider_usage_blocking(&tracker_id, &task.id)
         .unwrap_or_default();
     let fallback_decisions = journal
         .list_fallback_decisions_for_task_blocking(&task.id)
         .unwrap_or_default();
     let failed_providers = journal
-        .fallback_summaries_blocking(tracker.tracker_id(), Some(&task.id))
+        .fallback_summaries_blocking(&tracker_id, Some(&task.id))
         .unwrap_or_default()
         .into_iter()
         .next()
@@ -1706,40 +1813,64 @@ fn read_status_offline(paths: &ProjectPaths) -> Result<StatusView> {
         return Ok(status);
     }
     let db = ProjectDb::open_read_only(&paths.db_path)?;
-    let tracker = LocalTracker::from_read_only(db.clone());
-    let journal = Journal::from_read_only(db);
-    let tasks = tracker.list_all_blocking().unwrap_or_default();
-    let jrows = journal
-        .list_tasks_blocking(tracker.tracker_id())
-        .unwrap_or_default();
-    let jmap: HashMap<_, _> = jrows.into_iter().map(|r| (r.task_id.clone(), r)).collect();
-    let mut routes: HashMap<_, _> = journal
-        .list_route_statuses_blocking(tracker.tracker_id())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|status| (status.task_id.clone(), status))
-        .collect();
-    let views: Vec<TaskView> = tasks
-        .into_iter()
-        .map(|task| {
-            let jrec = jmap.get(&task.id).cloned();
-            let route = routes.remove(&task.id);
-            TaskView::from_parts(false, task, jrec).with_route_status(route)
-        })
-        .collect();
+    let journal = Journal::from_read_only(db.clone());
+    let (tracker_id, views): (TrackerId, Vec<TaskView>) = match offline_tracker_kind(paths) {
+        TrackerKind::Local => {
+            let tracker = LocalTracker::from_read_only(db);
+            let tasks = tracker.list_all_blocking().unwrap_or_default();
+            let jrows = journal
+                .list_tasks_blocking(tracker.tracker_id())
+                .unwrap_or_default();
+            let jmap: HashMap<_, _> = jrows.into_iter().map(|r| (r.task_id.clone(), r)).collect();
+            let mut routes: HashMap<_, _> = journal
+                .list_route_statuses_blocking(tracker.tracker_id())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|status| (status.task_id.clone(), status))
+                .collect();
+            let views = tasks
+                .into_iter()
+                .map(|task| {
+                    let jrec = jmap.get(&task.id).cloned();
+                    let route = routes.remove(&task.id);
+                    TaskView::from_parts(false, task, jrec).with_route_status(route)
+                })
+                .collect();
+            (tracker.tracker_id().clone(), views)
+        }
+        TrackerKind::Jira => {
+            let tracker_id = offline_tracker_id(paths);
+            let jrows = journal.list_tasks_blocking(&tracker_id).unwrap_or_default();
+            let mut routes: HashMap<_, _> = journal
+                .list_route_statuses_blocking(&tracker_id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|status| (status.task_id.clone(), status))
+                .collect();
+            let views = jrows
+                .into_iter()
+                .map(|jrec| {
+                    let task = service::synthesize_task_from_journal(&jrec);
+                    let route = routes.remove(&task.id);
+                    TaskView::from_parts(false, task, Some(jrec)).with_route_status(route)
+                })
+                .collect();
+            (tracker_id, views)
+        }
+    };
     let meta = journal.get_service_meta_blocking().unwrap_or_default();
     let provider_statuses = journal
         .list_provider_statuses_blocking()
         .unwrap_or_default();
     let now = Utc::now();
     let usage_report = journal
-        .usage_report_blocking(tracker.tracker_id(), now)
+        .usage_report_blocking(&tracker_id, now)
         .unwrap_or_default();
     let active_cooldowns = journal
         .list_active_quota_cooldowns_blocking(now)
         .unwrap_or_default();
     let fallback_decisions = journal
-        .fallback_summaries_blocking(tracker.tracker_id(), None)
+        .fallback_summaries_blocking(&tracker_id, None)
         .unwrap_or_default();
     let workflow = load_matching_offline_workflow(paths, meta.workflow_digest.as_deref());
     let mut status = build_offline_status_view(
@@ -1777,12 +1908,28 @@ fn read_logs_offline(paths: &ProjectPaths, reference: &str, limit: usize) -> Res
         bail!("task `{reference}` not found (no project database initialized)");
     }
     let db = ProjectDb::open_read_only(&paths.db_path)?;
-    let tracker = LocalTracker::from_read_only(db.clone());
-    let journal = Journal::from_read_only(db);
-    let task = tracker.get_task_blocking(reference)?;
-    let tracker_id = symphony_core::TrackerId::new(LOCAL_TRACKER_ID).expect("local");
+    let journal = Journal::from_read_only(db.clone());
+    let (tracker_id, task_id, identifier) = match offline_tracker_kind(paths) {
+        TrackerKind::Local => {
+            let tracker = LocalTracker::from_read_only(db);
+            let task = tracker.get_task_blocking(reference)?;
+            (tracker.tracker_id().clone(), task.id, task.identifier)
+        }
+        TrackerKind::Jira => {
+            let tracker_id = offline_tracker_id(paths);
+            let task_id = TaskId::new(reference.trim())
+                .ok_or_else(|| anyhow::anyhow!("invalid task id `{reference}`"))?;
+            let _ = journal
+                .get_task_blocking(&tracker_id, &task_id)?
+                .ok_or_else(|| {
+                    anyhow::anyhow!("task `{reference}` not found in runtime journal")
+                })?;
+            let identifier = task_id.as_str().to_owned();
+            (tracker_id, task_id, identifier)
+        }
+    };
     let mut events = journal
-        .list_events_blocking(&tracker_id, &task.id, limit)
+        .list_events_blocking(&tracker_id, &task_id, limit)
         .unwrap_or_default();
     for ev in &mut events {
         ev.message = logging::redact_secrets(&ev.message);
@@ -1790,8 +1937,8 @@ fn read_logs_offline(paths: &ProjectPaths, reference: &str, limit: usize) -> Res
     Ok(LogsView {
         service_running: false,
         snapshot_mode: SNAPSHOT_MODE_OFFLINE.to_owned(),
-        task_id: task.id.as_str().to_owned(),
-        identifier: task.identifier,
+        task_id: task_id.as_str().to_owned(),
+        identifier,
         events,
     })
 }
@@ -1872,6 +2019,7 @@ fn decompose_offline(
     parent_reference: &str,
     specs: Vec<SubtaskSpec>,
 ) -> Result<DecomposeView> {
+    ensure_local_tracker_offline(paths, "task decompose")?;
     let _lock = acquire_offline_mutation_lock(paths)?;
     paths.ensure_dirs()?;
     let db = ProjectDb::open(&paths.db_path)?;
@@ -1923,10 +2071,9 @@ fn resolve_interaction_offline(
     paths.ensure_dirs()?;
     let db = ProjectDb::open(&paths.db_path)?;
     let journal = Journal::new(db.clone())?;
-    let tracker = LocalTracker::new(db)?;
-    let task_id = tracker.resolve_task_id_blocking(reference)?;
+    let (tracker_id, task_id) = resolve_offline_task_id(paths, &db, &journal, reference)?;
     let (jrec, _request) = journal.resolve_interaction_request_blocking(
-        tracker.tracker_id(),
+        &tracker_id,
         &task_id,
         &request_id,
         revision,
@@ -1934,7 +2081,7 @@ fn resolve_interaction_offline(
         note,
         Utc::now(),
     )?;
-    let task = tracker.get_task_blocking(task_id.as_str())?;
+    let task = load_offline_task(paths, &db, &journal, &tracker_id, &task_id)?;
     Ok(TaskView::from_parts(false, task, Some(jrec)))
 }
 
@@ -1943,10 +2090,8 @@ fn learn_hint_offline(paths: &ProjectPaths, reference: &str) -> Result<LearnHint
     paths.ensure_dirs()?;
     let db = ProjectDb::open(&paths.db_path)?;
     let journal = Journal::new(db.clone())?;
-    let tracker = LocalTracker::new(db)?;
-    let task_id = tracker.resolve_task_id_blocking(reference)?;
-    let (jrec, hint) =
-        journal.reveal_learn_hint_blocking(tracker.tracker_id(), &task_id, Utc::now())?;
+    let (tracker_id, task_id) = resolve_offline_task_id(paths, &db, &journal, reference)?;
+    let (jrec, hint) = journal.reveal_learn_hint_blocking(&tracker_id, &task_id, Utc::now())?;
     let (hints_revealed, hints_total) = jrec
         .learn_state
         .as_ref()
@@ -1970,16 +2115,10 @@ fn learn_submit_offline(
     paths.ensure_dirs()?;
     let db = ProjectDb::open(&paths.db_path)?;
     let journal = Journal::new(db.clone())?;
-    let tracker = LocalTracker::new(db)?;
-    let task_id = tracker.resolve_task_id_blocking(reference)?;
-    let jrec = journal.submit_learn_attempt_blocking(
-        tracker.tracker_id(),
-        &task_id,
-        None,
-        notes,
-        Utc::now(),
-    )?;
-    let task = tracker.get_task_blocking(task_id.as_str())?;
+    let (tracker_id, task_id) = resolve_offline_task_id(paths, &db, &journal, reference)?;
+    let jrec =
+        journal.submit_learn_attempt_blocking(&tracker_id, &task_id, None, notes, Utc::now())?;
+    let task = load_offline_task(paths, &db, &journal, &tracker_id, &task_id)?;
     Ok(TaskView::from_parts(false, task, Some(jrec)))
 }
 

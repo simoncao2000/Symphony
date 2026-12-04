@@ -17,7 +17,6 @@ use symphony_core::{
     receipt_path_for_generation, run_supervised_hook, trusted_minimal_env,
     write_teardown_receipt_durable,
 };
-use symphony_trackers::LocalTracker;
 use tokio::sync::mpsc;
 
 use crate::adapters::RegistryRoutePrecheck;
@@ -42,7 +41,7 @@ pub struct AutonomousWorker {
     locks_dir: PathBuf,
     receipts_dir: PathBuf,
     evidence_dir: PathBuf,
-    tracker: Arc<LocalTracker>,
+    tracker: Arc<dyn Tracker>,
     journal: Journal,
     logger: Arc<RotatingLogWriter>,
     adapters: RegistryRoutePrecheck,
@@ -58,7 +57,7 @@ impl AutonomousWorker {
         locks_dir: PathBuf,
         receipts_dir: PathBuf,
         evidence_dir: PathBuf,
-        tracker: Arc<LocalTracker>,
+        tracker: Arc<dyn Tracker>,
         journal: Journal,
         logger: Arc<RotatingLogWriter>,
         adapters: RegistryRoutePrecheck,
