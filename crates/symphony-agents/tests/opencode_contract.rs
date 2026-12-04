@@ -244,6 +244,31 @@ async fn opencode_strict_mode_admits_only_via_canary_and_refuses_network_open_pr
         .await
         .expect("strict mode must admit production OpenCodeAgent Seatbelt wrapper (read-only)");
 
+    let read_open = WeakProfileAgent {
+        inner: OpenCodeAgent::from_provider_config(config.clone()).expect("build agent"),
+        weak_mode: "read-open",
+    };
+    let error = verify_native_sandbox(&read_open, &policy, None, false)
+        .await
+        .expect_err("strict mode must refuse unrestricted shell reads");
+    assert!(
+        matches!(error, AgentError::PermissionDenied { ref message } if message.contains("outside-worktree read denial")),
+        "{error}"
+    );
+
+    // The former `(allow default)` profile let LaunchServices start apps outside Seatbelt.
+    let launch_open = WeakProfileAgent {
+        inner: OpenCodeAgent::from_provider_config(config.clone()).expect("build agent"),
+        weak_mode: "launch-open",
+    };
+    let error = verify_native_sandbox(&launch_open, &policy, None, false)
+        .await
+        .expect_err("strict mode must refuse a profile that permits LaunchServices");
+    assert!(
+        matches!(error, AgentError::PermissionDenied { ref message } if message.contains("detached launch isolation")),
+        "{error}"
+    );
+
     // 2. A network-open profile MUST be refused by Symphony's canary.
     let net_open = WeakProfileAgent {
         inner: OpenCodeAgent::from_provider_config(config.clone()).expect("build agent"),
@@ -343,6 +368,88 @@ fn opencode_factory_rejects_forbidden_flags_subcommands_and_wrong_policy() {
 
 /// Zero-turn host verification against the locally installed `opencode` binary.
 ///
+#[cfg(target_os = "macos")]
+#[test]
+fn worker_git_can_read_linked_worktree_head() {
+    use contract::AdapterContractDriver;
+    use std::time::Duration;
+    let driver = OpenCodeContractDriver;
+    let env =
+        contract::ContractFixtureEnv::create(driver.authorized_execution(), Duration::from_secs(3));
+    let agent = driver.build_agent(contract::ContractScenario::Happy, &env);
+    // Probe through the non-canonical alias (`/var` vs `/private/var`) as well.
+    let registered = &env.context.worktree_path;
+    let alias = match registered.strip_prefix("/private") {
+        Ok(rest) => Path::new("/").join(rest),
+        Err(_) => Path::new("/private").join(registered.strip_prefix("/").unwrap()),
+    };
+    assert!(
+        alias != *registered && alias.exists(),
+        "{}",
+        alias.display()
+    );
+    for worktree in [registered, &alias] {
+        assert_worker_git_reads_head(&*agent, &env, worktree);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn assert_worker_git_reads_head(
+    agent: &dyn Agent,
+    env: &contract::ContractFixtureEnv,
+    worktree: &Path,
+) {
+    let scratch = tempdir().unwrap();
+    let mut cmd = agent
+        .sandbox_probe_command(SandboxProbe {
+            worktree,
+            scratch: scratch.path(),
+            read_only: true,
+        })
+        .unwrap();
+    let result = cmd
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", scratch.path())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .current_dir(&env.context.worktree_path)
+        .args(["/usr/bin/git", "rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&result.stdout).trim(),
+        env.worktree_record.base_commit
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn open_refuses_when_registered_worktree_cannot_host_canary() {
+    use contract::AdapterContractDriver;
+    use std::{os::unix::fs::PermissionsExt, time::Duration};
+
+    let driver = OpenCodeContractDriver;
+    let env =
+        contract::ContractFixtureEnv::create(driver.authorized_execution(), Duration::from_secs(3));
+    let agent = driver.build_agent(contract::ContractScenario::Happy, &env);
+    let path = &env.context.worktree_path;
+    let original = fs::metadata(path).unwrap().permissions();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
+    let mut context = env.context.clone();
+    context.read_only = true;
+    let result = agent.open(context).await;
+    fs::set_permissions(path, original).unwrap();
+    assert!(
+        matches!(result, Err(AgentError::PermissionDenied {ref message}) if message.contains("could not verify"))
+    );
+}
+
 /// Runs Symphony's native sandbox canary (both read-write and read-only) through the
 /// production `OpenCodeAgent` Seatbelt wrapper, then runs zero-turn `discover()`
 /// (`debug config --standalone` + `opencode acp` `initialize`/`session/new`/

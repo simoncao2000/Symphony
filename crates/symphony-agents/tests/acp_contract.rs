@@ -221,6 +221,7 @@ async fn antigravity_acp_strict_mode_refuses_unproven_native_sandbox() {
 
     let probe_err = agent
         .sandbox_probe_command(SandboxProbe {
+            scratch: Path::new("/tmp"),
             worktree: Path::new("/tmp"),
             read_only: false,
         })

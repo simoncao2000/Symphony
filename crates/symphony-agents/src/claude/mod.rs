@@ -122,6 +122,9 @@ impl ClaudeAgent {
         let deny_write = record
             .map(|record| vec![record.git_common_dir.as_path()])
             .unwrap_or_default();
+        let worker_tmp = scratch.path().join("worker-tmp");
+        fs::create_dir(&worker_tmp)
+            .map_err(|_| transient("could not create Claude Code worker temp directory"))?;
         let settings_path = scratch.path().join("settings.json");
         let settings = json!({
             "disableAllHooks": true,
@@ -148,7 +151,7 @@ impl ClaudeAgent {
             .env_clear()
             .envs(trusted_minimal_env(Some(Path::new(&home)), None))
             .env("USER", user)
-            .env("CLAUDE_CODE_TMPDIR", cwd)
+            .env("CLAUDE_CODE_TMPDIR", worker_tmp)
             .env("DISABLE_TELEMETRY", "1")
             .env("DISABLE_AUTOUPDATER", "1")
             .args([

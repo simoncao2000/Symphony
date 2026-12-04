@@ -115,6 +115,7 @@ async fn claude_contract() {
     ));
     assert!(matches!(
         agent.sandbox_probe_command(SandboxProbe {
+            scratch: &env.root_dir,
             worktree: &env.context.worktree_path,
             read_only: false
         }),
