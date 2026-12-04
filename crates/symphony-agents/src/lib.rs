@@ -2,8 +2,13 @@
 
 //! Agent adapters for Symphony.
 
+pub mod acp;
 pub mod codex;
 
+pub use acp::{
+    ANTIGRAVITY_ACP_PROVIDER_ID, AntigravityAcpAgent, AntigravityAcpAgentFactory,
+    antigravity_acp_capabilities, antigravity_acp_provider_id,
+};
 pub use codex::{CodexAgent, CodexAgentFactory};
 pub use symphony_core::policy::{
     AccountClass, AccountObservation, ApprovalPolicy, AuthorizationError, AuthorizedExecution,

@@ -23,7 +23,7 @@ cargo build --release -p symphony-cli   # optional: target/release/symphony
 target/debug/symphony --help
 ```
 
-Workspace crates: `symphony-core` (contracts, scheduler, journal, worktrees, supervision), `symphony-trackers` (local tracker), `symphony-agents` (Codex App Server adapter), `symphony-cli` (binary `symphony`). All forbid `unsafe` code.
+Workspace crates: `symphony-core` (contracts, scheduler, journal, worktrees, supervision), `symphony-trackers` (local tracker), `symphony-agents` (Codex App Server and Antigravity ACP adapters), `symphony-cli` (binary `symphony`). All forbid `unsafe` code.
 
 ## Usage
 
@@ -110,7 +110,7 @@ Core stays independent of concrete adapters; `symphony-cli` composes them by sta
 
 For a non-Codex agent, implement `Agent::native_security` to declare the native approval mapping and isolation capability. Implement `Agent::sandbox_probe_command` to supply the native command prefix with the session's security settings. Symphony appends the canary argv. Preserve the canary's stdout and wait for its exit. Symphony requires evidence of outside-worktree write denial and network denial from both the tool and its spawned subprocess. The CLI reports the missing guarantee when a probe fails. Unknown isolation blocks dispatch even when approval is set to `never`.
 
-Register the factory in `production_registry` in [`crates/symphony-cli/src/adapters.rs`](crates/symphony-cli/src/adapters.rs). Add an integration test under `crates/symphony-agents/tests`. Include [`support/contract.rs`](crates/symphony-agents/tests/support/contract.rs), implement `AdapterContractDriver` with your scripted executable, and call `run_adapter_contract_suite`. Exercise supported capabilities and provide explicit reasons for unsupported or unknown ones. The contract requires a real native probe for non-Codex drivers. A scripted provider cannot establish confinement for an installed provider CLI. Run the Codex example with `cargo test -p symphony-agents --test codex_contract`. Run routing and CLI reporting with `cargo test -p symphony-cli --test phase4_routing_exit_check`. Live provider checks require separate authorization.
+Register the factory in `production_registry` in [`crates/symphony-cli/src/adapters.rs`](crates/symphony-cli/src/adapters.rs) (currently `codex` and `antigravity-acp`). Add an integration test under `crates/symphony-agents/tests`. Include [`support/contract.rs`](crates/symphony-agents/tests/support/contract.rs), implement `AdapterContractDriver` with your scripted executable, and call `run_adapter_contract_suite`. Exercise supported capabilities and provide explicit reasons for unsupported or unknown ones. The contract requires a real native probe for non-Codex drivers. A scripted provider cannot establish confinement for an installed provider CLI. Run the Codex example with `cargo test -p symphony-agents --test codex_contract` and the Antigravity ACP example with `cargo test -p symphony-agents --test acp_contract`. Note that strict mode currently refuses `antigravity-acp` on this host because `agy` 1.5.23 exposes `--sandbox` only for agent tool turns and provides no standalone sandbox command to run Symphony's confinement canary without a model turn. Run routing and CLI reporting with `cargo test -p symphony-cli --test phase4_routing_exit_check`. Live provider checks require separate authorization.
 
 ## macOS platform and confinement limits
 

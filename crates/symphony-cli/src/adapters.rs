@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::DateTime;
-use symphony_agents::codex::CodexAgentFactory;
+use symphony_agents::{AntigravityAcpAgentFactory, CodexAgentFactory};
 use symphony_core::{
     AdapterBuildContext, AdapterRegistry, AgentError, AuthorizationError, BoxFuture, ExecutionMode,
     ProviderConfig, ProviderId, RouteCheckOutcome, RouteIneligibleKind, RoutePrecheck,
@@ -18,6 +18,9 @@ pub fn production_registry() -> AdapterRegistry {
     registry
         .register(Arc::new(CodexAgentFactory))
         .expect("Codex is registered once");
+    registry
+        .register(Arc::new(AntigravityAcpAgentFactory))
+        .expect("Antigravity ACP is registered once");
     registry
 }
 
