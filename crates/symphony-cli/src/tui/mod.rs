@@ -1,0 +1,290 @@
+use std::io::{self, IsTerminal};
+use std::time::Duration;
+
+use anyhow::{Result, ensure};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::{Terminal, backend::Backend};
+use symphony_core::TaskId;
+use symphony_trackers::CreateTaskInput;
+
+use crate::project::ProjectPaths;
+use crate::views::{StatusView, TaskView};
+use crate::{
+    add_task, cancel_task, list_tasks, read_status, retry_task, set_task_priority, show_task,
+};
+
+mod render;
+#[cfg(test)]
+mod tests;
+
+const REFRESH_INTERVAL: Duration = Duration::from_millis(1500);
+const IPC_DEADLINE: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct App {
+    status: Option<StatusView>,
+    tasks: Vec<TaskView>,
+    selected_id: Option<TaskId>,
+    detail: Option<TaskView>,
+    detail_scroll: u16,
+    dialog: Dialog,
+    notice: String,
+    refresh_error: Option<String>,
+}
+
+#[derive(Default)]
+enum Dialog {
+    #[default]
+    None,
+    Create {
+        title: String,
+        description: String,
+        editing_description: bool,
+    },
+    Cancel {
+        id: TaskId,
+        identifier: String,
+    },
+}
+
+impl App {
+    fn selected(&self) -> Option<&TaskView> {
+        self.selected_id
+            .as_ref()
+            .and_then(|id| self.tasks.iter().find(|task| task.task.id == *id))
+    }
+
+    fn select(&mut self, id: Option<TaskId>) {
+        if self.selected_id != id {
+            self.selected_id = id;
+            self.detail_scroll = 0;
+            self.detail = None;
+        }
+    }
+
+    fn move_selection(&mut self, offset: isize) {
+        if let Some(index) = self
+            .tasks
+            .iter()
+            .position(|task| Some(&task.task.id) == self.selected_id.as_ref())
+        {
+            let next = index
+                .saturating_add_signed(offset)
+                .min(self.tasks.len() - 1);
+            self.select(Some(self.tasks[next].task.id.clone()));
+        }
+    }
+
+    async fn refresh(&mut self, paths: &ProjectPaths) -> Result<()> {
+        let (status, list) = tokio::try_join!(read_status(paths), list_tasks(paths, None))?;
+        self.status = Some(status);
+        self.tasks = list.tasks;
+        if self.selected().is_none() {
+            self.select(self.tasks.first().map(|task| task.task.id.clone()));
+        }
+        self.detail = match &self.selected_id {
+            Some(id) => Some(show_task(paths, id.to_string()).await?),
+            None => None,
+        };
+        Ok(())
+    }
+
+    async fn handle_key(&mut self, paths: &ProjectPaths, key: KeyEvent) {
+        match &mut self.dialog {
+            Dialog::Create {
+                title,
+                description,
+                editing_description,
+            } => match key.code {
+                KeyCode::Esc => self.dialog = Dialog::None,
+                KeyCode::Tab | KeyCode::BackTab => *editing_description = !*editing_description,
+                KeyCode::F(2) => {
+                    let result = create(paths, title.clone(), description.clone()).await;
+                    if result.is_ok() {
+                        self.dialog = Dialog::None;
+                    }
+                    self.report(result, "Task created");
+                }
+                KeyCode::Enter if *editing_description => description.push('\n'),
+                KeyCode::Enter => *editing_description = true,
+                KeyCode::Backspace => {
+                    let field = if *editing_description {
+                        description
+                    } else {
+                        title
+                    };
+                    field.pop();
+                }
+                KeyCode::Char(character)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && !character.is_control() =>
+                {
+                    let field = if *editing_description {
+                        description
+                    } else {
+                        title
+                    };
+                    field.push(character);
+                }
+                _ => {}
+            },
+            Dialog::Cancel { id, .. } => match key.code {
+                KeyCode::Char('y') => {
+                    let id = id.clone();
+                    self.dialog = Dialog::None;
+                    self.report(cancel(paths, id).await, "Task canceled");
+                }
+                KeyCode::Esc | KeyCode::Char('n') => self.dialog = Dialog::None,
+                _ => {}
+            },
+            Dialog::None => match key.code {
+                KeyCode::Up => self.move_selection(-1),
+                KeyCode::Down => self.move_selection(1),
+                KeyCode::PageUp => self.detail_scroll = self.detail_scroll.saturating_sub(5),
+                KeyCode::PageDown => self.detail_scroll = self.detail_scroll.saturating_add(5),
+                KeyCode::Char('a') => {
+                    self.dialog = Dialog::Create {
+                        title: String::new(),
+                        description: String::new(),
+                        editing_description: false,
+                    };
+                }
+                KeyCode::Char('c') => {
+                    if let Some(task) = self.selected() {
+                        self.dialog = Dialog::Cancel {
+                            id: task.task.id.clone(),
+                            identifier: task.task.identifier.clone(),
+                        };
+                    }
+                }
+                KeyCode::Char(character @ '1'..='4') => {
+                    if let Some(task) = self.selected() {
+                        let priority = character as u8 - b'0';
+                        let result = prioritize(paths, task, priority).await;
+                        self.report(result, "Priority updated");
+                    }
+                }
+                KeyCode::Char('r') => {
+                    if let Some(id) = self.selected_id.clone() {
+                        self.report(retry(paths, id).await, "Retry requested");
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+
+    fn report(&mut self, result: Result<TaskId>, success: &str) {
+        self.notice = match result {
+            Ok(id) => {
+                self.select(Some(id));
+                success.to_owned()
+            }
+            Err(error) => error.to_string(),
+        };
+    }
+}
+
+async fn create(paths: &ProjectPaths, title: String, description: String) -> Result<TaskId> {
+    let input = CreateTaskInput {
+        idempotency_key: None,
+        title,
+        description: (!description.is_empty()).then_some(description),
+        priority: None,
+        labels: Vec::new(),
+        dependencies: Vec::new(),
+        provider: None,
+        category: None,
+        created_at: None,
+    };
+    Ok(add_task(paths, input, None, None, None, None)
+        .await?
+        .task
+        .id)
+}
+
+async fn prioritize(paths: &ProjectPaths, task: &TaskView, priority: u8) -> Result<TaskId> {
+    let view = set_task_priority(
+        paths,
+        task.task.id.to_string(),
+        priority,
+        Some(task.task.revision),
+    )
+    .await?;
+    Ok(view.task.id)
+}
+
+async fn cancel(paths: &ProjectPaths, id: TaskId) -> Result<TaskId> {
+    Ok(
+        cancel_task(paths, id.to_string(), "operator canceled".to_owned())
+            .await?
+            .task
+            .id,
+    )
+}
+
+async fn retry(paths: &ProjectPaths, id: TaskId) -> Result<TaskId> {
+    Ok(
+        retry_task(paths, id.to_string(), None, None, None, None, None)
+            .await?
+            .task
+            .id,
+    )
+}
+
+pub(crate) async fn run(paths: &ProjectPaths) -> Result<()> {
+    ensure!(
+        io::stdin().is_terminal() && io::stdout().is_terminal(),
+        "symphony tui requires an interactive terminal"
+    );
+    // Ratatui installs a panic hook before changing terminal modes. Always
+    // restore on return too, including when initialization fails partway.
+    let result = match ratatui::try_init() {
+        Ok(mut terminal) => app_loop(paths, &mut terminal, read_event).await,
+        Err(error) => Err(error.into()),
+    };
+    let restored = ratatui::try_restore();
+    result?;
+    restored?;
+    Ok(())
+}
+
+fn read_event() -> io::Result<Option<Event>> {
+    if event::poll(REFRESH_INTERVAL)? {
+        event::read().map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+async fn app_loop<B, F>(
+    paths: &ProjectPaths,
+    terminal: &mut Terminal<B>,
+    mut next_event: F,
+) -> Result<()>
+where
+    B: Backend,
+    B::Error: Send + Sync + 'static,
+    F: FnMut() -> io::Result<Option<Event>>,
+{
+    let mut app = App::default();
+    loop {
+        app.refresh_error = match tokio::time::timeout(IPC_DEADLINE, app.refresh(paths)).await {
+            Ok(result) => result.err().map(|error| error.to_string()),
+            Err(_) => Some("Timed out refreshing Symphony status".to_owned()),
+        };
+        terminal.draw(|frame| render::draw(frame, &mut app))?;
+        if let Some(Event::Key(key)) = next_event()?
+            && key.kind == KeyEventKind::Press
+        {
+            if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)
+                || key.code == KeyCode::Char('q') && matches!(app.dialog, Dialog::None)
+            {
+                return Ok(());
+            }
+            app.handle_key(paths, key).await;
+        }
+    }
+}
