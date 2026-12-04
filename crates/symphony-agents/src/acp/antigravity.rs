@@ -409,6 +409,12 @@ impl AntigravityAcpAgent {
         if let Some(home) = env::var_os("HOME") {
             command.env("HOME", home);
         }
+        if let Some(user) = env::var_os("USER") {
+            command.env("USER", user);
+        }
+        if let Some(tmpdir) = env::var_os("TMPDIR") {
+            command.env("TMPDIR", tmpdir);
+        }
         let path_env = env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
         command.env("PATH", path_env).envs(GIT_ENV);
 
@@ -747,41 +753,126 @@ fn is_real_agy_command(executable: &Path, command: &[String]) -> bool {
 
 /// Pure parser for `agy usage --json` output into an advisory `ProviderLimitSnapshot`.
 ///
-/// Extracts only non-PII quota window fields (`displayName`/`bucketId`, `remainingFraction`,
-/// `resetTime`, optional `status`, optional `planType`). Returns `None` on empty, malformed,
-/// or window-less payloads so callers preserve `unknown` instead of fabricating 0%.
+/// Supports both the live nested `command.data.groups[].buckets[]` / `command.data.buckets[]`
+/// snake_case payload (`display_name`, `bucket_id`, `window`, `remaining_fraction`, `reset_time`,
+/// `disabled`) and the flat camelCase shape (`buckets`, `groups`, `displayName`, `bucketId`,
+/// `remainingFraction`, `resetTime`). Extracts only non-PII quota window fields and returns
+/// `None` on empty, malformed, or window-less payloads so callers preserve `unknown` instead of
+/// fabricating 0%.
 pub fn parse_agy_usage_json(
     raw: &str,
     observed_at: DateTime<Utc>,
 ) -> Option<ProviderLimitSnapshot> {
     let value: Value = serde_json::from_str(raw.trim()).ok()?;
-    let entries = value
-        .get("buckets")
-        .or_else(|| value.get("groups"))
-        .and_then(Value::as_array)?;
+    let data = value
+        .get("command")
+        .and_then(|command| command.get("data"))
+        .or_else(|| value.get("data"))
+        .unwrap_or(&value);
 
     let mut windows = Vec::new();
-    for entry in entries {
-        let Some(obj) = entry.as_object() else {
-            continue;
-        };
-        let Some(name) = obj
-            .get("displayName")
-            .or_else(|| obj.get("bucketId"))
-            .or_else(|| obj.get("name"))
-            .or_else(|| obj.get("id"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-        else {
-            continue;
-        };
-        let used_percent = obj
-            .get("remainingFraction")
-            .and_then(Value::as_f64)
-            .filter(|fraction| fraction.is_finite())
-            .map(|remaining| (1.0 - remaining).clamp(0.0, 1.0) * 100.0);
-        let resets_at = obj.get("resetTime").and_then(|reset| {
+    if let Some(buckets) = data.get("buckets").and_then(Value::as_array) {
+        for entry in buckets {
+            if let Some(obj) = entry.as_object()
+                && let Some(window) = parse_agy_usage_window(obj, None)
+            {
+                windows.push(window);
+            }
+        }
+    }
+    if let Some(groups) = data.get("groups").and_then(Value::as_array) {
+        for group in groups {
+            let Some(group_obj) = group.as_object() else {
+                continue;
+            };
+            if let Some(buckets) = group_obj.get("buckets").and_then(Value::as_array) {
+                let group_name = non_empty_str_field(
+                    group_obj,
+                    &[
+                        "displayName",
+                        "display_name",
+                        "groupId",
+                        "group_id",
+                        "name",
+                        "id",
+                    ],
+                );
+                for entry in buckets {
+                    if let Some(obj) = entry.as_object()
+                        && let Some(window) = parse_agy_usage_window(obj, group_name)
+                    {
+                        windows.push(window);
+                    }
+                }
+            } else if let Some(window) = parse_agy_usage_window(group_obj, None) {
+                windows.push(window);
+            }
+        }
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    let plan_type = data
+        .as_object()
+        .and_then(|obj| non_empty_str_field(obj, &["planType", "plan_type", "plan"]))
+        .or_else(|| {
+            value
+                .as_object()
+                .and_then(|obj| non_empty_str_field(obj, &["planType", "plan_type", "plan"]))
+        })
+        .map(ToOwned::to_owned);
+    Some(ProviderLimitSnapshot {
+        windows,
+        plan_type,
+        advisory: true,
+        source: "antigravity/agy-usage".to_owned(),
+        observed_at,
+    })
+}
+
+fn non_empty_str_field<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    keys: &[&str],
+) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| obj.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn parse_agy_usage_window(
+    obj: &serde_json::Map<String, Value>,
+    group_name: Option<&str>,
+) -> Option<ProviderLimitWindow> {
+    let direct_name = non_empty_str_field(
+        obj,
+        &[
+            "displayName",
+            "display_name",
+            "bucketId",
+            "bucket_id",
+            "name",
+            "id",
+        ],
+    );
+    let window_label = non_empty_str_field(obj, &["window"]);
+    let name = match (direct_name, group_name, window_label) {
+        (Some(name), _, _) => name.to_owned(),
+        (None, Some(group), Some(window)) => format!("{group} ({window})"),
+        (None, _, Some(window)) => window.to_owned(),
+        (None, Some(group), None) => group.to_owned(),
+        (None, None, None) => return None,
+    };
+    let used_percent = obj
+        .get("remainingFraction")
+        .or_else(|| obj.get("remaining_fraction"))
+        .and_then(Value::as_f64)
+        .filter(|fraction| fraction.is_finite())
+        .map(|remaining| ((1.0 - remaining) * 100.0).clamp(0.0, 100.0));
+    let resets_at = obj
+        .get("resetTime")
+        .or_else(|| obj.get("reset_time"))
+        .and_then(|reset| {
             reset
                 .as_str()
                 .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
@@ -792,38 +883,51 @@ pub fn parse_agy_usage_json(
                         .and_then(|secs| DateTime::from_timestamp(secs, 0))
                 })
         });
-        let status = obj
-            .get("status")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned);
-        if used_percent.is_none() && resets_at.is_none() && status.is_none() {
-            continue;
-        }
-        windows.push(ProviderLimitWindow {
-            name: name.to_owned(),
-            used_percent,
-            window_duration_mins: obj.get("windowDurationMins").and_then(Value::as_u64),
-            resets_at,
-            status,
+    let status = non_empty_str_field(obj, &["status"])
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            obj.get("disabled")
+                .and_then(Value::as_bool)
+                .map(|disabled| {
+                    if disabled {
+                        "disabled".to_owned()
+                    } else {
+                        "allowed".to_owned()
+                    }
+                })
         });
-    }
-    if windows.is_empty() {
+    if used_percent.is_none() && resets_at.is_none() && status.is_none() {
         return None;
     }
-    let plan_type = value
-        .get("planType")
-        .or_else(|| value.get("plan"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    Some(ProviderLimitSnapshot {
-        windows,
-        plan_type,
-        advisory: true,
-        source: "antigravity/agy-usage".to_owned(),
-        observed_at,
+    let window_duration_mins = obj
+        .get("windowDurationMins")
+        .or_else(|| obj.get("window_duration_mins"))
+        .and_then(Value::as_u64)
+        .or_else(|| window_label.and_then(parse_window_duration_mins));
+    Some(ProviderLimitWindow {
+        name,
+        used_percent,
+        window_duration_mins,
+        resets_at,
+        status,
     })
+}
+
+fn parse_window_duration_mins(raw: &str) -> Option<u64> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "weekly" | "1w" | "7d" => Some(10_080),
+        "daily" | "1d" | "24h" => Some(1_440),
+        _ => {
+            let (digits, unit) = normalized.split_at(normalized.len().checked_sub(1)?);
+            let value = digits.parse::<u64>().ok().filter(|&v| v > 0)?;
+            match unit {
+                "m" => Some(value),
+                "h" => value.checked_mul(60),
+                "d" => value.checked_mul(1_440),
+                "w" => value.checked_mul(10_080),
+                _ => None,
+            }
+        }
+    }
 }
