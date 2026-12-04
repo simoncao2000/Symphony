@@ -5,12 +5,17 @@
 pub mod acp;
 pub mod claude;
 pub mod codex;
+pub mod opencode;
 
 pub use acp::{
     ANTIGRAVITY_ACP_PROVIDER_ID, AntigravityAcpAgent, AntigravityAcpAgentFactory,
     antigravity_acp_capabilities, antigravity_acp_provider_id,
 };
 pub use codex::{CodexAgent, CodexAgentFactory};
+pub use opencode::{
+    OPENCODE_PROVIDER_ID, OpenCodeAgent, OpenCodeAgentFactory, opencode_capabilities,
+    opencode_provider_id,
+};
 pub use symphony_core::policy::{
     AccountClass, AccountObservation, ApprovalPolicy, AuthorizationError, AuthorizedExecution,
     Availability, CODEX_PROVIDER_ID, CapabilityStatus, ConfinementEvidence, ConfinementKind,

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use chrono::DateTime;
 use symphony_agents::claude::ClaudeAgentFactory;
-use symphony_agents::{AntigravityAcpAgentFactory, CodexAgentFactory};
+use symphony_agents::{AntigravityAcpAgentFactory, CodexAgentFactory, OpenCodeAgentFactory};
 use symphony_core::{
     AdapterBuildContext, AdapterRegistry, AgentError, AuthorizationError, BoxFuture, ExecutionMode,
     ProviderConfig, ProviderId, RouteCheckOutcome, RouteIneligibleKind, RoutePrecheck,
@@ -25,6 +25,9 @@ pub fn production_registry() -> AdapterRegistry {
     registry
         .register(Arc::new(ClaudeAgentFactory))
         .expect("Claude Code is registered once");
+    registry
+        .register(Arc::new(OpenCodeAgentFactory))
+        .expect("OpenCode is registered once");
     registry
 }
 
