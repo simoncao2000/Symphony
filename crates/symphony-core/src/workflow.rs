@@ -162,6 +162,8 @@ pub struct AgentLimitsConfig {
     pub retry_max_backoff_seconds: u64,
     pub inactivity_timeout_seconds: u64,
     pub task_timeout_seconds: u64,
+    #[serde(default)]
+    pub advisory_token_budget: Option<u64>,
 }
 
 /// Per-provider execution and authorization configuration (Phase 4A).
@@ -535,6 +537,7 @@ struct RawAgentLimitsConfig {
     retry_max_backoff_seconds: Option<u64>,
     inactivity_timeout_seconds: Option<u64>,
     task_timeout_seconds: Option<u64>,
+    advisory_token_budget: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -774,6 +777,13 @@ fn validate_raw_config(raw: RawWorkflowConfig) -> Result<WorkflowConfig, Workflo
         });
     }
 
+    if raw.agent.advisory_token_budget == Some(0) {
+        return Err(WorkflowError::InvalidField {
+            field: "agent.advisory_token_budget".to_owned(),
+            reason: "must be at least 1 token".to_owned(),
+        });
+    }
+
     let consequential_actions = raw
         .interaction
         .consequential_actions
@@ -799,6 +809,7 @@ fn validate_raw_config(raw: RawWorkflowConfig) -> Result<WorkflowConfig, Workflo
             retry_max_backoff_seconds,
             inactivity_timeout_seconds,
             task_timeout_seconds,
+            advisory_token_budget: raw.agent.advisory_token_budget,
         },
         providers,
         routing,

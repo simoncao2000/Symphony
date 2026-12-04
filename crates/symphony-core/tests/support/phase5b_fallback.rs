@@ -168,6 +168,7 @@ impl FlexiblePrecheck {
                 reason: "fixture lacks required capability".to_owned(),
                 rate_limit_reset_at: None,
                 suspend_provider: false,
+                limits: None,
             },
         );
         precheck
@@ -222,10 +223,16 @@ impl RoutePrecheck for FlexiblePrecheck {
                     queue
                         .front()
                         .cloned()
-                        .unwrap_or(RouteCheckOutcome::Eligible { execution: None })
+                        .unwrap_or(RouteCheckOutcome::Eligible {
+                            execution: None,
+                            limits: None,
+                        })
                 }
             } else {
-                RouteCheckOutcome::Eligible { execution: None }
+                RouteCheckOutcome::Eligible {
+                    execution: None,
+                    limits: None,
+                }
             }
         };
         Box::pin(async move { outcome })
@@ -468,7 +475,8 @@ fn agent_error_failure_class_mapping_is_exhaustive_and_never_classifies_teardown
     assert_eq!(
         AgentError::RateLimited {
             reset_at: None,
-            message: "429".to_owned()
+            message: "429".to_owned(),
+            limits: None,
         }
         .failure_class(),
         Some(FailureClass::RateLimited)
@@ -576,6 +584,7 @@ async fn runtime_rate_limit_transfers_after_teardown_and_preserves_counts_and_al
             error: AgentError::RateLimited {
                 reset_at: Some(now + chrono::Duration::minutes(5)),
                 message: "Free usage limit reached".to_owned(),
+                limits: None,
             },
             confirm_teardown: true,
             group_disappeared: true,
@@ -683,6 +692,7 @@ async fn runtime_rate_limit_on_pinned_route_launches_zero_alternatives() {
                 error: AgentError::RateLimited {
                     reset_at: Some(now + chrono::Duration::minutes(5)),
                     message: "primary limited".to_owned(),
+                    limits: None,
                 },
                 confirm_teardown: true,
                 group_disappeared: true,
@@ -749,6 +759,7 @@ async fn unconfirmed_teardown_never_transfers_and_fences_task() {
             AgentError::RateLimited {
                 reset_at: None,
                 message: "rate limited without receipt".to_owned(),
+                limits: None,
             },
             false,
             false,
@@ -758,6 +769,7 @@ async fn unconfirmed_teardown_never_transfers_and_fences_task() {
             AgentError::RateLimited {
                 reset_at: None,
                 message: "rate limited with live process group".to_owned(),
+                limits: None,
             },
             true,
             false,
@@ -848,6 +860,7 @@ async fn shared_quota_cooldown_excludes_sibling_without_affecting_independent_gr
             error: AgentError::RateLimited {
                 reset_at: Some(now + chrono::Duration::minutes(5)),
                 message: "shared pool exhausted".to_owned(),
+                limits: None,
             },
             confirm_teardown: true,
             group_disappeared: true,
@@ -953,6 +966,7 @@ async fn restart_between_teardown_failure_and_next_dispatch_resumes_onto_alterna
             error: AgentError::RateLimited {
                 reset_at: Some(now + chrono::Duration::minutes(5)),
                 message: "primary limited before restart".to_owned(),
+                limits: None,
             },
             confirm_teardown: true,
             group_disappeared: true,
@@ -1054,6 +1068,7 @@ async fn exhausted_runtime_fallback_stops_dispatch_and_deduplicates_decisions_ac
             reason: "first rate limited window 1".to_owned(),
             rate_limit_reset_at: Some(now + chrono::Duration::seconds(30)),
             suspend_provider: false,
+            limits: None,
         },
     );
     precheck.push_outcome(
@@ -1063,6 +1078,7 @@ async fn exhausted_runtime_fallback_stops_dispatch_and_deduplicates_decisions_ac
             reason: "first rate limited window 2".to_owned(),
             rate_limit_reset_at: Some(now + chrono::Duration::seconds(90)),
             suspend_provider: false,
+            limits: None,
         },
     );
     precheck.push_outcome(
@@ -1072,6 +1088,7 @@ async fn exhausted_runtime_fallback_stops_dispatch_and_deduplicates_decisions_ac
             reason: "first rate limited window 3".to_owned(),
             rate_limit_reset_at: Some(now + chrono::Duration::seconds(180)),
             suspend_provider: false,
+            limits: None,
         },
     );
 
@@ -1082,6 +1099,7 @@ async fn exhausted_runtime_fallback_stops_dispatch_and_deduplicates_decisions_ac
             error: AgentError::RateLimited {
                 reset_at: Some(now + chrono::Duration::minutes(10)),
                 message: "primary exhausted".to_owned(),
+                limits: None,
             },
             confirm_teardown: true,
             group_disappeared: true,
@@ -1156,6 +1174,7 @@ async fn handoff_isolation_starts_fresh_session_with_bounded_redacted_feedback()
             error: AgentError::RateLimited {
                 reset_at: Some(now + chrono::Duration::minutes(5)),
                 message: leaky_error,
+                limits: None,
             },
             confirm_teardown: true,
             group_disappeared: true,

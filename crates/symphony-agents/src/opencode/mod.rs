@@ -464,6 +464,7 @@ impl OpenCodeAgent {
             app_server_capability: CapabilityStatus::Supported,
             capabilities: opencode_capabilities(),
             rate_limit_reset_at: None,
+            limits: None,
         };
         let authorized = AuthorizedExecution {
             provider,

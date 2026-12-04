@@ -8,7 +8,7 @@ use std::{collections::VecDeque, time::Duration};
 
 use serde_json::json;
 use symphony_core::{
-    agent::{AgentError, Session, SessionEvent, TurnInput, TurnOutcome},
+    agent::{AgentError, Session, SessionEvent, TurnInput, TurnOutcome, UsageSnapshot},
     tracker::BoxFuture,
 };
 
@@ -50,6 +50,7 @@ struct ActiveTurn {
     output_truncated: bool,
     block: Option<String>,
     cancel_sent: bool,
+    usage_reported: bool,
 }
 
 impl AcpSession {
@@ -129,6 +130,7 @@ impl AcpSession {
             output_truncated: false,
             block: None,
             cancel_sent: false,
+            usage_reported: false,
         });
         self.events.push_back(SessionEvent::TurnStarted {
             thread_id: self.session_id.clone(),
@@ -174,10 +176,17 @@ impl AcpSession {
                     ParsedUpdate::ToolActivity { tool, detail } => {
                         Ok(Some(SessionEvent::ToolActivity { tool, detail }))
                     }
-                    ParsedUpdate::Usage { snapshot } => Ok(Some(SessionEvent::UsageUpdated {
-                        thread_id: self.session_id.clone(),
-                        snapshot,
-                    })),
+                    ParsedUpdate::Usage { snapshot } => {
+                        if snapshot.has_known_counts()
+                            && let TurnState::Active(turn) = &mut self.turn
+                        {
+                            turn.usage_reported = true;
+                        }
+                        Ok(Some(SessionEvent::UsageUpdated {
+                            thread_id: self.session_id.clone(),
+                            snapshot,
+                        }))
+                    }
                     ParsedUpdate::Ignored => Ok(None),
                 }
             }
@@ -302,16 +311,26 @@ impl AcpSession {
                         },
                     }
                 };
+                let usage_reported = turn.usage_reported;
                 self.turn = if matches!(outcome, TurnOutcome::Completed { .. }) {
                     TurnState::BetweenTurns
                 } else {
                     TurnState::Terminal
                 };
-                Ok(Some(SessionEvent::TurnCompleted {
+                let completed = SessionEvent::TurnCompleted {
                     thread_id: self.session_id.clone(),
                     turn_id,
                     outcome,
-                }))
+                };
+                if !usage_reported {
+                    self.events.push_back(completed);
+                    Ok(Some(SessionEvent::UsageUpdated {
+                        thread_id: self.session_id.clone(),
+                        snapshot: UsageSnapshot::unknown(),
+                    }))
+                } else {
+                    Ok(Some(completed))
+                }
             }
             Incoming::Error { id, error } => {
                 let TurnState::Active(turn) = &mut self.turn else {

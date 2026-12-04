@@ -319,6 +319,7 @@ impl ClaudeAgent {
             },
             capabilities: ClaudeAgentFactory.declared_capabilities(),
             rate_limit_reset_at: None,
+            limits: None,
         })
     }
 

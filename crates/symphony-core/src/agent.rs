@@ -14,7 +14,7 @@ use crate::interaction::{
 };
 use crate::policy::{
     AuthorizedExecution, Availability, FailureClass, NativeSecurity, ProviderCapabilities,
-    ProviderId,
+    ProviderId, ProviderLimitSnapshot,
 };
 use crate::redaction::redact_and_bound;
 use crate::routing::ResolvedRoute;
@@ -23,7 +23,7 @@ use crate::workflow::{ProviderConfig, Workflow};
 use crate::worktree::{WorktreeManager, WorktreeRecord};
 
 /// Categorized agent/provider error boundary consumed by the scheduler.
-#[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Error, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AgentError {
     #[error("transient agent error: {message}")]
@@ -33,6 +33,8 @@ pub enum AgentError {
     RateLimited {
         reset_at: Option<DateTime<Utc>>,
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limits: Option<Box<ProviderLimitSnapshot>>,
     },
 
     #[error("provider authentication error: {message}")]
@@ -103,7 +105,7 @@ pub struct FinalResult {
 }
 
 /// Outcome of a single agent turn.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum TurnOutcome {
     Completed { final_result: FinalResult },
@@ -119,6 +121,47 @@ pub struct UsageSnapshot {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
+}
+
+impl UsageSnapshot {
+    /// Returns an explicitly unknown usage snapshot (`None` across all token fields).
+    pub const fn unknown() -> Self {
+        Self {
+            input_tokens: None,
+            output_tokens: None,
+            total_tokens: None,
+        }
+    }
+
+    /// Returns `true` when at least one explicit token count is present.
+    pub const fn has_known_counts(&self) -> bool {
+        self.input_tokens.is_some() || self.output_tokens.is_some() || self.total_tokens.is_some()
+    }
+}
+
+/// Classification of how completely token usage was observed for an entity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageCoverageKind {
+    Complete,
+    Partial,
+    Unknown,
+}
+
+impl UsageCoverageKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::Partial => "partial",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl std::fmt::Display for UsageCoverageKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Durable per-thread cumulative high-water mark persisted by the journal.
@@ -141,6 +184,32 @@ pub struct UsageCoverage {
     pub known_total_tokens: u64,
     pub has_unknown_usage: bool,
     pub reset_anomaly_detected: bool,
+}
+
+impl UsageCoverage {
+    pub fn merge(&mut self, other: Self) {
+        self.known_input_tokens = self
+            .known_input_tokens
+            .saturating_add(other.known_input_tokens);
+        self.known_output_tokens = self
+            .known_output_tokens
+            .saturating_add(other.known_output_tokens);
+        self.known_total_tokens = self
+            .known_total_tokens
+            .saturating_add(other.known_total_tokens);
+        self.has_unknown_usage |= other.has_unknown_usage;
+        self.reset_anomaly_detected |= other.reset_anomaly_detected;
+    }
+
+    pub const fn coverage_kind(&self) -> UsageCoverageKind {
+        if !self.has_unknown_usage {
+            UsageCoverageKind::Complete
+        } else if self.known_total_tokens > 0 {
+            UsageCoverageKind::Partial
+        } else {
+            UsageCoverageKind::Unknown
+        }
+    }
 }
 
 /// Inputs needed to open an agent session for a claimed attempt generation.
@@ -271,7 +340,7 @@ pub enum WorkerCommand {
 }
 
 /// Generation-tagged lossless event envelope returned by an attempt worker.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkerEventEnvelope {
     pub tracker_id: TrackerId,
     pub task_id: TaskId,
@@ -280,7 +349,7 @@ pub struct WorkerEventEnvelope {
 }
 
 /// Lossless lifecycle/control events delivered from an attempt worker to the scheduler.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum WorkerEvent {
     Prepared {
@@ -370,15 +439,17 @@ pub enum WorkerEvent {
         delivered: bool,
         detail: String,
     },
-    /// Worker exhausted a task-wide turn, execution-time, or advisory token allowance.
+    /// Worker exhausted a task-wide turn, execution-time, or configured advisory token allowance.
     BudgetExhausted {
         reason: String,
         teardown_receipt: Option<TeardownReceipt>,
     },
-    /// Provider reported an active rate-limit window during execution.
+    /// Provider reported quota observations, optionally indicating an active rate limit.
     RateLimitUpdated {
         reset_at: Option<DateTime<Utc>>,
         detail: String,
+        active: bool,
+        limits: Option<ProviderLimitSnapshot>,
     },
     /// Worker failed with a categorized `AgentError`.
     Failed {
@@ -457,7 +528,7 @@ pub trait WorkerSpawner: Send + Sync {
 }
 
 /// Typed events emitted by a provider `Session` (Milestone D boundary).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SessionEvent {
     ThreadStarted {
@@ -481,6 +552,8 @@ pub enum SessionEvent {
     RateLimitUpdated {
         reset_at: Option<DateTime<Utc>>,
         detail: String,
+        active: bool,
+        limits: Option<ProviderLimitSnapshot>,
     },
     ApprovalRequested {
         request_id: String,

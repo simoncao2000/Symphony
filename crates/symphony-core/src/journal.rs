@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -17,14 +17,14 @@ use crate::interaction::{
     InteractionRequestKind, InteractionRequestStatus, LearnStage, LearnState, ModeChangeReceipt,
     ModeChangeTiming, TaskOwner,
 };
-use crate::policy::{FailureClass, ProviderId, QuotaGroupId};
+use crate::policy::{FailureClass, ProviderId, ProviderLimitSnapshot, QuotaGroupId};
 use crate::routing::{
     ExcludedCandidate, FallbackDecision, PendingFallbackTransfer, ResolvedRoute, TaskRouteStatus,
 };
 use crate::tracker::{LocalTrackerTxHook, TrackerError};
 
 const JOURNAL_SCHEMA_COMPONENT: &str = "journal";
-const JOURNAL_SCHEMA_VERSION: i64 = 6;
+const JOURNAL_SCHEMA_VERSION: i64 = 7;
 const MAX_EVENTS_PER_TASK: i64 = 500;
 const MAX_FALLBACK_DECISIONS_PER_TASK: i64 = 100;
 
@@ -312,13 +312,15 @@ impl ProviderHealth {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderStatus {
     pub provider: String,
     pub health: ProviderHealth,
     pub reason: Option<String>,
     pub rate_limit_reset_at: Option<DateTime<Utc>>,
     pub updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub limits: Option<ProviderLimitSnapshot>,
 }
 
 pub(crate) struct RoutingProviderStatus {
@@ -333,6 +335,42 @@ pub struct QuotaCooldown {
     pub reason: String,
     pub reset_at: Option<DateTime<Utc>>,
     pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskProviderUsage {
+    pub provider: ProviderId,
+    pub quota_group: Option<QuotaGroupId>,
+    pub usage: UsageCoverage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderUsageSummary {
+    pub provider: ProviderId,
+    pub quota_group: Option<QuotaGroupId>,
+    pub usage: UsageCoverage,
+    pub task_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaGroupUsageSummary {
+    pub quota_group: QuotaGroupId,
+    pub providers: Vec<ProviderId>,
+    pub usage: UsageCoverage,
+    pub active_cooldown: Option<QuotaCooldown>,
+}
+
+#[derive(Debug, Default)]
+pub struct UsageReport {
+    pub tasks: BTreeMap<TaskId, Vec<TaskProviderUsage>>,
+    pub providers: Vec<ProviderUsageSummary>,
+    pub quota_groups: Vec<QuotaGroupUsageSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskFallbackSummary {
+    pub decision: FallbackDecision,
+    pub failed_providers: Vec<ExcludedCandidate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -475,6 +513,9 @@ impl Journal {
                 }
                 if current < 6 {
                     tx.execute_batch(JOURNAL_SCHEMA_V6)?;
+                }
+                if current < 7 {
+                    migrate_journal_v7(tx)?;
                 }
                 Ok(())
             },
@@ -1438,6 +1479,22 @@ impl Journal {
         snapshot: UsageSnapshot,
         now: DateTime<Utc>,
     ) -> Result<UsageCoverage, JournalError> {
+        self.record_routed_thread_usage(tracker_id, task_id, thread_id, snapshot, None, now)
+            .await
+    }
+
+    pub async fn record_routed_thread_usage(
+        &self,
+        tracker_id: &TrackerId,
+        task_id: &TaskId,
+        thread_id: &str,
+        snapshot: UsageSnapshot,
+        attribution: Option<(&ProviderId, Option<&QuotaGroupId>)>,
+        now: DateTime<Utc>,
+    ) -> Result<UsageCoverage, JournalError> {
+        let (provider, quota_group) = attribution.map_or((None, None), |(provider, group)| {
+            (Some(provider.to_string()), group.map(ToString::to_string))
+        });
         let tracker_str = tracker_id.as_str().to_owned();
         let task_str = task_id.as_str().to_owned();
         let thread_id = thread_id.to_owned();
@@ -1481,7 +1538,9 @@ impl Journal {
                     && snapshot.input_tokens.is_none()
                     && snapshot.output_tokens.is_none();
 
-                let mut has_unknown = rec.usage.has_unknown_usage;
+                let unknown_report = snapshot.total_tokens.is_none()
+                    && (snapshot.input_tokens.is_none() || snapshot.output_tokens.is_none());
+                let has_unknown = rec.usage.has_unknown_usage || unknown_report;
                 let mut reset_anomaly = rec.usage.reset_anomaly_detected;
                 let mut thread_anomaly = prev_anomaly;
 
@@ -1494,14 +1553,8 @@ impl Journal {
                     new_hw_total,
                     reported_total_opt,
                 ) = if missing_any {
-                    has_unknown = true;
                     (0, 0, 0, hw_in, hw_out, hw_total, prev_reported)
                 } else {
-                    if snapshot.total_tokens.is_none()
-                        && (snapshot.input_tokens.is_none() || snapshot.output_tokens.is_none())
-                    {
-                        has_unknown = true;
-                    }
                     let rep_in = snapshot.input_tokens.unwrap_or(0);
                     let rep_out = snapshot.output_tokens.unwrap_or(0);
                     let rep_total = snapshot
@@ -1532,15 +1585,20 @@ impl Journal {
                     "INSERT INTO journal_thread_usage (
                         tracker_id, task_id, thread_id,
                         high_water_input_tokens, high_water_output_tokens, high_water_total_tokens,
-                        last_reported_total_tokens, reset_anomaly_detected, updated_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                        last_reported_total_tokens, reset_anomaly_detected, updated_at,
+                        provider, quota_group, has_unknown_usage
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                     ON CONFLICT(tracker_id, task_id, thread_id) DO UPDATE SET
                         high_water_input_tokens = excluded.high_water_input_tokens,
                         high_water_output_tokens = excluded.high_water_output_tokens,
                         high_water_total_tokens = excluded.high_water_total_tokens,
                         last_reported_total_tokens = excluded.last_reported_total_tokens,
                         reset_anomaly_detected = excluded.reset_anomaly_detected,
-                        updated_at = excluded.updated_at",
+                        updated_at = excluded.updated_at,
+                        provider = COALESCE(journal_thread_usage.provider, excluded.provider),
+                        quota_group = CASE WHEN journal_thread_usage.provider IS NULL
+                            THEN excluded.quota_group ELSE journal_thread_usage.quota_group END,
+                        has_unknown_usage = MAX(journal_thread_usage.has_unknown_usage, excluded.has_unknown_usage)",
                     params![
                         tracker_str,
                         task_str,
@@ -1551,6 +1609,9 @@ impl Journal {
                         reported_total_opt.map(|v| v as i64),
                         i64::from(thread_anomaly),
                         now_str,
+                        provider,
+                        quota_group,
+                        i64::from(unknown_report),
                     ],
                 )?;
 
@@ -3659,6 +3720,7 @@ impl Journal {
                 reason,
                 rate_limit_reset_at,
                 updated_at: now,
+                limits: None,
             },
             None,
             None,
@@ -3702,10 +3764,102 @@ impl Journal {
                 if let Some(cooldown) = &cooldown {
                     store_quota_cooldown(&tx, cooldown)?;
                 }
+                if let Some(limits) = status.limits {
+                    store_provider_limits(&tx, &status.provider, limits)?;
+                }
                 tx.commit()?;
                 Ok(())
             })
             .await
+    }
+
+    pub async fn record_provider_limits(
+        &self,
+        provider: &ProviderId,
+        limits: ProviderLimitSnapshot,
+    ) -> Result<(), JournalError> {
+        let provider = provider.to_string();
+        self.db
+            .interact(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                store_provider_limits(&tx, &provider, limits)?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+    }
+
+    pub async fn usage_report(
+        &self,
+        tracker_id: &TrackerId,
+        now: DateTime<Utc>,
+    ) -> Result<UsageReport, JournalError> {
+        let tracker_id = tracker_id.clone();
+        self.db
+            .interact(move |conn| load_usage_report(conn, &tracker_id, now))
+            .await
+    }
+
+    pub fn usage_report_blocking(
+        &self,
+        tracker_id: &TrackerId,
+        now: DateTime<Utc>,
+    ) -> Result<UsageReport, JournalError> {
+        let tracker_id = tracker_id.clone();
+        self.db
+            .interact_blocking(move |conn| load_usage_report(conn, &tracker_id, now))
+    }
+
+    pub async fn task_provider_usage(
+        &self,
+        tracker_id: &TrackerId,
+        task_id: &TaskId,
+    ) -> Result<Vec<TaskProviderUsage>, JournalError> {
+        let tracker_id = tracker_id.clone();
+        let task_id = task_id.clone();
+        self.db
+            .interact(move |conn| {
+                load_task_provider_usage(conn, &tracker_id, Some(&task_id))
+                    .map(|mut report| report.remove(&task_id).unwrap_or_default())
+            })
+            .await
+    }
+
+    pub fn task_provider_usage_blocking(
+        &self,
+        tracker_id: &TrackerId,
+        task_id: &TaskId,
+    ) -> Result<Vec<TaskProviderUsage>, JournalError> {
+        let tracker_id = tracker_id.clone();
+        let task_id = task_id.clone();
+        self.db.interact_blocking(move |conn| {
+            load_task_provider_usage(conn, &tracker_id, Some(&task_id))
+                .map(|mut report| report.remove(&task_id).unwrap_or_default())
+        })
+    }
+
+    pub async fn fallback_summaries(
+        &self,
+        tracker_id: &TrackerId,
+        task_id: Option<&TaskId>,
+    ) -> Result<Vec<TaskFallbackSummary>, JournalError> {
+        let tracker_id = tracker_id.clone();
+        let task_id = task_id.cloned();
+        self.db
+            .interact(move |conn| load_fallback_summaries(conn, &tracker_id, task_id.as_ref()))
+            .await
+    }
+
+    pub fn fallback_summaries_blocking(
+        &self,
+        tracker_id: &TrackerId,
+        task_id: Option<&TaskId>,
+    ) -> Result<Vec<TaskFallbackSummary>, JournalError> {
+        let tracker_id = tracker_id.clone();
+        let task_id = task_id.cloned();
+        self.db.interact_blocking(move |conn| {
+            load_fallback_summaries(conn, &tracker_id, task_id.as_ref())
+        })
     }
 
     pub async fn set_quota_cooldown(&self, cooldown: QuotaCooldown) -> Result<(), JournalError> {
@@ -3735,27 +3889,16 @@ impl Journal {
         now: DateTime<Utc>,
     ) -> Result<Vec<QuotaCooldown>, JournalError> {
         self.db
-            .interact(move |conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT quota_group, source_provider, reason, reset_at_unix, updated_at_unix
-                     FROM journal_quota_cooldowns
-                     WHERE reset_at_unix IS NULL OR reset_at_unix > ?1 ORDER BY quota_group",
-                )?;
-                let rows = stmt.query_map([now.timestamp()], |row| {
-                    Ok(QuotaCooldown {
-                        quota_group: parse_typed_text(row, 0)?,
-                        source_provider: parse_typed_text(row, 1)?,
-                        reason: row.get(2)?,
-                        reset_at: row
-                            .get::<_, Option<i64>>(3)?
-                            .map(|value| parse_unix(value, 3))
-                            .transpose()?,
-                        updated_at: parse_unix(row.get(4)?, 4)?,
-                    })
-                })?;
-                Ok(rows.collect::<Result<_, _>>()?)
-            })
+            .interact(move |conn| load_active_quota_cooldowns(conn, now))
             .await
+    }
+
+    pub fn list_active_quota_cooldowns_blocking(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<QuotaCooldown>, JournalError> {
+        self.db
+            .interact_blocking(move |conn| load_active_quota_cooldowns(conn, now))
     }
 
     /// Records a teardown-confirmed runtime fallback transfer and releases the task back to
@@ -3898,17 +4041,16 @@ impl Journal {
                         .as_ref()
                         .and_then(|(pending_json, _)| pending_json.as_deref())
                         .and_then(|json| serde_json::from_str::<PendingFallbackTransfer>(json).ok())
-                        .map(|prev| prev.primary_route)
-                        .or_else(|| {
-                            // Preserve the initial primary route across chained fallback switches.
-                            load_first_generation_route(&tx, &tracker_str, &task_str)
-                                .ok()
-                                .flatten()
-                                .filter(|_| {
-                                    failed_route.matched_rule
-                                        == crate::routing::RouteMatchRule::OrderedFallback
-                                })
-                        })
+                        .map(|prev| prev.primary_route);
+                    let initial_route = if primary_route.is_none()
+                        && failed_route.matched_rule == crate::routing::RouteMatchRule::OrderedFallback
+                    {
+                        load_first_generation_route(&tx, &tracker_str, &task_str)?
+                    } else {
+                        None
+                    };
+                    let primary_route = primary_route
+                        .or(initial_route)
                         .unwrap_or_else(|| failed_route.clone());
 
                     let transfer = PendingFallbackTransfer {
@@ -4052,12 +4194,17 @@ impl Journal {
     ) -> Result<Vec<FallbackDecision>, JournalError> {
         let task_id = task_id.clone();
         self.db
-            .interact(move |conn| {
-                let mut stmt = conn.prepare(&format!("{SELECT_FALLBACK_DECISIONS} ORDER BY id"))?;
-                let rows = stmt.query_map([task_id.as_str()], parse_fallback_decision)?;
-                Ok(rows.collect::<Result<_, _>>()?)
-            })
+            .interact(move |conn| load_fallback_decisions_for_task(conn, &task_id))
             .await
+    }
+
+    pub fn list_fallback_decisions_for_task_blocking(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Vec<FallbackDecision>, JournalError> {
+        let task_id = task_id.clone();
+        self.db
+            .interact_blocking(move |conn| load_fallback_decisions_for_task(conn, &task_id))
     }
 
     pub async fn latest_fallback_decision(
@@ -6613,8 +6760,16 @@ fn journal_has_routing_columns(conn: &rusqlite::Connection) -> bool {
     journal_schema_version(conn).is_some_and(|v| v >= 4)
 }
 
+fn journal_has_fallback_tables(conn: &rusqlite::Connection) -> bool {
+    journal_schema_version(conn).is_some_and(|v| v >= 5)
+}
+
 fn journal_has_fallback_transfer_table(conn: &rusqlite::Connection) -> bool {
     journal_schema_version(conn).is_some_and(|v| v >= 6)
+}
+
+fn journal_has_v7_accounting(conn: &rusqlite::Connection) -> bool {
+    journal_schema_version(conn).is_some_and(|v| v >= 7)
 }
 
 fn load_task_record(
@@ -6805,6 +6960,299 @@ fn load_task_events(
     Ok(out)
 }
 
+fn store_provider_limits(
+    conn: &rusqlite::Connection,
+    provider: &str,
+    mut limits: ProviderLimitSnapshot,
+) -> Result<(), JournalError> {
+    limits.advisory = true;
+    let limits_json =
+        serde_json::to_string(&limits).map_err(|error| JournalError::CorruptState {
+            detail: format!("failed to serialize provider limits snapshot: {error}"),
+        })?;
+    conn.execute(
+        "INSERT INTO journal_provider_state (provider, status, reason, rate_limit_reset_at, updated_at, limits_json)
+         VALUES (?1, 'ok', NULL, NULL, ?2, ?3)
+         ON CONFLICT(provider) DO UPDATE SET
+             limits_json = excluded.limits_json",
+        params![provider, limits.observed_at.to_rfc3339(), limits_json],
+    )?;
+    Ok(())
+}
+
+fn load_active_quota_cooldowns(
+    conn: &rusqlite::Connection,
+    now: DateTime<Utc>,
+) -> Result<Vec<QuotaCooldown>, JournalError> {
+    if !journal_has_fallback_tables(conn) {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT quota_group, source_provider, reason, reset_at_unix, updated_at_unix
+         FROM journal_quota_cooldowns
+         WHERE reset_at_unix IS NULL OR reset_at_unix > ?1 ORDER BY quota_group",
+    )?;
+    let rows = stmt.query_map([now.timestamp()], |row| {
+        Ok(QuotaCooldown {
+            quota_group: parse_typed_text(row, 0)?,
+            source_provider: parse_typed_text(row, 1)?,
+            reason: row.get(2)?,
+            reset_at: row
+                .get::<_, Option<i64>>(3)?
+                .map(|value| parse_unix(value, 3))
+                .transpose()?,
+            updated_at: parse_unix(row.get(4)?, 4)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn load_fallback_decisions_for_task(
+    conn: &rusqlite::Connection,
+    task_id: &TaskId,
+) -> Result<Vec<FallbackDecision>, JournalError> {
+    if !journal_has_fallback_tables(conn) {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(&format!("{SELECT_FALLBACK_DECISIONS} ORDER BY id"))?;
+    let rows = stmt.query_map([task_id.as_str()], parse_fallback_decision)?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn load_task_provider_usage(
+    conn: &rusqlite::Connection,
+    tracker_id: &TrackerId,
+    task_id: Option<&TaskId>,
+) -> Result<BTreeMap<TaskId, Vec<TaskProviderUsage>>, JournalError> {
+    if !journal_has_v7_accounting(conn) {
+        return Ok(BTreeMap::new());
+    }
+    let mut grouped: BTreeMap<(TaskId, ProviderId), (Option<QuotaGroupId>, UsageCoverage)> =
+        BTreeMap::new();
+    let mut process_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<()> {
+        let task_id_raw: String = row.get(0)?;
+        let task_id = TaskId::new(task_id_raw).ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Text,
+                Box::new(std::io::Error::other(
+                    "invalid task_id in journal_thread_usage",
+                )),
+            )
+        })?;
+        let provider: ProviderId = parse_typed_text(row, 1)?;
+        let quota_group: Option<QuotaGroupId> = row
+            .get::<_, Option<String>>(2)?
+            .map(|raw| {
+                raw.parse::<QuotaGroupId>().map_err(|err| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        2,
+                        rusqlite::types::Type::Text,
+                        Box::new(std::io::Error::other(err)),
+                    )
+                })
+            })
+            .transpose()?;
+        let thread_cov = UsageCoverage {
+            known_input_tokens: row.get::<_, i64>(3)? as u64,
+            known_output_tokens: row.get::<_, i64>(4)? as u64,
+            known_total_tokens: row.get::<_, i64>(5)? as u64,
+            has_unknown_usage: row.get::<_, i64>(6)? != 0,
+            reset_anomaly_detected: row.get::<_, i64>(7)? != 0,
+        };
+        let entry = grouped
+            .entry((task_id, provider))
+            .or_insert_with(|| (quota_group.clone(), UsageCoverage::default()));
+        if entry.0.is_none() {
+            entry.0 = quota_group;
+        }
+        entry.1.merge(thread_cov);
+        Ok(())
+    };
+    if let Some(task_id) = task_id {
+        let mut stmt = conn.prepare(
+            "SELECT task_id, provider, quota_group,
+                    high_water_input_tokens, high_water_output_tokens, high_water_total_tokens,
+                    has_unknown_usage, reset_anomaly_detected
+             FROM journal_thread_usage
+             WHERE tracker_id = ?1 AND task_id = ?2 AND provider IS NOT NULL
+             ORDER BY provider ASC, thread_id ASC",
+        )?;
+        let mut rows = stmt.query(params![tracker_id.as_str(), task_id.as_str()])?;
+        while let Some(row) = rows.next()? {
+            process_row(row)?;
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT task_id, provider, quota_group,
+                    high_water_input_tokens, high_water_output_tokens, high_water_total_tokens,
+                    has_unknown_usage, reset_anomaly_detected
+             FROM journal_thread_usage
+             WHERE tracker_id = ?1 AND provider IS NOT NULL
+             ORDER BY task_id ASC, provider ASC, thread_id ASC",
+        )?;
+        let mut rows = stmt.query(params![tracker_id.as_str()])?;
+        while let Some(row) = rows.next()? {
+            process_row(row)?;
+        }
+    }
+
+    let mut by_task: BTreeMap<TaskId, Vec<TaskProviderUsage>> = BTreeMap::new();
+    for ((task_id, provider), (quota_group, usage)) in grouped {
+        by_task.entry(task_id).or_default().push(TaskProviderUsage {
+            provider,
+            quota_group,
+            usage,
+        });
+    }
+    Ok(by_task)
+}
+
+fn load_usage_report(
+    conn: &rusqlite::Connection,
+    tracker_id: &TrackerId,
+    now: DateTime<Utc>,
+) -> Result<UsageReport, JournalError> {
+    let tasks = load_task_provider_usage(conn, tracker_id, None)?;
+    let mut provider_acc: BTreeMap<
+        ProviderId,
+        (Option<QuotaGroupId>, UsageCoverage, BTreeSet<TaskId>),
+    > = BTreeMap::new();
+    let mut group_acc: BTreeMap<
+        QuotaGroupId,
+        (BTreeSet<ProviderId>, UsageCoverage, Option<QuotaCooldown>),
+    > = BTreeMap::new();
+
+    for (task_id, entries) in &tasks {
+        for entry in entries {
+            let prov = provider_acc
+                .entry(entry.provider.clone())
+                .or_insert_with(|| {
+                    (
+                        entry.quota_group.clone(),
+                        UsageCoverage::default(),
+                        BTreeSet::new(),
+                    )
+                });
+            if prov.0.is_none() {
+                prov.0.clone_from(&entry.quota_group);
+            }
+            prov.1.merge(entry.usage);
+            prov.2.insert(task_id.clone());
+
+            if let Some(group) = &entry.quota_group {
+                let grp = group_acc
+                    .entry(group.clone())
+                    .or_insert_with(|| (BTreeSet::new(), UsageCoverage::default(), None));
+                grp.0.insert(entry.provider.clone());
+                grp.1.merge(entry.usage);
+            }
+        }
+    }
+
+    for cooldown in load_active_quota_cooldowns(conn, now)? {
+        let grp = group_acc
+            .entry(cooldown.quota_group.clone())
+            .or_insert_with(|| (BTreeSet::new(), UsageCoverage::default(), None));
+        grp.0.insert(cooldown.source_provider.clone());
+        grp.2 = Some(cooldown);
+    }
+
+    let providers = provider_acc
+        .into_iter()
+        .map(
+            |(provider, (quota_group, usage, task_ids))| ProviderUsageSummary {
+                provider,
+                quota_group,
+                usage,
+                task_count: task_ids.len(),
+            },
+        )
+        .collect();
+    let quota_groups = group_acc
+        .into_iter()
+        .map(
+            |(quota_group, (providers, usage, active_cooldown))| QuotaGroupUsageSummary {
+                quota_group,
+                providers: providers.into_iter().collect(),
+                usage,
+                active_cooldown,
+            },
+        )
+        .collect();
+
+    Ok(UsageReport {
+        tasks,
+        providers,
+        quota_groups,
+    })
+}
+
+fn load_fallback_summaries(
+    conn: &rusqlite::Connection,
+    tracker_id: &TrackerId,
+    task_id: Option<&TaskId>,
+) -> Result<Vec<TaskFallbackSummary>, JournalError> {
+    if !journal_has_fallback_tables(conn) {
+        return Ok(Vec::new());
+    }
+    let has_transfers = journal_has_fallback_transfer_table(conn);
+    let decisions: Vec<FallbackDecision> = if let Some(task_id) = task_id {
+        latest_fallback_decision(conn, task_id)?
+            .into_iter()
+            .collect()
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT d.task_id, d.generation, d.trigger_class, d.trigger_reason,
+                    d.primary_provider, d.chosen_route_json, d.excluded_candidates_json,
+                    d.exhausted, d.stop_reason, d.created_at_unix
+             FROM journal_fallback_decisions d
+             INNER JOIN (
+                 SELECT task_id, MAX(id) AS max_id
+                 FROM journal_fallback_decisions
+                 GROUP BY task_id
+             ) latest ON d.id = latest.max_id
+             ORDER BY d.task_id ASC",
+        )?;
+        let rows = stmt.query_map([], parse_fallback_decision)?;
+        rows.collect::<Result<_, _>>()?
+    };
+
+    let mut out = Vec::with_capacity(decisions.len());
+    for decision in decisions {
+        let failed_providers = if has_transfers {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT failed_providers_json
+                     FROM journal_fallback_transfers
+                     WHERE tracker_id = ?1 AND task_id = ?2",
+                    params![tracker_id.as_str(), decision.task_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match raw {
+                Some(json) => {
+                    serde_json::from_str::<Vec<ExcludedCandidate>>(&json).map_err(|error| {
+                        JournalError::CorruptState {
+                            detail: format!(
+                                "failed to deserialize failed fallback providers: {error}"
+                            ),
+                        }
+                    })?
+                }
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        out.push(TaskFallbackSummary {
+            decision,
+            failed_providers,
+        });
+    }
+    Ok(out)
+}
+
 fn load_all_provider_statuses(
     conn: &mut rusqlite::Connection,
 ) -> Result<Vec<ProviderStatus>, JournalError> {
@@ -6817,11 +7265,16 @@ fn load_all_provider_statuses(
 fn load_routing_provider_statuses(
     conn: &mut rusqlite::Connection,
 ) -> Result<Vec<RoutingProviderStatus>, JournalError> {
-    let mut stmt = conn.prepare(
-        "SELECT provider, status, reason, rate_limit_reset_at, updated_at
+    let sql = if journal_has_v7_accounting(conn) {
+        "SELECT provider, status, reason, rate_limit_reset_at, updated_at, limits_json
          FROM journal_provider_state
-         ORDER BY provider ASC",
-    )?;
+         ORDER BY provider ASC"
+    } else {
+        "SELECT provider, status, reason, rate_limit_reset_at, updated_at, NULL
+         FROM journal_provider_state
+         ORDER BY provider ASC"
+    };
+    let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map([], parse_provider_status)?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
@@ -6830,10 +7283,16 @@ fn load_provider_status(
     conn: &rusqlite::Connection,
     provider: &str,
 ) -> Result<Option<ProviderStatus>, JournalError> {
+    let sql = if journal_has_v7_accounting(conn) {
+        "SELECT provider, status, reason, rate_limit_reset_at, updated_at, limits_json
+         FROM journal_provider_state WHERE provider = ?1"
+    } else {
+        "SELECT provider, status, reason, rate_limit_reset_at, updated_at, NULL
+         FROM journal_provider_state WHERE provider = ?1"
+    };
     Ok(conn
         .query_row(
-            "SELECT provider, status, reason, rate_limit_reset_at, updated_at
-             FROM journal_provider_state WHERE provider = ?1",
+            sql,
             [provider],
             |row| Ok(parse_provider_status(row)?.status),
         )
@@ -6844,6 +7303,17 @@ fn parse_provider_status(row: &rusqlite::Row<'_>) -> rusqlite::Result<RoutingPro
     let status: String = row.get(1)?;
     let reset: Option<String> = row.get(3)?;
     let updated: String = row.get(4)?;
+    let limits_json: Option<String> = row.get(5)?;
+    let mut limits = limits_json.as_deref().and_then(|raw| {
+        serde_json::from_str::<ProviderLimitSnapshot>(raw)
+            .map_err(|err| {
+                tracing::warn!(%err, "ignoring malformed advisory limits_json in journal_provider_state");
+            })
+            .ok()
+    });
+    if let Some(snapshot) = limits.as_mut() {
+        snapshot.advisory = true;
+    }
     Ok(RoutingProviderStatus {
         status: ProviderStatus {
             provider: row.get(0)?,
@@ -6855,6 +7325,7 @@ fn parse_provider_status(row: &rusqlite::Row<'_>) -> rusqlite::Result<RoutingPro
             reason: row.get(2)?,
             rate_limit_reset_at: reset.as_deref().map(parse_rfc3339),
             updated_at: parse_rfc3339(&updated),
+            limits,
         },
         precheck_failure: status
             .strip_prefix("suspended:")
@@ -7321,3 +7792,45 @@ CREATE TABLE IF NOT EXISTS journal_fallback_transfers (
     FOREIGN KEY (tracker_id, task_id) REFERENCES journal_tasks(tracker_id, task_id) ON DELETE CASCADE
 );
 "#;
+
+fn add_column_if_missing(
+    tx: &rusqlite::Transaction<'_>,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> Result<bool, rusqlite::Error> {
+    let mut stmt = tx.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(false);
+        }
+    }
+    drop(rows);
+    drop(stmt);
+    tx.execute(
+        &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+        [],
+    )?;
+    Ok(true)
+}
+
+fn migrate_journal_v7(tx: &rusqlite::Transaction<'_>) -> Result<(), rusqlite::Error> {
+    add_column_if_missing(tx, "journal_thread_usage", "provider", "TEXT")?;
+    add_column_if_missing(tx, "journal_thread_usage", "quota_group", "TEXT")?;
+    let added_unknown = add_column_if_missing(
+        tx,
+        "journal_thread_usage",
+        "has_unknown_usage",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    if added_unknown {
+        tx.execute(
+            "UPDATE journal_thread_usage SET has_unknown_usage = 1 WHERE last_reported_total_tokens IS NULL",
+            [],
+        )?;
+    }
+    add_column_if_missing(tx, "journal_provider_state", "limits_json", "TEXT")?;
+    Ok(())
+}

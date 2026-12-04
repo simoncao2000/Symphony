@@ -217,6 +217,7 @@ inherit = "none"
             app_server_capability: CapabilityStatus::Supported,
             capabilities: ProviderCapabilities::codex_observed(),
             rate_limit_reset_at: None,
+            limits: None,
         };
         let authorized = authorize_provider_evidence(
             &codex_id,
@@ -227,20 +228,33 @@ inherit = "none"
         .map_err(authorization)?;
         match stdio.call("account/rateLimits/read", Value::Null).await {
             Ok(value) => {
+                let now = Utc::now();
                 let limits: RateLimits = decode(value, "account/rateLimits/read")?;
-                let (limited, reset_at) = limits.active(Utc::now());
+                let snapshot = limits.to_limit_snapshot("codex/account/rateLimits/read", now);
+                availability.limits = snapshot.clone();
+                let (limited, reset_at) = limits.active(now);
                 if limited {
                     availability.rate_limit_reset_at = reset_at.map(|reset| reset.to_rfc3339());
-                    authorize_provider_evidence(
+                    if let Err(err) = authorize_provider_evidence(
                         &codex_id,
                         &self.provider_config,
                         ExecutionMode::Auto,
                         &availability,
-                    )
-                    .map_err(authorization)?;
+                    ) {
+                        let mut mapped = authorization(err);
+                        if let AgentError::RateLimited {
+                            limits: ref mut err_limits,
+                            ..
+                        } = mapped
+                        {
+                            *err_limits = snapshot.map(Box::new);
+                        }
+                        return Err(mapped);
+                    }
                     return Err(AgentError::RateLimited {
                         reset_at,
                         message: "Codex account limit reached".into(),
+                        limits: snapshot.map(Box::new),
                     });
                 }
             }
@@ -610,6 +624,7 @@ fn authorization(error: AuthorizationError) -> AgentError {
                 .ok()
                 .map(|time| time.to_utc()),
             message,
+            limits: None,
         },
         AuthorizationError::ApprovalPolicyMismatch { .. } => denied(message),
         _ => unsupported(message),

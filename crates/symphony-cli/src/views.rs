@@ -1,9 +1,11 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use symphony_core::{
-    ActiveWorkerSummary, CleanupReport, ExecutionMode, JournalEventRecord, JournalState,
-    JournalTaskRecord, ModeSource, ProviderId, ProviderStatus, ReconciliationReport,
-    SchedulerStatus, ServiceMetaRecord, Task, TaskRouteStatus,
+    ActiveWorkerSummary, CleanupReport, ExcludedCandidate, ExecutionMode, FallbackDecision,
+    JournalEventRecord, JournalState, JournalTaskRecord, ModeSource, ProviderId, ProviderStatus,
+    QuotaCooldown, QuotaGroupId, ReconciliationReport, RouteIneligibleKind, SchedulerStatus,
+    ServiceMetaRecord, Task, TaskFallbackSummary, TaskProviderUsage, TaskRouteStatus,
+    UsageCoverage, UsageCoverageKind, UsageReport, WorkflowConfig,
 };
 
 use crate::evidence::ReviewRecord;
@@ -11,6 +13,114 @@ use crate::logging::redact_secrets;
 
 pub const SNAPSHOT_MODE_LIVE: &str = "live";
 pub const SNAPSHOT_MODE_OFFLINE: &str = "offline_last_committed_snapshot";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetEnforcement {
+    Enforced,
+    Advisory,
+}
+
+impl std::fmt::Display for BudgetEnforcement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Enforced => f.write_str("enforced"),
+            Self::Advisory => f.write_str("advisory"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BudgetCeilingView {
+    pub name: String,
+    pub enforcement: BudgetEnforcement,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_allowance: Option<u64>,
+    pub unit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageSummaryView {
+    pub coverage: UsageCoverageKind,
+    pub display: String,
+    pub known_input_tokens: u64,
+    pub known_output_tokens: u64,
+    pub known_total_tokens: u64,
+    pub has_unknown_usage: bool,
+    pub reset_anomaly_detected: bool,
+}
+
+impl From<UsageCoverage> for UsageSummaryView {
+    fn from(usage: UsageCoverage) -> Self {
+        Self {
+            coverage: usage.coverage_kind(),
+            display: format_usage_coverage(&usage),
+            known_input_tokens: usage.known_input_tokens,
+            known_output_tokens: usage.known_output_tokens,
+            known_total_tokens: usage.known_total_tokens,
+            has_unknown_usage: usage.has_unknown_usage,
+            reset_anomaly_detected: usage.reset_anomaly_detected,
+        }
+    }
+}
+
+pub fn format_usage_coverage(usage: &UsageCoverage) -> String {
+    if usage.has_unknown_usage && usage.known_total_tokens == 0 {
+        "unknown".to_owned()
+    } else if usage.has_unknown_usage {
+        format!("{} known (+ unknown)", usage.known_total_tokens)
+    } else {
+        format!("{} tokens", usage.known_total_tokens)
+    }
+}
+
+pub fn env_advisory_token_budget() -> Option<u64> {
+    std::env::var("SYMPHONY_ADVISORY_TOKEN_BUDGET")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderUsageView {
+    pub provider: ProviderId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_group: Option<QuotaGroupId>,
+    pub usage: UsageSummaryView,
+    pub task_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaGroupUsageView {
+    pub quota_group: QuotaGroupId,
+    pub providers: Vec<ProviderId>,
+    pub usage: UsageSummaryView,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_cooldown: Option<QuotaCooldown>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskProviderUsageView {
+    pub provider: ProviderId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_group: Option<QuotaGroupId>,
+    pub usage: UsageSummaryView,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExhaustedLimitView {
+    pub task_id: String,
+    pub identifier: String,
+    pub kind: String,
+    pub enforcement: BudgetEnforcement,
+    pub reason: String,
+}
 
 /// Unified task view combining tracker fields and durable runtime journal metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,6 +134,18 @@ pub struct TaskView {
     pub route: Option<TaskRouteStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<ReviewRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_summary: Option<UsageSummaryView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_usage: Vec<TaskProviderUsageView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_decisions: Vec<FallbackDecision>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_providers: Vec<ExcludedCandidate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub budgets: Vec<BudgetCeilingView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exhausted_limits: Vec<ExhaustedLimitView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,6 +235,20 @@ pub struct StatusView {
     pub last_cleanup: Option<CleanupReport>,
     pub counts: TaskSummaryCounts,
     pub recent_stop_reasons: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub budgets: Vec<BudgetCeilingView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_usage: Option<UsageSummaryView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usage_by_provider: Vec<ProviderUsageView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usage_by_quota_group: Vec<QuotaGroupUsageView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_quota_cooldowns: Vec<QuotaCooldown>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_decisions: Vec<TaskFallbackSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exhausted_limits: Vec<ExhaustedLimitView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,7 +296,11 @@ impl TaskView {
                 symphony_core::TrackerState::Canceled => JournalState::Canceled,
             },
         };
-        Self {
+        let usage_summary = journal.as_ref().map(|j| UsageSummaryView::from(j.usage));
+        let route = journal
+            .as_ref()
+            .and_then(|record| record.route_status.clone());
+        let mut view = Self {
             service_running,
             snapshot_mode: if service_running {
                 SNAPSHOT_MODE_LIVE.to_owned()
@@ -169,12 +309,18 @@ impl TaskView {
             },
             task,
             journal_state,
-            route: journal
-                .as_ref()
-                .and_then(|record| record.route_status.clone()),
+            route,
             journal,
             review,
-        }
+            usage_summary,
+            provider_usage: Vec::new(),
+            fallback_decisions: Vec::new(),
+            failed_providers: Vec::new(),
+            budgets: Vec::new(),
+            exhausted_limits: Vec::new(),
+        };
+        view.refresh_task_budgets_and_exhaustion(None, None);
+        view
     }
 
     pub fn with_route_status(mut self, status: Option<TaskRouteStatus>) -> Self {
@@ -182,7 +328,141 @@ impl TaskView {
             redact_route_reason(&mut status);
             self.route = Some(status);
         }
+        self.refresh_task_budgets_and_exhaustion(None, None);
         self
+    }
+
+    pub fn with_accounting(
+        mut self,
+        provider_usage: Vec<TaskProviderUsage>,
+        mut fallback_decisions: Vec<FallbackDecision>,
+        mut failed_providers: Vec<ExcludedCandidate>,
+        workflow_config: Option<&WorkflowConfig>,
+        env_advisory_budget: Option<u64>,
+    ) -> Self {
+        for decision in &mut fallback_decisions {
+            redact_fallback_decision(decision);
+        }
+        for candidate in &mut failed_providers {
+            candidate.reason = redact_secrets(&candidate.reason);
+        }
+        self.provider_usage = provider_usage
+            .into_iter()
+            .map(|entry| TaskProviderUsageView {
+                provider: entry.provider,
+                quota_group: entry.quota_group,
+                usage: UsageSummaryView::from(entry.usage),
+            })
+            .collect();
+        self.fallback_decisions = fallback_decisions;
+        self.failed_providers = failed_providers;
+        self.refresh_task_budgets_and_exhaustion(workflow_config, env_advisory_budget);
+        self
+    }
+
+    fn refresh_task_budgets_and_exhaustion(
+        &mut self,
+        workflow_config: Option<&WorkflowConfig>,
+        env_advisory_budget: Option<u64>,
+    ) {
+        self.budgets.clear();
+        if let Some(j) = &self.journal {
+            let max_turns = workflow_config.map(|cfg| {
+                u64::from(cfg.agent.max_task_turns)
+                    .saturating_add(u64::from(j.extra_turns_allowance))
+            });
+            self.budgets.push(BudgetCeilingView {
+                name: "task_turns".to_owned(),
+                enforcement: BudgetEnforcement::Enforced,
+                limit: max_turns,
+                used: Some(u64::from(j.task_turns_used)),
+                extra_allowance: (j.extra_turns_allowance > 0)
+                    .then_some(u64::from(j.extra_turns_allowance)),
+                unit: "turns".to_owned(),
+                detail: None,
+            });
+
+            let max_seconds = workflow_config.map(|cfg| {
+                cfg.agent
+                    .task_timeout_seconds
+                    .saturating_add(j.extra_seconds_allowance)
+            });
+            self.budgets.push(BudgetCeilingView {
+                name: "task_execution_time".to_owned(),
+                enforcement: BudgetEnforcement::Enforced,
+                limit: max_seconds,
+                used: Some(j.active_execution_ms / 1000),
+                extra_allowance: (j.extra_seconds_allowance > 0)
+                    .then_some(j.extra_seconds_allowance),
+                unit: "seconds".to_owned(),
+                detail: None,
+            });
+
+            let advisory_base = env_advisory_budget
+                .or_else(|| workflow_config.and_then(|cfg| cfg.agent.advisory_token_budget));
+            let advisory_limit =
+                advisory_base.map(|base| base.saturating_add(j.extra_tokens_allowance));
+            let known_used = (!j.usage.has_unknown_usage || j.usage.known_total_tokens > 0)
+                .then_some(j.usage.known_total_tokens);
+            self.budgets.push(BudgetCeilingView {
+                name: "advisory_token_budget".to_owned(),
+                enforcement: BudgetEnforcement::Advisory,
+                limit: advisory_limit,
+                used: known_used,
+                extra_allowance: (j.extra_tokens_allowance > 0).then_some(j.extra_tokens_allowance),
+                unit: "tokens".to_owned(),
+                detail: Some(format!("coverage={}", j.usage.coverage_kind())),
+            });
+        }
+
+        self.exhausted_limits.clear();
+        if self.journal_state == JournalState::BudgetExhausted {
+            let reason = self
+                .journal
+                .as_ref()
+                .and_then(|j| j.block_reason.clone())
+                .unwrap_or_else(|| "task budget exhausted".to_owned());
+            let enforcement = if reason.to_ascii_lowercase().contains("advisory token") {
+                BudgetEnforcement::Advisory
+            } else {
+                BudgetEnforcement::Enforced
+            };
+            self.exhausted_limits.push(ExhaustedLimitView {
+                task_id: self.task.id.as_str().to_owned(),
+                identifier: self.task.identifier.clone(),
+                kind: "budget_exhausted".to_owned(),
+                enforcement,
+                reason,
+            });
+        }
+
+        let exhausted_fallback_reason = self
+            .fallback_decisions
+            .last()
+            .filter(|decision| decision.exhausted)
+            .map(|decision| {
+                decision
+                    .stop_reason
+                    .clone()
+                    .unwrap_or_else(|| decision.trigger_reason.clone())
+            })
+            .or_else(|| {
+                self.route
+                    .as_ref()
+                    .filter(|route| {
+                        route.ineligible_kind == Some(RouteIneligibleKind::FallbackExhausted)
+                    })
+                    .and_then(|route| route.reason.clone())
+            });
+        if let Some(reason) = exhausted_fallback_reason {
+            self.exhausted_limits.push(ExhaustedLimitView {
+                task_id: self.task.id.as_str().to_owned(),
+                identifier: self.task.identifier.clone(),
+                kind: "fallback_exhausted".to_owned(),
+                enforcement: BudgetEnforcement::Enforced,
+                reason,
+            });
+        }
     }
 }
 
@@ -252,6 +532,13 @@ pub fn build_live_status_view(
         last_cleanup: scheduler.last_cleanup,
         counts: summarize_counts(views),
         recent_stop_reasons: scheduler.recent_stop_reasons,
+        budgets: Vec::new(),
+        total_usage: None,
+        usage_by_provider: Vec::new(),
+        usage_by_quota_group: Vec::new(),
+        active_quota_cooldowns: Vec::new(),
+        fallback_decisions: Vec::new(),
+        exhausted_limits: Vec::new(),
     }
 }
 
@@ -305,6 +592,275 @@ pub fn build_offline_status_view(
         last_cleanup: None,
         counts: summarize_counts(views),
         recent_stop_reasons: std::collections::BTreeMap::new(),
+        budgets: Vec::new(),
+        total_usage: None,
+        usage_by_provider: Vec::new(),
+        usage_by_quota_group: Vec::new(),
+        active_quota_cooldowns: Vec::new(),
+        fallback_decisions: Vec::new(),
+        exhausted_limits: Vec::new(),
+    }
+}
+
+impl StatusView {
+    pub fn apply_accounting(
+        &mut self,
+        usage_report: UsageReport,
+        mut active_cooldowns: Vec<QuotaCooldown>,
+        mut fallback_decisions: Vec<TaskFallbackSummary>,
+        views: &[TaskView],
+        workflow_config: Option<&WorkflowConfig>,
+        env_advisory_budget: Option<u64>,
+    ) {
+        for status in &mut self.provider_statuses {
+            if let Some(reason) = status.reason.as_mut() {
+                *reason = redact_secrets(reason);
+            }
+        }
+        if let Some(status) = self.provider_status.as_mut()
+            && let Some(reason) = status.reason.as_mut()
+        {
+            *reason = redact_secrets(reason);
+        }
+
+        let mut total = UsageCoverage::default();
+        let mut saw_any_journal = false;
+        for view in views {
+            if let Some(j) = &view.journal {
+                saw_any_journal = true;
+                total.merge(j.usage);
+            }
+        }
+        if !saw_any_journal && !usage_report.providers.is_empty() {
+            saw_any_journal = true;
+            for entry in &usage_report.providers {
+                total.merge(entry.usage);
+            }
+        }
+        self.total_usage = saw_any_journal.then(|| UsageSummaryView::from(total));
+
+        self.usage_by_provider = usage_report
+            .providers
+            .into_iter()
+            .map(|entry| ProviderUsageView {
+                provider: entry.provider,
+                quota_group: entry.quota_group,
+                usage: UsageSummaryView::from(entry.usage),
+                task_count: entry.task_count,
+            })
+            .collect();
+
+        self.usage_by_quota_group = usage_report
+            .quota_groups
+            .into_iter()
+            .map(|mut entry| {
+                if let Some(cd) = entry.active_cooldown.as_mut() {
+                    cd.reason = redact_secrets(&cd.reason);
+                }
+                QuotaGroupUsageView {
+                    quota_group: entry.quota_group,
+                    providers: entry.providers,
+                    usage: UsageSummaryView::from(entry.usage),
+                    active_cooldown: entry.active_cooldown,
+                }
+            })
+            .collect();
+
+        for cd in &mut active_cooldowns {
+            cd.reason = redact_secrets(&cd.reason);
+        }
+        self.active_quota_cooldowns = active_cooldowns;
+
+        for summary in &mut fallback_decisions {
+            redact_fallback_decision(&mut summary.decision);
+            for candidate in &mut summary.failed_providers {
+                candidate.reason = redact_secrets(&candidate.reason);
+            }
+        }
+        self.fallback_decisions = fallback_decisions;
+
+        // Build exhausted_limits from BudgetExhausted tasks and exhausted fallback decisions.
+        let id_map: std::collections::HashMap<&str, &str> = views
+            .iter()
+            .map(|v| (v.task.id.as_str(), v.task.identifier.as_str()))
+            .collect();
+        let mut exhausted = Vec::new();
+        let mut fallback_exhausted_tasks = std::collections::HashSet::new();
+        for view in views {
+            if view.journal_state == JournalState::BudgetExhausted {
+                let reason = view
+                    .journal
+                    .as_ref()
+                    .and_then(|j| j.block_reason.clone())
+                    .unwrap_or_else(|| "task budget exhausted".to_owned());
+                let enforcement = if reason.to_ascii_lowercase().contains("advisory token") {
+                    BudgetEnforcement::Advisory
+                } else {
+                    BudgetEnforcement::Enforced
+                };
+                exhausted.push(ExhaustedLimitView {
+                    task_id: view.task.id.as_str().to_owned(),
+                    identifier: view.task.identifier.clone(),
+                    kind: "budget_exhausted".to_owned(),
+                    enforcement,
+                    reason,
+                });
+            }
+        }
+        for summary in &self.fallback_decisions {
+            if summary.decision.exhausted {
+                let task_id = summary.decision.task_id.as_str().to_owned();
+                let identifier = id_map
+                    .get(task_id.as_str())
+                    .copied()
+                    .unwrap_or(task_id.as_str())
+                    .to_owned();
+                let reason = summary
+                    .decision
+                    .stop_reason
+                    .clone()
+                    .unwrap_or_else(|| summary.decision.trigger_reason.clone());
+                fallback_exhausted_tasks.insert(task_id.clone());
+                exhausted.push(ExhaustedLimitView {
+                    task_id,
+                    identifier,
+                    kind: "fallback_exhausted".to_owned(),
+                    enforcement: BudgetEnforcement::Enforced,
+                    reason,
+                });
+            }
+        }
+        for route in &self.route_diagnostics {
+            if route.ineligible_kind == Some(RouteIneligibleKind::FallbackExhausted)
+                && !fallback_exhausted_tasks.contains(route.task_id.as_str())
+            {
+                exhausted.push(ExhaustedLimitView {
+                    task_id: route.task_id.as_str().to_owned(),
+                    identifier: route.identifier.clone(),
+                    kind: "fallback_exhausted".to_owned(),
+                    enforcement: BudgetEnforcement::Enforced,
+                    reason: route
+                        .reason
+                        .clone()
+                        .unwrap_or_else(|| "authorized fallback alternatives exhausted".to_owned()),
+                });
+            }
+        }
+        exhausted.sort_by(|a, b| {
+            a.identifier
+                .cmp(&b.identifier)
+                .then_with(|| a.kind.cmp(&b.kind))
+        });
+        self.exhausted_limits = exhausted;
+
+        // Build enforced vs advisory ceiling summary.
+        let mut budgets = Vec::new();
+        let global_limit = workflow_config
+            .map(|cfg| u64::from(cfg.agent.max_concurrent_agents))
+            .or_else(|| self.max_concurrent_agents.map(u64::from));
+        if let Some(limit) = global_limit {
+            budgets.push(BudgetCeilingView {
+                name: "max_concurrent_agents".to_owned(),
+                enforcement: BudgetEnforcement::Enforced,
+                limit: Some(limit),
+                used: Some(self.active_workers.len() as u64),
+                extra_allowance: None,
+                unit: "workers".to_owned(),
+                detail: None,
+            });
+        }
+        if let Some(cfg) = workflow_config {
+            for (state, limit) in &cfg.agent.max_concurrent_agents_by_state {
+                let used = self
+                    .active_workers
+                    .iter()
+                    .filter(|w| w.tracker_state.as_str() == state.as_str())
+                    .count() as u64;
+                budgets.push(BudgetCeilingView {
+                    name: format!("max_concurrent_agents_by_state.{state}"),
+                    enforcement: BudgetEnforcement::Enforced,
+                    limit: Some(u64::from(*limit)),
+                    used: Some(used),
+                    extra_allowance: None,
+                    unit: "workers".to_owned(),
+                    detail: None,
+                });
+            }
+            for (provider, provider_cfg) in &cfg.providers {
+                if let Some(limit) = provider_cfg.max_concurrent_agents {
+                    let used = self
+                        .active_workers
+                        .iter()
+                        .filter(|w| w.provider == *provider)
+                        .count() as u64;
+                    budgets.push(BudgetCeilingView {
+                        name: format!("provider.{provider}.max_concurrent_agents"),
+                        enforcement: BudgetEnforcement::Enforced,
+                        limit: Some(u64::from(limit)),
+                        used: Some(used),
+                        extra_allowance: None,
+                        unit: "workers".to_owned(),
+                        detail: None,
+                    });
+                }
+            }
+            budgets.push(BudgetCeilingView {
+                name: "max_task_turns".to_owned(),
+                enforcement: BudgetEnforcement::Enforced,
+                limit: Some(u64::from(cfg.agent.max_task_turns)),
+                used: None,
+                extra_allowance: None,
+                unit: "turns".to_owned(),
+                detail: Some("per task (+ operator extra_turns_allowance)".to_owned()),
+            });
+            budgets.push(BudgetCeilingView {
+                name: "task_timeout_seconds".to_owned(),
+                enforcement: BudgetEnforcement::Enforced,
+                limit: Some(cfg.agent.task_timeout_seconds),
+                used: None,
+                extra_allowance: None,
+                unit: "seconds".to_owned(),
+                detail: Some("per task (+ operator extra_seconds_allowance)".to_owned()),
+            });
+        }
+        let advisory_limit = env_advisory_budget
+            .or_else(|| workflow_config.and_then(|cfg| cfg.agent.advisory_token_budget));
+        budgets.push(BudgetCeilingView {
+            name: "advisory_token_budget".to_owned(),
+            enforcement: BudgetEnforcement::Advisory,
+            limit: advisory_limit,
+            used: None,
+            extra_allowance: None,
+            unit: "tokens".to_owned(),
+            detail: Some(if advisory_limit.is_some() {
+                "per task (+ operator extra_tokens_allowance); delayed/partial provider counts"
+                    .to_owned()
+            } else {
+                "unconfigured; provider token reports remain advisory".to_owned()
+            }),
+        });
+        budgets.push(BudgetCeilingView {
+            name: "provider_reported_limits".to_owned(),
+            enforcement: BudgetEnforcement::Advisory,
+            limit: None,
+            used: None,
+            extra_allowance: None,
+            unit: "percent".to_owned(),
+            detail: Some(
+                "provider-reported quota windows are advisory and may be unknown".to_owned(),
+            ),
+        });
+        self.budgets = budgets;
+    }
+}
+
+fn redact_fallback_decision(decision: &mut FallbackDecision) {
+    decision.trigger_reason = redact_secrets(&decision.trigger_reason);
+    if let Some(stop) = decision.stop_reason.as_mut() {
+        *stop = redact_secrets(stop);
+    }
+    for candidate in &mut decision.excluded_candidates {
+        candidate.reason = redact_secrets(&candidate.reason);
     }
 }
 

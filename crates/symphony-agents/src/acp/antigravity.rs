@@ -4,15 +4,18 @@ use std::{
     collections::BTreeMap,
     env, fs, io,
     path::{Path, PathBuf},
+    process::Stdio,
     time::Duration,
 };
 
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use symphony_core::{
     agent::{AdapterBuildContext, Agent, AgentError, AgentFactory, RunContext, Session},
     policy::{
         AccountClass, AccountObservation, AuthorizedExecution, Availability, CapabilityStatus,
-        ModelCapability, ModelId, ProviderCapabilities, ProviderId, ReasoningEffort,
+        ModelCapability, ModelId, ProviderCapabilities, ProviderId, ProviderLimitSnapshot,
+        ProviderLimitWindow, ReasoningEffort,
     },
     tracker::BoxFuture,
     workflow::ProviderConfig,
@@ -35,6 +38,7 @@ pub const ANTIGRAVITY_ACP_PROVIDER_ID: &str = "antigravity-acp";
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const DISCOVERY_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
+const AGY_USAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 const FORBIDDEN_FLAGS: [&str; 7] = [
     "--dangerously-skip-permissions",
@@ -377,6 +381,7 @@ impl AntigravityAcpAgent {
             app_server_capability: CapabilityStatus::Supported,
             capabilities: antigravity_acp_capabilities(),
             rate_limit_reset_at: None,
+            limits: None,
         };
         let authorized = AuthorizedExecution {
             provider,
@@ -387,6 +392,35 @@ impl AntigravityAcpAgent {
             approval_policy: self.provider_config.approval_policy.clone(),
         };
         Ok((session.session_id, availability, authorized))
+    }
+
+    async fn probe_agy_usage_limits(&self) -> Option<ProviderLimitSnapshot> {
+        if !is_real_agy_command(&self.executable, &self.provider_config.command) {
+            return None;
+        }
+        let mut command = Command::new(&self.executable);
+        command
+            .args(["usage", "--json"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .env_clear();
+        if let Some(home) = env::var_os("HOME") {
+            command.env("HOME", home);
+        }
+        let path_env = env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+        command.env("PATH", path_env).envs(GIT_ENV);
+
+        let output = timeout(AGY_USAGE_PROBE_TIMEOUT, command.output())
+            .await
+            .ok()?
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let raw = std::str::from_utf8(&output.stdout).ok()?;
+        parse_agy_usage_json(raw, Utc::now())
     }
 
     async fn open_session(&self, context: RunContext) -> Result<AcpSession, AgentError> {
@@ -446,7 +480,7 @@ impl Agent for AntigravityAcpAgent {
     fn discover(&self) -> BoxFuture<'_, Result<Availability, AgentError>> {
         Box::pin(async {
             let (mut transport, cwd) = self.launch(None)?;
-            let result = timeout(self.timeout, async {
+            let mut result = timeout(self.timeout, async {
                 let (session_id, availability, _) = self.handshake(&mut transport, &cwd).await?;
                 let _ = transport
                     .call_with_timeout(
@@ -460,6 +494,11 @@ impl Agent for AntigravityAcpAgent {
             .await
             .unwrap_or_else(|_| Err(retry("Antigravity ACP discovery timed out")));
             transport.close().await?;
+            if let Ok(availability) = result.as_mut()
+                && availability.limits.is_none()
+            {
+                availability.limits = self.probe_agy_usage_limits().await;
+            }
             result
         })
     }
@@ -692,4 +731,99 @@ fn resolve_command(command: Option<&str>) -> Result<PathBuf, AgentError> {
 
 fn local_io(error: io::Error) -> AgentError {
     retry(format!("private Antigravity ACP setup failed: {error}"))
+}
+
+fn is_real_agy_command(executable: &Path, command: &[String]) -> bool {
+    let matches_agy = |path: &Path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name == "agy" || name == "agy.exe")
+    };
+    let configured_ok = command
+        .first()
+        .is_some_and(|arg0| matches_agy(Path::new(arg0)));
+    configured_ok && matches_agy(executable)
+}
+
+/// Pure parser for `agy usage --json` output into an advisory `ProviderLimitSnapshot`.
+///
+/// Extracts only non-PII quota window fields (`displayName`/`bucketId`, `remainingFraction`,
+/// `resetTime`, optional `status`, optional `planType`). Returns `None` on empty, malformed,
+/// or window-less payloads so callers preserve `unknown` instead of fabricating 0%.
+pub fn parse_agy_usage_json(
+    raw: &str,
+    observed_at: DateTime<Utc>,
+) -> Option<ProviderLimitSnapshot> {
+    let value: Value = serde_json::from_str(raw.trim()).ok()?;
+    let entries = value
+        .get("buckets")
+        .or_else(|| value.get("groups"))
+        .and_then(Value::as_array)?;
+
+    let mut windows = Vec::new();
+    for entry in entries {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let Some(name) = obj
+            .get("displayName")
+            .or_else(|| obj.get("bucketId"))
+            .or_else(|| obj.get("name"))
+            .or_else(|| obj.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        else {
+            continue;
+        };
+        let used_percent = obj
+            .get("remainingFraction")
+            .and_then(Value::as_f64)
+            .filter(|fraction| fraction.is_finite())
+            .map(|remaining| (1.0 - remaining).clamp(0.0, 1.0) * 100.0);
+        let resets_at = obj.get("resetTime").and_then(|reset| {
+            reset
+                .as_str()
+                .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
+                .map(|dt| dt.with_timezone(&Utc))
+                .or_else(|| {
+                    reset
+                        .as_i64()
+                        .and_then(|secs| DateTime::from_timestamp(secs, 0))
+                })
+        });
+        let status = obj
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if used_percent.is_none() && resets_at.is_none() && status.is_none() {
+            continue;
+        }
+        windows.push(ProviderLimitWindow {
+            name: name.to_owned(),
+            used_percent,
+            window_duration_mins: obj.get("windowDurationMins").and_then(Value::as_u64),
+            resets_at,
+            status,
+        });
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    let plan_type = value
+        .get("planType")
+        .or_else(|| value.get("plan"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    Some(ProviderLimitSnapshot {
+        windows,
+        plan_type,
+        advisory: true,
+        source: "antigravity/agy-usage".to_owned(),
+        observed_at,
+    })
 }

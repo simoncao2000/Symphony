@@ -8,8 +8,8 @@ use symphony_agents::claude::ClaudeAgentFactory;
 use symphony_agents::{AntigravityAcpAgentFactory, CodexAgentFactory, OpenCodeAgentFactory};
 use symphony_core::{
     AdapterBuildContext, AdapterRegistry, AgentError, AuthorizationError, BoxFuture, ExecutionMode,
-    ProviderConfig, ProviderId, RouteCheckOutcome, RouteIneligibleKind, RoutePrecheck,
-    WorkflowConfig, authorize_provider_discovery,
+    ProviderConfig, ProviderId, ProviderLimitSnapshot, RouteCheckOutcome, RouteIneligibleKind,
+    RoutePrecheck, WorkflowConfig, authorize_provider_discovery,
 };
 
 use crate::logging::redact_and_bound;
@@ -134,9 +134,11 @@ impl RoutePrecheck for RegistryRoutePrecheck {
                         });
                     }
                 };
+            let observed_limits = availability.limits.clone();
             match authorize_provider_discovery(provider, config, mode, &availability) {
                 Ok(execution) => RouteCheckOutcome::Eligible {
                     execution: Some(execution),
+                    limits: observed_limits,
                 },
                 Err(error) => match error {
                     AuthorizationError::ModelCatalogUnavailable
@@ -144,10 +146,14 @@ impl RoutePrecheck for RegistryRoutePrecheck {
                     | AuthorizationError::UnsupportedReasoningEffort { .. }
                     | AuthorizationError::MissingRequiredEffort { .. }
                     | AuthorizationError::MissingRequiredCapabilities { .. }
-                    | AuthorizationError::CapabilityNotSupported { .. } => {
-                        rejected(RouteIneligibleKind::MissingCapability, error)
+                    | AuthorizationError::CapabilityNotSupported { .. } => rejected_with_limits(
+                        RouteIneligibleKind::MissingCapability,
+                        error,
+                        observed_limits,
+                    ),
+                    _ => {
+                        agent_rejection_with_limits(map_authorization_error(error), observed_limits)
                     }
-                    _ => agent_rejection(map_authorization_error(error)),
                 },
             }
         })
@@ -155,40 +161,62 @@ impl RoutePrecheck for RegistryRoutePrecheck {
 }
 
 fn rejected(kind: RouteIneligibleKind, error: impl std::fmt::Display) -> RouteCheckOutcome {
+    rejected_with_limits(kind, error, None)
+}
+
+fn rejected_with_limits(
+    kind: RouteIneligibleKind,
+    error: impl std::fmt::Display,
+    limits: Option<ProviderLimitSnapshot>,
+) -> RouteCheckOutcome {
     RouteCheckOutcome::Ineligible {
         kind,
         reason: redact_and_bound(&error.to_string(), 1024),
         rate_limit_reset_at: None,
         suspend_provider: false,
+        limits,
     }
 }
 
 fn agent_rejection(error: AgentError) -> RouteCheckOutcome {
+    agent_rejection_with_limits(error, None)
+}
+
+fn agent_rejection_with_limits(
+    error: AgentError,
+    fallback_limits: Option<ProviderLimitSnapshot>,
+) -> RouteCheckOutcome {
     if matches!(error, AgentError::Transient { .. }) {
         return RouteCheckOutcome::Transient {
             reason: redact_and_bound(&error.to_string(), 1024),
         };
     }
-    let (kind, rate_limit_reset_at, suspend_provider) = match &error {
+    let (kind, rate_limit_reset_at, suspend_provider, error_limits) = match &error {
         AgentError::Authentication { .. } => {
-            (RouteIneligibleKind::AuthenticationFailed, None, true)
+            (RouteIneligibleKind::AuthenticationFailed, None, true, None)
         }
         AgentError::PermissionDenied { .. } => {
-            (RouteIneligibleKind::ConfinementFailed, None, false)
+            (RouteIneligibleKind::ConfinementFailed, None, false, None)
         }
-        AgentError::RateLimited { reset_at, .. } => {
-            (RouteIneligibleKind::RateLimited, *reset_at, false)
-        }
+        AgentError::RateLimited {
+            reset_at, limits, ..
+        } => (
+            RouteIneligibleKind::RateLimited,
+            *reset_at,
+            false,
+            limits.as_deref().cloned(),
+        ),
         AgentError::ProtocolMismatch { .. } | AgentError::TeardownUnconfirmed { .. } => {
-            (RouteIneligibleKind::Unavailable, None, true)
+            (RouteIneligibleKind::Unavailable, None, true, None)
         }
-        _ => (RouteIneligibleKind::Unavailable, None, false),
+        _ => (RouteIneligibleKind::Unavailable, None, false, None),
     };
     RouteCheckOutcome::Ineligible {
         kind,
         reason: redact_and_bound(&error.to_string(), 1024),
         rate_limit_reset_at,
         suspend_provider,
+        limits: error_limits.or(fallback_limits),
     }
 }
 
@@ -204,6 +232,7 @@ fn map_authorization_error(error: AuthorizationError) -> AgentError {
                 .ok()
                 .map(|time| time.to_utc()),
             message,
+            limits: None,
         },
         AuthorizationError::ApprovalPolicyMismatch { .. } => {
             AgentError::PermissionDenied { message }

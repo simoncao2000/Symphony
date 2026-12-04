@@ -787,9 +787,11 @@ impl AutonomousWorker {
 
         let mut session_turns_used: u32 = 0;
         let mut remaining_task_turns = launch.remaining_task_turns;
-        let effective_token_budget = self
-            .effective_advisory_token_budget(&tracker_id, &task_id)
+        let mut effective_token_budget = self
+            .effective_advisory_token_budget(&workflow.config, &tracker_id, &task_id)
             .await;
+        let mut local_thread_hw: std::collections::HashMap<String, u64> =
+            std::collections::HashMap::new();
 
         let ready_summary: String;
 
@@ -1222,35 +1224,71 @@ impl AutonomousWorker {
                                 });
                             }
                             SessionEvent::UsageUpdated { thread_id, snapshot } => {
-                                if let Ok(coverage) = self.journal.record_thread_usage(
-                                    &tracker_id, &task_id, &thread_id, snapshot, Utc::now(),
-                                ).await
-                                    && let Some(limit) = effective_token_budget
-                                    && coverage.known_total_tokens > limit
+                                let _ = event_tx
+                                    .send(WorkerEventEnvelope {
+                                        tracker_id: tracker_id.clone(),
+                                        task_id: task_id.clone(),
+                                        generation,
+                                        event: WorkerEvent::UsageUpdated {
+                                            thread_id: thread_id.clone(),
+                                            snapshot,
+                                        },
+                                    })
+                                    .await;
+                                if let Some((limit, known_total)) = effective_token_budget.as_mut()
+                                    && snapshot.has_known_counts()
                                 {
-                                    let _ = tokio::time::timeout(INTERRUPT_TIMEOUT, session.interrupt()).await;
-                                    if !self.close_provider_session(session, &event_tx, &launch).await {
+                                    let rep_in = snapshot.input_tokens.unwrap_or(0);
+                                    let rep_out = snapshot.output_tokens.unwrap_or(0);
+                                    let rep_total = snapshot
+                                        .total_tokens
+                                        .unwrap_or_else(|| rep_in.saturating_add(rep_out));
+                                    let hw = local_thread_hw.entry(thread_id).or_insert(0);
+                                    let delta = rep_total.saturating_sub(*hw);
+                                    *hw = (*hw).saturating_add(delta);
+                                    *known_total = (*known_total).saturating_add(delta);
+                                    if *known_total > *limit {
+                                        let _ = tokio::time::timeout(
+                                            INTERRUPT_TIMEOUT,
+                                            session.interrupt(),
+                                        )
+                                        .await;
+                                        if !self
+                                            .close_provider_session(session, &event_tx, &launch)
+                                            .await
+                                        {
+                                            return;
+                                        }
+                                        let reason = format!(
+                                            "advisory token budget exhausted ({}/{} tokens)",
+                                            *known_total, *limit
+                                        );
+                                        let receipt = publish_agent_receipt(
+                                            &receipt_path,
+                                            &task_id,
+                                            generation,
+                                            &record.worktree_path,
+                                            &reason,
+                                        );
+                                        drop(agent_lock);
+                                        self.run_after_run_best_effort(
+                                            &workflow, &manager, &record, &launch,
+                                        )
+                                        .await;
+                                        self.emit_budget_exhausted(
+                                            &event_tx, &launch, reason, receipt,
+                                        )
+                                        .await;
                                         return;
                                     }
-                                    let reason = format!(
-                                        "advisory token budget exhausted ({}/{limit} tokens)",
-                                        coverage.known_total_tokens
-                                    );
-                                    let receipt = publish_agent_receipt(
-                                        &receipt_path,
-                                        &task_id,
-                                        generation,
-                                        &record.worktree_path,
-                                        &reason,
-                                    );
-                                    drop(agent_lock);
-                                    self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
-                                        .await;
-                                    self.emit_budget_exhausted(&event_tx, &launch, reason, receipt).await;
-                                    return;
                                 }
                             }
-                            SessionEvent::RateLimitUpdated { reset_at, detail } => {
+                            SessionEvent::RateLimitUpdated {
+                                reset_at,
+                                detail,
+                                active,
+                                limits,
+                            } => {
                                 let _ = event_tx
                                     .send(WorkerEventEnvelope {
                                         tracker_id: tracker_id.clone(),
@@ -1259,6 +1297,8 @@ impl AutonomousWorker {
                                         event: WorkerEvent::RateLimitUpdated {
                                             reset_at,
                                             detail: redact_and_bound(&detail, 512),
+                                            active,
+                                            limits,
                                         },
                                     })
                                     .await;
@@ -2155,18 +2195,22 @@ impl AutonomousWorker {
 
     async fn effective_advisory_token_budget(
         &self,
+        workflow: &symphony_core::WorkflowConfig,
         tracker_id: &symphony_core::TrackerId,
         task_id: &symphony_core::TaskId,
-    ) -> Option<u64> {
-        let base = self.advisory_token_budget?;
-        let extra = self
+    ) -> Option<(u64, u64)> {
+        let base = self
+            .advisory_token_budget
+            .or(workflow.agent.advisory_token_budget)?;
+        let task = self
             .journal
             .get_task(tracker_id, task_id)
             .await
             .ok()
-            .flatten()
-            .map_or(0, |r| r.extra_tokens_allowance);
-        Some(base.saturating_add(extra))
+            .flatten();
+        let extra = task.as_ref().map_or(0, |r| r.extra_tokens_allowance);
+        let initial_known_total = task.as_ref().map_or(0, |r| r.usage.known_total_tokens);
+        Some((base.saturating_add(extra), initial_known_total))
     }
 
     async fn close_provider_session(
@@ -2694,9 +2738,14 @@ fn redact_agent_error(error: AgentError) -> AgentError {
         AgentError::Transient { message } => AgentError::Transient {
             message: redact_and_bound(&message, 1024),
         },
-        AgentError::RateLimited { reset_at, message } => AgentError::RateLimited {
+        AgentError::RateLimited {
+            reset_at,
+            message,
+            limits,
+        } => AgentError::RateLimited {
             reset_at,
             message: redact_and_bound(&message, 1024),
+            limits,
         },
         AgentError::Authentication { message } => AgentError::Authentication {
             message: redact_and_bound(&message, 1024),

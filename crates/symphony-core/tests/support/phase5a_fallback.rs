@@ -211,8 +211,12 @@ impl RoutePrecheck for Precheck {
                 reason: "fixture lacks required capability".to_owned(),
                 rate_limit_reset_at: None,
                 suspend_provider: false,
+                limits: None,
             },
-            _ => RouteCheckOutcome::Eligible { execution: None },
+            _ => RouteCheckOutcome::Eligible {
+                execution: None,
+                limits: None,
+            },
         };
         let delay = self.delays.get(provider.as_str()).copied();
         Box::pin(async move {
@@ -230,6 +234,7 @@ fn rate_limit(now: DateTime<Utc>) -> RouteCheckOutcome {
         reason: "scripted rate limit".to_owned(),
         rate_limit_reset_at: Some(now + chrono::Duration::minutes(5)),
         suspend_provider: false,
+        limits: None,
     }
 }
 
@@ -662,6 +667,7 @@ async fn authentication_remains_the_trigger_after_reopening_the_journal() {
         reason: "fixture authentication failed".to_owned(),
         rate_limit_reset_at: None,
         suspend_provider: true,
+        limits: None,
     };
     let task = task();
     let journal = Journal::new(ProjectDb::open_inline(&path).unwrap()).unwrap();

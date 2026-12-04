@@ -9,7 +9,7 @@ use crate::interaction::ExecutionMode;
 use crate::journal::{ProviderHealth, QuotaCooldown, RoutingProviderStatus};
 use crate::policy::{
     AccountClass, AuthorizedExecution, FailureClass, ModelId, ProfileName, ProviderId,
-    QuotaGroupId, ReasoningEffort, TaskCategory,
+    ProviderLimitSnapshot, QuotaGroupId, ReasoningEffort, TaskCategory,
 };
 use crate::tracker::{BoxFuture, Task};
 use crate::workflow::{ProviderConfig, WorkflowConfig};
@@ -435,10 +435,11 @@ impl TaskRouteStatus {
 }
 
 /// Result of running provider pre-dispatch checks outside scheduler transactions.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RouteCheckOutcome {
     Eligible {
         execution: Option<AuthorizedExecution>,
+        limits: Option<ProviderLimitSnapshot>,
     },
     Transient {
         reason: String,
@@ -448,6 +449,7 @@ pub enum RouteCheckOutcome {
         reason: String,
         rate_limit_reset_at: Option<DateTime<Utc>>,
         suspend_provider: bool,
+        limits: Option<ProviderLimitSnapshot>,
     },
 }
 

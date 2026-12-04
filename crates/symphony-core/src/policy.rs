@@ -1,6 +1,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -571,8 +572,44 @@ impl ProviderCapabilities {
     }
 }
 
+/// A provider-reported quota window. Absent fields are unknown.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderLimitWindow {
+    pub name: String,
+    pub used_percent: Option<f64>,
+    pub window_duration_mins: Option<u64>,
+    pub resets_at: Option<DateTime<Utc>>,
+    pub status: Option<String>,
+}
+
+/// An advisory observation without account identifiers or credentials.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderLimitSnapshot {
+    pub windows: Vec<ProviderLimitWindow>,
+    pub plan_type: Option<String>,
+    pub advisory: bool,
+    pub source: String,
+    pub observed_at: DateTime<Utc>,
+}
+
+impl ProviderLimitSnapshot {
+    pub fn new(
+        source: &str,
+        observed_at: DateTime<Utc>,
+        windows: Vec<ProviderLimitWindow>,
+    ) -> Self {
+        Self {
+            windows,
+            plan_type: None,
+            advisory: true,
+            source: source.to_owned(),
+            observed_at,
+        }
+    }
+}
+
 /// Provider discovery snapshot evaluated against `WorkflowConfig` / `ProviderConfig`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Availability {
     #[serde(default = "ProviderId::codex")]
     pub provider: ProviderId,
@@ -583,6 +620,8 @@ pub struct Availability {
     #[serde(default)]
     pub capabilities: ProviderCapabilities,
     pub rate_limit_reset_at: Option<String>,
+    #[serde(default)]
+    pub limits: Option<ProviderLimitSnapshot>,
 }
 
 /// Proof-carrying authorization output produced by `authorize_discovery` /
