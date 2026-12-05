@@ -28,7 +28,7 @@ use tokio::sync::mpsc;
 use tracing::{error, info, warn};
 
 use crate::adapters::{RegistryRoutePrecheck, production_registry};
-use crate::evidence::ReviewRecord;
+use crate::evidence::{ReviewRecord, find_reusable_passing_evidence};
 use crate::ipc::{IpcRequest, IpcResponse};
 use crate::logging::{MAX_FEEDBACK_BYTES, RotatingLogWriter, redact_and_bound, redact_secrets};
 use crate::project::{ProjectLock, ProjectPaths};
@@ -1915,6 +1915,28 @@ async fn dispatch_ipc(
                         .task_provider_usage(tracker.tracker_id(), &task.id)
                         .await
                         .unwrap_or_default();
+                    let stage_usage = journal
+                        .task_stage_usage(tracker.tracker_id(), &task.id)
+                        .await
+                        .unwrap_or_default();
+                    let chain_usage = if task.chain.is_some()
+                        && let ServiceTracker::Local(local) = tracker
+                    {
+                        let chain_ids = local
+                            .plan_chain_task_ids(&task.id)
+                            .await
+                            .unwrap_or_default();
+                        if chain_ids.is_empty() {
+                            None
+                        } else {
+                            journal
+                                .chain_usage_summary(tracker.tracker_id(), &chain_ids)
+                                .await
+                                .ok()
+                        }
+                    } else {
+                        None
+                    };
                     let fallback_decisions = journal
                         .list_fallback_decisions_for_task(&task.id)
                         .await
@@ -1936,7 +1958,8 @@ async fn dispatch_ipc(
                             failed_providers,
                             Some(&workflow.config),
                             env_advisory_token_budget(),
-                        );
+                        )
+                        .with_stage_and_chain_usage(stage_usage, chain_usage);
                     (IpcResponse::ok(&view), None)
                 }
                 Err(err) => (tracker_err_to_ipc(err), None),
@@ -2485,81 +2508,150 @@ async fn run_operator_verify(
         return IpcResponse::err("verification_error", false, reason);
     }
 
-    svc_ctx.logger.write_event(
-        Some(task_id.as_str()),
-        Some(jrec.current_generation),
-        None,
-        None,
-        "info",
-        "operator_verify_started",
-        "running configured verification commands without starting Codex",
-    );
-
     let workflow = svc_ctx.current_workflow();
-    let outcome = run_verification_suite(
-        &svc_ctx.supervisor_bin,
-        &paths.locks_dir,
-        &paths.receipts_dir,
-        task_id,
-        jrec.current_generation,
-        &record.worktree_path,
-        &workflow.config.verification.commands,
-        workflow.config.verification.timeout_seconds,
-        None,
-        None,
-    )
-    .await;
-
-    let elapsed_ms = start.elapsed().as_millis() as u64;
-    let results = match outcome {
-        VerificationRunOutcome::Completed { results } => results,
-        VerificationRunOutcome::Stopped { .. } => {
-            let reason = "operator verification interrupted".to_owned();
-            let _ = journal
-                .complete_operator_verify_failed(
-                    tracker.tracker_id(),
-                    task_id,
-                    None,
-                    reason.clone(),
-                    elapsed_ms,
-                    Utc::now(),
-                )
-                .await;
-            return IpcResponse::err("verification_interrupted", true, reason);
-        }
-        VerificationRunOutcome::Error(reason) => {
-            let _ = journal
-                .complete_operator_verify_failed(
-                    tracker.tracker_id(),
-                    task_id,
-                    None,
-                    reason.clone(),
-                    elapsed_ms,
-                    Utc::now(),
-                )
-                .await;
-            return IpcResponse::err("verification_error", false, reason);
-        }
-    };
-
-    let all_passed = results.iter().all(|r| r.passed);
-    let inspection = match manager.inspect_for_review(&record, all_passed && task.chain.is_some()) {
+    let commands_digest = workflow.config.verification.commands_digest();
+    let pre_inspection = match manager.inspect_worktree(&record) {
         Ok(ins) => ins,
         Err(err) => {
-            let reason = format!("worktree inspection failed: {err}");
+            let reason = format!("worktree inspection failed before verification: {err}");
             let _ = journal
                 .complete_operator_verify_failed(
                     tracker.tracker_id(),
                     task_id,
                     None,
                     reason.clone(),
-                    elapsed_ms,
+                    start.elapsed().as_millis() as u64,
                     Utc::now(),
                 )
                 .await;
             return IpcResponse::err("verification_error", false, reason);
         }
     };
+
+    let (results, reused_from_generation, inspection) = if let Some(reused) =
+        find_reusable_passing_evidence(
+            &paths.evidence_dir,
+            task_id.as_str(),
+            &pre_inspection.content_digest,
+            &commands_digest,
+        ) {
+        let origin_gen = reused.origin_generation();
+        svc_ctx.logger.write_event(
+            Some(task_id.as_str()),
+            Some(jrec.current_generation),
+            None,
+            None,
+            "info",
+            "verification_reused",
+            &format!(
+                "operator verification reused passing evidence from generation {origin_gen} ({} commands); digest={} commands_digest={commands_digest}",
+                reused.verification_results.len(),
+                pre_inspection.content_digest
+            ),
+        );
+        let inspection = if task.chain.is_some() {
+            match manager.inspect_for_review(&record, true) {
+                Ok(ins) => ins,
+                Err(err) => {
+                    let reason = format!("worktree inspection failed: {err}");
+                    let _ = journal
+                        .complete_operator_verify_failed(
+                            tracker.tracker_id(),
+                            task_id,
+                            None,
+                            reason.clone(),
+                            start.elapsed().as_millis() as u64,
+                            Utc::now(),
+                        )
+                        .await;
+                    return IpcResponse::err("verification_error", false, reason);
+                }
+            }
+        } else {
+            pre_inspection
+        };
+        (reused.verification_results, Some(origin_gen), inspection)
+    } else {
+        svc_ctx.logger.write_event(
+            Some(task_id.as_str()),
+            Some(jrec.current_generation),
+            None,
+            None,
+            "info",
+            "operator_verify_started",
+            "running configured verification commands without starting Codex",
+        );
+
+        let outcome = run_verification_suite(
+            &svc_ctx.supervisor_bin,
+            &paths.locks_dir,
+            &paths.receipts_dir,
+            task_id,
+            jrec.current_generation,
+            &record.worktree_path,
+            &workflow.config.verification.commands,
+            workflow.config.verification.timeout_seconds,
+            None,
+            None,
+        )
+        .await;
+
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+        let results = match outcome {
+            VerificationRunOutcome::Completed { results } => results,
+            VerificationRunOutcome::Stopped { .. } => {
+                let reason = "operator verification interrupted".to_owned();
+                let _ = journal
+                    .complete_operator_verify_failed(
+                        tracker.tracker_id(),
+                        task_id,
+                        None,
+                        reason.clone(),
+                        elapsed_ms,
+                        Utc::now(),
+                    )
+                    .await;
+                return IpcResponse::err("verification_interrupted", true, reason);
+            }
+            VerificationRunOutcome::Error(reason) => {
+                let _ = journal
+                    .complete_operator_verify_failed(
+                        tracker.tracker_id(),
+                        task_id,
+                        None,
+                        reason.clone(),
+                        elapsed_ms,
+                        Utc::now(),
+                    )
+                    .await;
+                return IpcResponse::err("verification_error", false, reason);
+            }
+        };
+
+        let all_passed = results.iter().all(|r| r.passed);
+        let inspection =
+            match manager.inspect_for_review(&record, all_passed && task.chain.is_some()) {
+                Ok(ins) => ins,
+                Err(err) => {
+                    let reason = format!("worktree inspection failed: {err}");
+                    let _ = journal
+                        .complete_operator_verify_failed(
+                            tracker.tracker_id(),
+                            task_id,
+                            None,
+                            reason.clone(),
+                            elapsed_ms,
+                            Utc::now(),
+                        )
+                        .await;
+                    return IpcResponse::err("verification_error", false, reason);
+                }
+            };
+        (results, None, inspection)
+    };
+
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+    let all_passed = results.iter().all(|r| r.passed);
 
     let review_record = ReviewRecord::from_inspection(
         task_id.as_str().to_owned(),
@@ -2571,10 +2663,19 @@ async fn run_operator_verify(
         &inspection,
         results.clone(),
         None,
-    );
+    )
+    .with_verification_metadata(commands_digest, reused_from_generation);
     let evidence_path = review_record.write_durable(&paths.evidence_dir).ok();
 
     let updated_jrec = if all_passed {
+        let passed_summary = match reused_from_generation {
+            Some(origin_gen) => {
+                format!(
+                    "operator verification reused passing evidence from generation {origin_gen}"
+                )
+            }
+            None => "operator verification passed".to_owned(),
+        };
         svc_ctx.logger.write_event(
             Some(task_id.as_str()),
             Some(jrec.current_generation),
@@ -2582,10 +2683,7 @@ async fn run_operator_verify(
             None,
             "info",
             "operator_verify_passed",
-            &format!(
-                "operator verification passed; fresh digest={}",
-                inspection.content_digest
-            ),
+            &format!("{passed_summary}; digest={}", inspection.content_digest),
         );
         journal
             .complete_operator_verify_passed(
@@ -2593,7 +2691,7 @@ async fn run_operator_verify(
                 task_id,
                 inspection.content_digest,
                 evidence_path,
-                "operator verification passed".to_owned(),
+                passed_summary,
                 elapsed_ms,
                 Utc::now(),
             )

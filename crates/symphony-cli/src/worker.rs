@@ -20,7 +20,10 @@ use symphony_core::{
 use tokio::sync::mpsc;
 
 use crate::adapters::RegistryRoutePrecheck;
-use crate::evidence::{MAX_COMMAND_OUTPUT_BYTES, ReviewRecord, VerificationCommandResult};
+use crate::evidence::{
+    MAX_COMMAND_OUTPUT_BYTES, ReviewRecord, VerificationCommandResult,
+    find_reusable_passing_evidence,
+};
 use crate::logging::{MAX_FEEDBACK_BYTES, RotatingLogWriter, redact_and_bound};
 
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -1503,19 +1506,63 @@ impl AutonomousWorker {
                                                     return;
                                                 }
 
-                                                let verify_outcome = run_verification_suite(
-                                                    &self.supervisor_bin,
-                                                    &self.locks_dir,
-                                                    &self.receipts_dir,
-                                                    &task_id,
-                                                    generation,
-                                                    &record.worktree_path,
-                                                    &workflow.config.verification.commands,
-                                                    workflow.config.verification.timeout_seconds,
-                                                    Some(remaining_ms),
-                                                    Some(&mut cmd_rx),
-                                                )
-                                                .await;
+                                                let commands_digest =
+                                                    workflow.config.verification.commands_digest();
+                                                let pre_inspection =
+                                                    manager.inspect_worktree(&record).ok();
+                                                let reused = pre_inspection.as_ref().and_then(
+                                                    |ins| {
+                                                        find_reusable_passing_evidence(
+                                                            &self.evidence_dir,
+                                                            task_id.as_str(),
+                                                            &ins.content_digest,
+                                                            &commands_digest,
+                                                        )
+                                                    },
+                                                );
+                                                let (verify_outcome, reused_from_generation) =
+                                                    if let Some(prior) = reused {
+                                                        let origin_gen = prior.origin_generation();
+                                                        self.logger.write_event(
+                                                            Some(task_id.as_str()),
+                                                            Some(generation),
+                                                            Some(&session_id),
+                                                            None,
+                                                            "info",
+                                                            "verification_reused",
+                                                            &format!(
+                                                                "learn review reused passing verification evidence from generation {origin_gen} ({} commands); digest={} commands_digest={commands_digest}",
+                                                                prior.verification_results.len(),
+                                                                prior.worktree_content_digest
+                                                            ),
+                                                        );
+                                                        (
+                                                            VerificationRunOutcome::Completed {
+                                                                results: prior.verification_results,
+                                                            },
+                                                            Some(origin_gen),
+                                                        )
+                                                    } else {
+                                                        (
+                                                            run_verification_suite(
+                                                                &self.supervisor_bin,
+                                                                &self.locks_dir,
+                                                                &self.receipts_dir,
+                                                                &task_id,
+                                                                generation,
+                                                                &record.worktree_path,
+                                                                &workflow.config.verification.commands,
+                                                                workflow
+                                                                    .config
+                                                                    .verification
+                                                                    .timeout_seconds,
+                                                                Some(remaining_ms),
+                                                                Some(&mut cmd_rx),
+                                                            )
+                                                            .await,
+                                                            None,
+                                                        )
+                                                    };
 
                                                 match verify_outcome {
                                                     VerificationRunOutcome::Stopped {
@@ -1585,6 +1632,10 @@ impl AutonomousWorker {
                                                                 &inspection,
                                                                 results.clone(),
                                                                 Some(&final_result.summary),
+                                                            )
+                                                            .with_verification_metadata(
+                                                                commands_digest,
+                                                                reused_from_generation,
                                                             );
                                                         let evidence_path = review_record
                                                             .write_durable(&self.evidence_dir)
@@ -1996,19 +2047,55 @@ impl AutonomousWorker {
             return;
         }
 
-        let verify_outcome = run_verification_suite(
-            &self.supervisor_bin,
-            &self.locks_dir,
-            &self.receipts_dir,
-            &task_id,
-            generation,
-            &record.worktree_path,
-            &workflow.config.verification.commands,
-            workflow.config.verification.timeout_seconds,
-            Some(remaining_ms),
-            Some(&mut cmd_rx),
-        )
-        .await;
+        let commands_digest = workflow.config.verification.commands_digest();
+        let pre_inspection = manager.inspect_worktree(&record).ok();
+        let reused = pre_inspection.as_ref().and_then(|ins| {
+            find_reusable_passing_evidence(
+                &self.evidence_dir,
+                task_id.as_str(),
+                &ins.content_digest,
+                &commands_digest,
+            )
+        });
+        let (verify_outcome, reused_from_generation) = if let Some(prior) = reused {
+            let origin_gen = prior.origin_generation();
+            self.logger.write_event(
+                Some(task_id.as_str()),
+                Some(generation),
+                Some(&session_id),
+                None,
+                "info",
+                "verification_reused",
+                &format!(
+                    "reused passing verification evidence from generation {origin_gen} ({} commands); digest={} commands_digest={commands_digest}",
+                    prior.verification_results.len(),
+                    prior.worktree_content_digest
+                ),
+            );
+            (
+                VerificationRunOutcome::Completed {
+                    results: prior.verification_results,
+                },
+                Some(origin_gen),
+            )
+        } else {
+            (
+                run_verification_suite(
+                    &self.supervisor_bin,
+                    &self.locks_dir,
+                    &self.receipts_dir,
+                    &task_id,
+                    generation,
+                    &record.worktree_path,
+                    &workflow.config.verification.commands,
+                    workflow.config.verification.timeout_seconds,
+                    Some(remaining_ms),
+                    Some(&mut cmd_rx),
+                )
+                .await,
+                None,
+            )
+        };
 
         match verify_outcome {
             VerificationRunOutcome::Stopped {
@@ -2047,7 +2134,8 @@ impl AutonomousWorker {
                     &inspection,
                     results.clone(),
                     Some(&ready_summary),
-                );
+                )
+                .with_verification_metadata(commands_digest, reused_from_generation);
                 let evidence_path = review_record.write_durable(&self.evidence_dir).ok();
 
                 if all_passed && launch.task.chain.is_some() {
@@ -2901,6 +2989,9 @@ Task {{ issue.identifier }}: {{ issue.title }}
             head_commit: head_commit.to_owned(),
             worktree_path: PathBuf::from(format!("/tmp/wt/{}", task_id.as_str())),
             worktree_content_digest: digest.clone(),
+            verification_commands_digest: None,
+            reused_evidence: false,
+            reused_from_generation: None,
             change_inventory: Vec::new(),
             untracked_files: Vec::new(),
             diff_stat: String::new(),

@@ -44,11 +44,12 @@ pub use interaction::{
     SessionMessageOutcome, SubtaskSpec, TaskOwner, resolve_effective_mode,
 };
 pub use journal::{
-    CancelOutcome, ClaimReceipt, ClaimRequest, GenerationRecord, Journal, JournalError,
-    JournalEventRecord, JournalState, JournalTaskRecord, OperatorRetryRequest, ProviderHealth,
-    ProviderStatus, ProviderUsageSummary, QuotaCooldown, QuotaGroupUsageSummary,
-    ReconciliationReport, SeedJournalTask, ServiceMetaRecord, TaskFallbackSummary,
-    TaskProviderUsage, UsageReport, compute_failure_backoff_seconds,
+    CancelOutcome, ChainUsageSummary, ClaimReceipt, ClaimRequest, GenerationRecord, Journal,
+    JournalError, JournalEventRecord, JournalState, JournalTaskRecord, OperatorRetryRequest,
+    ProviderHealth, ProviderStatus, ProviderUsageSummary, QuotaCooldown, QuotaGroupUsageSummary,
+    ReconciliationReport, SeedJournalTask, ServiceMetaRecord, StageUsageSummary,
+    TaskFallbackSummary, TaskProviderUsage, TaskStageUsage, UsageReport, UsageStage,
+    compute_failure_backoff_seconds,
 };
 pub use policy::{
     AccountClass, AccountObservation, ApprovalPolicy, AuthorizationError, AuthorizedExecution,

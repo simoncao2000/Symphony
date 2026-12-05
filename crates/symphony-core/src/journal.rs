@@ -24,9 +24,10 @@ use crate::routing::{
 use crate::tracker::{LocalTrackerTxHook, TrackerError};
 
 const JOURNAL_SCHEMA_COMPONENT: &str = "journal";
-const JOURNAL_SCHEMA_VERSION: i64 = 7;
+const JOURNAL_SCHEMA_VERSION: i64 = 8;
 const MAX_EVENTS_PER_TASK: i64 = 500;
 const MAX_FALLBACK_DECISIONS_PER_TASK: i64 = 100;
+const CHANGES_REQUESTED_RETRY_REASON: &str = "operator requested changes";
 
 /// Full durable lifecycle states owned by the Symphony runtime journal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -277,6 +278,8 @@ pub struct GenerationRecord {
     pub teardown_receipt_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_route: Option<ResolvedRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<UsageStage>,
 }
 
 /// Structured durable log entry persisted per task (bounded retention).
@@ -337,11 +340,79 @@ pub struct QuotaCooldown {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Execution stage deterministically attributed to an attempt generation and its usage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageStage {
+    Initial,
+    Retry,
+    Rework,
+    Fallback,
+}
+
+impl UsageStage {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Initial => "initial",
+            Self::Retry => "retry",
+            Self::Rework => "rework",
+            Self::Fallback => "fallback",
+        }
+    }
+}
+
+impl fmt::Display for UsageStage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for UsageStage {
+    type Err = JournalError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "initial" => Ok(Self::Initial),
+            "retry" => Ok(Self::Retry),
+            "rework" => Ok(Self::Rework),
+            "fallback" => Ok(Self::Fallback),
+            other => Err(JournalError::CorruptState {
+                detail: format!("unknown usage stage `{other}`"),
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskProviderUsage {
     pub provider: ProviderId,
     pub quota_group: Option<QuotaGroupId>,
     pub usage: UsageCoverage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskStageUsage {
+    pub stage: UsageStage,
+    pub usage: UsageCoverage,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_provider: Vec<TaskProviderUsage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageUsageSummary {
+    pub stage: UsageStage,
+    pub usage: UsageCoverage,
+    pub task_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ChainUsageSummary {
+    pub task_count: usize,
+    pub usage: UsageCoverage,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<TaskStageUsage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub providers: Vec<TaskProviderUsage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -365,6 +436,7 @@ pub struct UsageReport {
     pub tasks: BTreeMap<TaskId, Vec<TaskProviderUsage>>,
     pub providers: Vec<ProviderUsageSummary>,
     pub quota_groups: Vec<QuotaGroupUsageSummary>,
+    pub stages: Vec<StageUsageSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -412,6 +484,7 @@ pub struct ClaimRequest {
 pub struct ClaimReceipt {
     pub generation: u64,
     pub attempt: Attempt,
+    pub stage: UsageStage,
     pub record: JournalTaskRecord,
 }
 
@@ -517,6 +590,9 @@ impl Journal {
                 if current < 7 {
                     migrate_journal_v7(tx)?;
                 }
+                if current < 8 {
+                    migrate_journal_v8(tx)?;
+                }
                 Ok(())
             },
         )?;
@@ -589,13 +665,24 @@ impl Journal {
         self.db
             .interact(move |conn| {
                 let has_v4 = journal_has_routing_columns(conn);
-                let sql = if has_v4 {
+                let has_v8 = journal_has_v8_stage_accounting(conn);
+                let sql = if has_v8 {
                     "SELECT tracker_id, task_id, generation, active, state, attempt_number,
                             workflow_digest, base_commit, worktree_path, worktree_identity,
                             session_id, thread_id, turn_id, started_at, ended_at, outcome,
                             teardown_confirmed_at, teardown_exit_status, teardown_signal,
                             teardown_group_disappeared, teardown_receipt_path, teardown_receipt_sha256,
-                            pinned_route_json
+                            pinned_route_json, stage
+                     FROM journal_generations
+                     WHERE tracker_id = ?1 AND task_id = ?2
+                     ORDER BY generation ASC"
+                } else if has_v4 {
+                    "SELECT tracker_id, task_id, generation, active, state, attempt_number,
+                            workflow_digest, base_commit, worktree_path, worktree_identity,
+                            session_id, thread_id, turn_id, started_at, ended_at, outcome,
+                            teardown_confirmed_at, teardown_exit_status, teardown_signal,
+                            teardown_group_disappeared, teardown_receipt_path, teardown_receipt_sha256,
+                            pinned_route_json, NULL
                      FROM journal_generations
                      WHERE tracker_id = ?1 AND task_id = ?2
                      ORDER BY generation ASC"
@@ -605,7 +692,7 @@ impl Journal {
                             session_id, thread_id, turn_id, started_at, ended_at, outcome,
                             teardown_confirmed_at, teardown_exit_status, teardown_signal,
                             teardown_group_disappeared, teardown_receipt_path, teardown_receipt_sha256,
-                            NULL
+                            NULL, NULL
                      FROM journal_generations
                      WHERE tracker_id = ?1 AND task_id = ?2
                      ORDER BY generation ASC"
@@ -822,6 +909,9 @@ impl Journal {
 
                 // 2. Load existing journal row (if any) and enforce admission rules.
                 let existing = load_task_record(&tx, tracker_str, task_str)?;
+                let prev_retry_reason = existing
+                    .as_ref()
+                    .and_then(|rec| rec.retry_reason.clone());
                 let mut native_grant_current = false;
                 let mut fallback_transfer_active = false;
                 let (
@@ -992,6 +1082,19 @@ impl Journal {
                 };
                 let attempt_number = attempt.number().unwrap_or(0);
                 let new_cumulative_attempts = cumulative_attempts.saturating_add(1);
+                let stage = if fallback_transfer_active
+                    || fallback
+                        .as_ref()
+                        .is_some_and(|decision| !decision.exhausted && decision.chosen_route.is_some())
+                {
+                    UsageStage::Fallback
+                } else if prev_retry_reason.as_deref() == Some(CHANGES_REQUESTED_RETRY_REASON) {
+                    UsageStage::Rework
+                } else if cumulative_attempts == 0 {
+                    UsageStage::Initial
+                } else {
+                    UsageStage::Retry
+                };
 
                 let pinned_route_json = req
                     .resolved_route
@@ -1051,8 +1154,8 @@ impl Journal {
                 let insert_res = tx.execute(
                     "INSERT INTO journal_generations (
                         tracker_id, task_id, generation, active, state, attempt_number,
-                        workflow_digest, started_at, pinned_route_json
-                    ) VALUES (?1, ?2, ?3, 1, 'Preparing', ?4, ?5, ?6, ?7)",
+                        workflow_digest, started_at, pinned_route_json, stage
+                    ) VALUES (?1, ?2, ?3, 1, 'Preparing', ?4, ?5, ?6, ?7, ?8)",
                     params![
                         tracker_str,
                         task_str,
@@ -1061,6 +1164,7 @@ impl Journal {
                         req.workflow_digest.as_str(),
                         now_str,
                         pinned_route_json,
+                        stage.as_str(),
                     ],
                 );
                 if let Err(err) = insert_res {
@@ -1121,6 +1225,7 @@ impl Journal {
                 Ok(ClaimReceipt {
                     generation: next_gen,
                     attempt,
+                    stage,
                     record,
                 })
             })
@@ -1492,6 +1597,29 @@ impl Journal {
         attribution: Option<(&ProviderId, Option<&QuotaGroupId>)>,
         now: DateTime<Utc>,
     ) -> Result<UsageCoverage, JournalError> {
+        self.record_routed_thread_usage_with_stage(
+            tracker_id,
+            task_id,
+            thread_id,
+            snapshot,
+            attribution,
+            None,
+            now,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_routed_thread_usage_with_stage(
+        &self,
+        tracker_id: &TrackerId,
+        task_id: &TaskId,
+        thread_id: &str,
+        snapshot: UsageSnapshot,
+        attribution: Option<(&ProviderId, Option<&QuotaGroupId>)>,
+        explicit_stage: Option<UsageStage>,
+        now: DateTime<Utc>,
+    ) -> Result<UsageCoverage, JournalError> {
         let (provider, quota_group) = attribution.map_or((None, None), |(provider, group)| {
             (Some(provider.to_string()), group.map(ToString::to_string))
         });
@@ -1510,6 +1638,11 @@ impl Journal {
                         reason: "cannot record usage for unknown journal task".to_owned(),
                     }
                 })?;
+
+                let stage = match explicit_stage {
+                    Some(stage) => stage,
+                    None => resolve_generation_stage(&tx, &tracker_str, &task_str, &rec)?,
+                };
 
                 let existing_thread: Option<(u64, u64, u64, Option<u64>, bool)> = tx
                     .query_row(
@@ -1581,13 +1714,16 @@ impl Journal {
                     )
                 };
 
+                // Preserve the original stage recorded for a thread across replay/dedupe so
+                // replaying an older thread's cumulative report after a later generation
+                // neither double-charges tokens nor reclassifies its stage.
                 tx.execute(
                     "INSERT INTO journal_thread_usage (
                         tracker_id, task_id, thread_id,
                         high_water_input_tokens, high_water_output_tokens, high_water_total_tokens,
                         last_reported_total_tokens, reset_anomaly_detected, updated_at,
-                        provider, quota_group, has_unknown_usage
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                        provider, quota_group, has_unknown_usage, stage
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                     ON CONFLICT(tracker_id, task_id, thread_id) DO UPDATE SET
                         high_water_input_tokens = excluded.high_water_input_tokens,
                         high_water_output_tokens = excluded.high_water_output_tokens,
@@ -1598,7 +1734,8 @@ impl Journal {
                         provider = COALESCE(journal_thread_usage.provider, excluded.provider),
                         quota_group = CASE WHEN journal_thread_usage.provider IS NULL
                             THEN excluded.quota_group ELSE journal_thread_usage.quota_group END,
-                        has_unknown_usage = MAX(journal_thread_usage.has_unknown_usage, excluded.has_unknown_usage)",
+                        has_unknown_usage = MAX(journal_thread_usage.has_unknown_usage, excluded.has_unknown_usage),
+                        stage = COALESCE(journal_thread_usage.stage, excluded.stage)",
                     params![
                         tracker_str,
                         task_str,
@@ -1612,6 +1749,7 @@ impl Journal {
                         provider,
                         quota_group,
                         i64::from(unknown_report),
+                        stage.as_str(),
                     ],
                 )?;
 
@@ -3078,11 +3216,17 @@ impl Journal {
                                  controller_feedback = ?3,
                                  block_reason = NULL,
                                  retry_due_at = NULL,
-                                 retry_reason = 'operator requested changes',
-                                 last_activity_at = ?4,
-                                 updated_at = ?4
+                                 retry_reason = ?4,
+                                 last_activity_at = ?5,
+                                 updated_at = ?5
                              WHERE tracker_id = ?1 AND task_id = ?2",
-                            params![tracker_str, task_str, changes, now_str],
+                            params![
+                                tracker_str,
+                                task_str,
+                                changes,
+                                CHANGES_REQUESTED_RETRY_REASON,
+                                now_str
+                            ],
                         )?;
                         insert_event_tx(
                             &tx,
@@ -3864,6 +4008,57 @@ impl Journal {
             load_task_provider_usage(conn, &tracker_id, Some(&task_id))
                 .map(|mut report| report.remove(&task_id).unwrap_or_default())
         })
+    }
+
+    pub async fn task_stage_usage(
+        &self,
+        tracker_id: &TrackerId,
+        task_id: &TaskId,
+    ) -> Result<Vec<TaskStageUsage>, JournalError> {
+        let tracker_id = tracker_id.clone();
+        let task_id = task_id.clone();
+        self.db
+            .interact(move |conn| {
+                load_task_stage_usage(conn, &tracker_id, Some(&task_id))
+                    .map(|mut report| report.remove(&task_id).unwrap_or_default())
+            })
+            .await
+    }
+
+    pub fn task_stage_usage_blocking(
+        &self,
+        tracker_id: &TrackerId,
+        task_id: &TaskId,
+    ) -> Result<Vec<TaskStageUsage>, JournalError> {
+        let tracker_id = tracker_id.clone();
+        let task_id = task_id.clone();
+        self.db.interact_blocking(move |conn| {
+            load_task_stage_usage(conn, &tracker_id, Some(&task_id))
+                .map(|mut report| report.remove(&task_id).unwrap_or_default())
+        })
+    }
+
+    pub async fn chain_usage_summary(
+        &self,
+        tracker_id: &TrackerId,
+        task_ids: &[TaskId],
+    ) -> Result<ChainUsageSummary, JournalError> {
+        let tracker_id = tracker_id.clone();
+        let task_ids = task_ids.to_vec();
+        self.db
+            .interact(move |conn| load_chain_usage_summary(conn, &tracker_id, &task_ids))
+            .await
+    }
+
+    pub fn chain_usage_summary_blocking(
+        &self,
+        tracker_id: &TrackerId,
+        task_ids: &[TaskId],
+    ) -> Result<ChainUsageSummary, JournalError> {
+        let tracker_id = tracker_id.clone();
+        let task_ids = task_ids.to_vec();
+        self.db
+            .interact_blocking(move |conn| load_chain_usage_summary(conn, &tracker_id, &task_ids))
     }
 
     pub async fn fallback_summaries(
@@ -6905,6 +7100,38 @@ fn journal_has_v7_accounting(conn: &rusqlite::Connection) -> bool {
     journal_schema_version(conn).is_some_and(|v| v >= 7)
 }
 
+fn journal_has_v8_stage_accounting(conn: &rusqlite::Connection) -> bool {
+    journal_schema_version(conn).is_some_and(|v| v >= 8)
+}
+
+fn resolve_generation_stage(
+    tx: &rusqlite::Transaction<'_>,
+    tracker_id: &str,
+    task_id: &str,
+    rec: &JournalTaskRecord,
+) -> Result<UsageStage, JournalError> {
+    if rec.current_generation > 0 {
+        let raw: Option<Option<String>> = tx
+            .query_row(
+                "SELECT stage FROM journal_generations
+                 WHERE tracker_id = ?1 AND task_id = ?2 AND generation = ?3",
+                params![tracker_id, task_id, rec.current_generation as i64],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(Some(stage_s)) = raw {
+            return UsageStage::from_str(&stage_s);
+        }
+    }
+    if rec.retry_reason.as_deref() == Some(CHANGES_REQUESTED_RETRY_REASON) {
+        Ok(UsageStage::Rework)
+    } else if rec.cumulative_attempts <= 1 {
+        Ok(UsageStage::Initial)
+    } else {
+        Ok(UsageStage::Retry)
+    }
+}
+
 fn load_task_record(
     conn: &rusqlite::Connection,
     tracker_id: &str,
@@ -7241,12 +7468,216 @@ fn load_task_provider_usage(
     Ok(by_task)
 }
 
+#[allow(clippy::type_complexity)]
+fn load_task_stage_usage(
+    conn: &rusqlite::Connection,
+    tracker_id: &TrackerId,
+    task_id: Option<&TaskId>,
+) -> Result<BTreeMap<TaskId, Vec<TaskStageUsage>>, JournalError> {
+    if !journal_has_v8_stage_accounting(conn) {
+        return Ok(BTreeMap::new());
+    }
+    let mut grouped: BTreeMap<
+        (TaskId, UsageStage),
+        (
+            UsageCoverage,
+            BTreeMap<ProviderId, (Option<QuotaGroupId>, UsageCoverage)>,
+        ),
+    > = BTreeMap::new();
+    let mut process_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<()> {
+        let task_id_raw: String = row.get(0)?;
+        let task_id = TaskId::new(task_id_raw).ok_or_else(|| {
+            invalid_column(
+                0,
+                rusqlite::types::Type::Text,
+                "invalid task_id in journal_thread_usage",
+            )
+        })?;
+        let stage_raw: String = row.get(1)?;
+        let stage = UsageStage::from_str(&stage_raw)
+            .map_err(|err| invalid_column(1, rusqlite::types::Type::Text, err))?;
+        let provider: Option<ProviderId> = row
+            .get::<_, Option<String>>(2)?
+            .map(|raw| {
+                raw.parse::<ProviderId>()
+                    .map_err(|err| invalid_column(2, rusqlite::types::Type::Text, err))
+            })
+            .transpose()?;
+        let quota_group: Option<QuotaGroupId> = row
+            .get::<_, Option<String>>(3)?
+            .map(|raw| {
+                raw.parse::<QuotaGroupId>()
+                    .map_err(|err| invalid_column(3, rusqlite::types::Type::Text, err))
+            })
+            .transpose()?;
+        let thread_cov = UsageCoverage {
+            known_input_tokens: row.get::<_, i64>(4)? as u64,
+            known_output_tokens: row.get::<_, i64>(5)? as u64,
+            known_total_tokens: row.get::<_, i64>(6)? as u64,
+            has_unknown_usage: row.get::<_, i64>(7)? != 0,
+            reset_anomaly_detected: row.get::<_, i64>(8)? != 0,
+        };
+        let entry = grouped
+            .entry((task_id, stage))
+            .or_insert_with(|| (UsageCoverage::default(), BTreeMap::new()));
+        entry.0.merge(thread_cov);
+        if let Some(provider) = provider {
+            let prov_entry = entry
+                .1
+                .entry(provider)
+                .or_insert_with(|| (quota_group.clone(), UsageCoverage::default()));
+            if prov_entry.0.is_none() {
+                prov_entry.0 = quota_group;
+            }
+            prov_entry.1.merge(thread_cov);
+        }
+        Ok(())
+    };
+
+    if let Some(task_id) = task_id {
+        let mut stmt = conn.prepare(
+            "SELECT task_id, stage, provider, quota_group,
+                    high_water_input_tokens, high_water_output_tokens, high_water_total_tokens,
+                    has_unknown_usage, reset_anomaly_detected
+             FROM journal_thread_usage
+             WHERE tracker_id = ?1 AND task_id = ?2 AND stage IS NOT NULL
+             ORDER BY stage ASC, provider ASC, thread_id ASC",
+        )?;
+        let mut rows = stmt.query(params![tracker_id.as_str(), task_id.as_str()])?;
+        while let Some(row) = rows.next()? {
+            process_row(row)?;
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT task_id, stage, provider, quota_group,
+                    high_water_input_tokens, high_water_output_tokens, high_water_total_tokens,
+                    has_unknown_usage, reset_anomaly_detected
+             FROM journal_thread_usage
+             WHERE tracker_id = ?1 AND stage IS NOT NULL
+             ORDER BY task_id ASC, stage ASC, provider ASC, thread_id ASC",
+        )?;
+        let mut rows = stmt.query(params![tracker_id.as_str()])?;
+        while let Some(row) = rows.next()? {
+            process_row(row)?;
+        }
+    }
+
+    let mut by_task: BTreeMap<TaskId, Vec<TaskStageUsage>> = BTreeMap::new();
+    for ((task_id, stage), (usage, providers)) in grouped {
+        let by_provider = providers
+            .into_iter()
+            .map(|(provider, (quota_group, usage))| TaskProviderUsage {
+                provider,
+                quota_group,
+                usage,
+            })
+            .collect();
+        by_task.entry(task_id).or_default().push(TaskStageUsage {
+            stage,
+            usage,
+            by_provider,
+        });
+    }
+    Ok(by_task)
+}
+
+#[allow(clippy::type_complexity)]
+fn load_chain_usage_summary(
+    conn: &rusqlite::Connection,
+    tracker_id: &TrackerId,
+    task_ids: &[TaskId],
+) -> Result<ChainUsageSummary, JournalError> {
+    if task_ids.is_empty() {
+        return Ok(ChainUsageSummary::default());
+    }
+    let mut total = UsageCoverage::default();
+    let mut stage_acc: BTreeMap<
+        UsageStage,
+        (
+            UsageCoverage,
+            BTreeMap<ProviderId, (Option<QuotaGroupId>, UsageCoverage)>,
+        ),
+    > = BTreeMap::new();
+    let mut provider_acc: BTreeMap<ProviderId, (Option<QuotaGroupId>, UsageCoverage)> =
+        BTreeMap::new();
+
+    for task_id in task_ids {
+        if let Some(rec) = load_task_record(conn, tracker_id.as_str(), task_id.as_str())? {
+            total.merge(rec.usage);
+        }
+        if let Some(entries) =
+            load_task_provider_usage(conn, tracker_id, Some(task_id))?.remove(task_id)
+        {
+            for entry in entries {
+                let prov = provider_acc
+                    .entry(entry.provider)
+                    .or_insert_with(|| (entry.quota_group.clone(), UsageCoverage::default()));
+                if prov.0.is_none() {
+                    prov.0 = entry.quota_group;
+                }
+                prov.1.merge(entry.usage);
+            }
+        }
+        if let Some(entries) =
+            load_task_stage_usage(conn, tracker_id, Some(task_id))?.remove(task_id)
+        {
+            for entry in entries {
+                let st = stage_acc
+                    .entry(entry.stage)
+                    .or_insert_with(|| (UsageCoverage::default(), BTreeMap::new()));
+                st.0.merge(entry.usage);
+                for prov_entry in entry.by_provider {
+                    let prov = st.1.entry(prov_entry.provider).or_insert_with(|| {
+                        (prov_entry.quota_group.clone(), UsageCoverage::default())
+                    });
+                    if prov.0.is_none() {
+                        prov.0 = prov_entry.quota_group;
+                    }
+                    prov.1.merge(prov_entry.usage);
+                }
+            }
+        }
+    }
+
+    let stages = stage_acc
+        .into_iter()
+        .map(|(stage, (usage, providers))| TaskStageUsage {
+            stage,
+            usage,
+            by_provider: providers
+                .into_iter()
+                .map(|(provider, (quota_group, usage))| TaskProviderUsage {
+                    provider,
+                    quota_group,
+                    usage,
+                })
+                .collect(),
+        })
+        .collect();
+    let providers = provider_acc
+        .into_iter()
+        .map(|(provider, (quota_group, usage))| TaskProviderUsage {
+            provider,
+            quota_group,
+            usage,
+        })
+        .collect();
+
+    Ok(ChainUsageSummary {
+        task_count: task_ids.len(),
+        usage: total,
+        stages,
+        providers,
+    })
+}
+
 fn load_usage_report(
     conn: &rusqlite::Connection,
     tracker_id: &TrackerId,
     now: DateTime<Utc>,
 ) -> Result<UsageReport, JournalError> {
     let tasks = load_task_provider_usage(conn, tracker_id, None)?;
+    let task_stages = load_task_stage_usage(conn, tracker_id, None)?;
     let mut provider_acc: BTreeMap<
         ProviderId,
         (Option<QuotaGroupId>, UsageCoverage, BTreeSet<TaskId>),
@@ -7255,6 +7686,7 @@ fn load_usage_report(
         QuotaGroupId,
         (BTreeSet<ProviderId>, UsageCoverage, Option<QuotaCooldown>),
     > = BTreeMap::new();
+    let mut stage_acc: BTreeMap<UsageStage, (UsageCoverage, BTreeSet<TaskId>)> = BTreeMap::new();
 
     for (task_id, entries) in &tasks {
         for entry in entries {
@@ -7280,6 +7712,16 @@ fn load_usage_report(
                 grp.0.insert(entry.provider.clone());
                 grp.1.merge(entry.usage);
             }
+        }
+    }
+
+    for (task_id, entries) in &task_stages {
+        for entry in entries {
+            let st = stage_acc
+                .entry(entry.stage)
+                .or_insert_with(|| (UsageCoverage::default(), BTreeSet::new()));
+            st.0.merge(entry.usage);
+            st.1.insert(task_id.clone());
         }
     }
 
@@ -7313,11 +7755,20 @@ fn load_usage_report(
             },
         )
         .collect();
+    let stages = stage_acc
+        .into_iter()
+        .map(|(stage, (usage, task_ids))| StageUsageSummary {
+            stage,
+            usage,
+            task_count: task_ids.len(),
+        })
+        .collect();
 
     Ok(UsageReport {
         tasks,
         providers,
         quota_groups,
+        stages,
     })
 }
 
@@ -7672,6 +8123,13 @@ fn parse_generation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GenerationR
         teardown_receipt_path: td_path_s.map(PathBuf::from),
         teardown_receipt_sha256: row.get(21)?,
         pinned_route: read_pinned_route(row, 22)?,
+        stage: row
+            .get::<_, Option<String>>(23)?
+            .map(|raw| {
+                UsageStage::from_str(&raw)
+                    .map_err(|err| invalid_column(23, rusqlite::types::Type::Text, err))
+            })
+            .transpose()?,
     })
 }
 
@@ -7965,5 +8423,11 @@ fn migrate_journal_v7(tx: &rusqlite::Transaction<'_>) -> Result<(), rusqlite::Er
         )?;
     }
     add_column_if_missing(tx, "journal_provider_state", "limits_json", "TEXT")?;
+    Ok(())
+}
+
+fn migrate_journal_v8(tx: &rusqlite::Transaction<'_>) -> Result<(), rusqlite::Error> {
+    add_column_if_missing(tx, "journal_generations", "stage", "TEXT")?;
+    add_column_if_missing(tx, "journal_thread_usage", "stage", "TEXT")?;
     Ok(())
 }

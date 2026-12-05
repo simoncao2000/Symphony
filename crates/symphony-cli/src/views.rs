@@ -1,11 +1,12 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use symphony_core::{
-    ActiveWorkerSummary, CleanupReport, ExcludedCandidate, ExecutionMode, FallbackDecision,
-    JournalEventRecord, JournalState, JournalTaskRecord, ModeSource, ProviderId, ProviderStatus,
-    QuotaCooldown, QuotaGroupId, ReconciliationReport, RouteIneligibleKind, SchedulerStatus,
-    ServiceMetaRecord, Task, TaskFallbackSummary, TaskProviderUsage, TaskRouteStatus,
-    UsageCoverage, UsageCoverageKind, UsageReport, WorkflowConfig,
+    ActiveWorkerSummary, ChainUsageSummary, CleanupReport, ExcludedCandidate, ExecutionMode,
+    FallbackDecision, JournalEventRecord, JournalState, JournalTaskRecord, ModeSource, ProviderId,
+    ProviderStatus, QuotaCooldown, QuotaGroupId, ReconciliationReport, RouteIneligibleKind,
+    SchedulerStatus, ServiceMetaRecord, Task, TaskFallbackSummary, TaskProviderUsage,
+    TaskRouteStatus, TaskStageUsage, UsageCoverage, UsageCoverageKind, UsageReport, UsageStage,
+    WorkflowConfig,
 };
 
 use crate::evidence::ReviewRecord;
@@ -114,6 +115,53 @@ pub struct TaskProviderUsageView {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskStageUsageView {
+    pub stage: UsageStage,
+    pub usage: UsageSummaryView,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_provider: Vec<TaskProviderUsageView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageUsageView {
+    pub stage: UsageStage,
+    pub usage: UsageSummaryView,
+    pub task_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainUsageView {
+    pub task_count: usize,
+    pub usage: UsageSummaryView,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stage_usage: Vec<TaskStageUsageView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_usage: Vec<TaskProviderUsageView>,
+}
+
+fn map_provider_usage(entries: Vec<TaskProviderUsage>) -> Vec<TaskProviderUsageView> {
+    entries
+        .into_iter()
+        .map(|entry| TaskProviderUsageView {
+            provider: entry.provider,
+            quota_group: entry.quota_group,
+            usage: UsageSummaryView::from(entry.usage),
+        })
+        .collect()
+}
+
+fn map_stage_usage(entries: Vec<TaskStageUsage>) -> Vec<TaskStageUsageView> {
+    entries
+        .into_iter()
+        .map(|entry| TaskStageUsageView {
+            stage: entry.stage,
+            usage: UsageSummaryView::from(entry.usage),
+            by_provider: map_provider_usage(entry.by_provider),
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExhaustedLimitView {
     pub task_id: String,
     pub identifier: String,
@@ -137,7 +185,11 @@ pub struct TaskView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_summary: Option<UsageSummaryView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stage_usage: Vec<TaskStageUsageView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provider_usage: Vec<TaskProviderUsageView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_usage: Option<ChainUsageView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fallback_decisions: Vec<FallbackDecision>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -258,6 +310,8 @@ pub struct StatusView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_usage: Option<UsageSummaryView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usage_by_stage: Vec<StageUsageView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub usage_by_provider: Vec<ProviderUsageView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub usage_by_quota_group: Vec<QuotaGroupUsageView>,
@@ -331,7 +385,9 @@ impl TaskView {
             journal,
             review,
             usage_summary,
+            stage_usage: Vec::new(),
             provider_usage: Vec::new(),
+            chain_usage: None,
             fallback_decisions: Vec::new(),
             failed_providers: Vec::new(),
             budgets: Vec::new(),
@@ -364,17 +420,27 @@ impl TaskView {
         for candidate in &mut failed_providers {
             candidate.reason = redact_secrets(&candidate.reason);
         }
-        self.provider_usage = provider_usage
-            .into_iter()
-            .map(|entry| TaskProviderUsageView {
-                provider: entry.provider,
-                quota_group: entry.quota_group,
-                usage: UsageSummaryView::from(entry.usage),
-            })
-            .collect();
+        self.provider_usage = map_provider_usage(provider_usage);
         self.fallback_decisions = fallback_decisions;
         self.failed_providers = failed_providers;
         self.refresh_task_budgets_and_exhaustion(workflow_config, env_advisory_budget);
+        self
+    }
+
+    pub fn with_stage_and_chain_usage(
+        mut self,
+        stage_usage: Vec<TaskStageUsage>,
+        chain_usage: Option<ChainUsageSummary>,
+    ) -> Self {
+        self.stage_usage = map_stage_usage(stage_usage);
+        self.chain_usage = chain_usage
+            .filter(|summary| summary.task_count > 0)
+            .map(|summary| ChainUsageView {
+                task_count: summary.task_count,
+                usage: UsageSummaryView::from(summary.usage),
+                stage_usage: map_stage_usage(summary.stages),
+                provider_usage: map_provider_usage(summary.providers),
+            });
         self
     }
 
@@ -552,6 +618,7 @@ pub fn build_live_status_view(
         recent_stop_reasons: scheduler.recent_stop_reasons,
         budgets: Vec::new(),
         total_usage: None,
+        usage_by_stage: Vec::new(),
         usage_by_provider: Vec::new(),
         usage_by_quota_group: Vec::new(),
         active_quota_cooldowns: Vec::new(),
@@ -612,6 +679,7 @@ pub fn build_offline_status_view(
         recent_stop_reasons: std::collections::BTreeMap::new(),
         budgets: Vec::new(),
         total_usage: None,
+        usage_by_stage: Vec::new(),
         usage_by_provider: Vec::new(),
         usage_by_quota_group: Vec::new(),
         active_quota_cooldowns: Vec::new(),
@@ -656,6 +724,16 @@ impl StatusView {
             }
         }
         self.total_usage = saw_any_journal.then(|| UsageSummaryView::from(total));
+
+        self.usage_by_stage = usage_report
+            .stages
+            .into_iter()
+            .map(|entry| StageUsageView {
+                stage: entry.stage,
+                usage: UsageSummaryView::from(entry.usage),
+                task_count: entry.task_count,
+            })
+            .collect();
 
         self.usage_by_provider = usage_report
             .providers

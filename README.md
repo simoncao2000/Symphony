@@ -20,7 +20,8 @@ The **Tested against** column says how each feature has been exercised. "Live" m
 | Ordered fallback | Switch to the next authorized provider on configured failure classes. Shared `quota_group` cooldowns. | Live for an `unsupported` failure. The `rate_limited` trigger is tested against fixtures only. |
 | Per-task worktrees | Each task runs in its own Git worktree on branch `symphony/<task-id>`, pinned to a base commit. | Live |
 | Verification and review | Your verification commands run after the agent finishes. Passing work enters `HumanReview` with an evidence record. | Live |
-| Usage accounting | Replay-safe token totals per task, provider, and quota group. Providers that report no token counts show `unknown`, never `0`. | Live. Codex and Claude Code report tokens. Antigravity and OpenCode report `unknown`. |
+| Evidence reuse | `task verify` and no-change retries reuse a passing evidence record of the same task when the worktree content digest and the verification-command digest both match. The record shows `reused_evidence`, and the log shows `verification_reused`. | Fixtures |
+| Usage accounting | Replay-safe token totals per task, provider, quota group, and stage (`initial`, `retry`, `rework`, `fallback`). `task show` also totals a whole `run --plan` chain. Providers that report no token counts show `unknown`, never `0`. | Live. Codex and Claude Code report tokens. Antigravity and OpenCode report `unknown`. |
 | Advisory rate-limit windows | Provider-reported limit windows in `status`. | Live for Claude Code and Antigravity. Codex rate-limit reads are untested live. |
 | Execution modes | `auto`, `supervised`, `collaborate`, and `learn` on the same scheduler. | `auto` live. The other three against fixtures. |
 | Workspace hooks | `after_create`, `before_run`, `after_run`, and `before_remove` shell hooks with a timeout. | Fixtures |
@@ -345,7 +346,7 @@ Global option: `--state-dir DIR` (or `SYMPHONY_STATE_DIR`). Run commands from in
 | `symphony task edit ID [--title T] [--description D \| --description-file FILE] [--priority 1..4] [--label L]... [--provider ID] [--category NAME] [--expected-revision N] [--json]` | Edit an `Open` task that is not claimed, running, or in review. |
 | `symphony task priority ID 1..4 [--expected-revision N]` | Reprioritize an `Open` task. |
 | `symphony task list [--state Open\|Done\|Canceled]` | List tasks with eligibility and journal state. |
-| `symphony task show ID` | Show one task, including route, usage, pending requests, and change inventory. |
+| `symphony task show ID` | Show one task, including route, usage by stage and provider, chain totals for plan subtasks, pending requests, and change inventory. |
 
 For a split plan in Auto mode, each passing step leaves a local commit on `symphony/<task-id>`. The next step starts from that commit. Review the final task branch against the plan’s starting commit to see all changes, then use `task done`. Interactive modes keep their human gates. Verification failures pause dependent steps. After fixing an exhausted step, use `task retry ID`. Symphony never merges or pushes.
 
@@ -410,6 +411,8 @@ The test suite uses scripted provider executables, local HTTP fixtures, real dis
 ```bash
 cargo build --workspace && fixtures/verify_cli_recipe.sh   # prints RECIPE OK
 ```
+
+[fixtures/bench/](fixtures/bench/README.md) compares tokens per successful task for Symphony against a single `codex exec` session on the same prompt, model, and acceptance test. `BENCH_DRY_RUN=1` uses scripted providers and spends no quota.
 
 Run the adapter contract suite with `cargo test -p symphony-agents`. Live provider runs need a real login and are run by hand. The [Features](#features) table shows which paths have been tested live.
 
