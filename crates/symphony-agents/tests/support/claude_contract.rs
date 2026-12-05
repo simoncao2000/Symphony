@@ -182,6 +182,42 @@ async fn claude_flags_credentials_and_permission_event() {
 }
 
 #[tokio::test]
+async fn claude_declines_permission_natively_and_turn_continues() {
+    let env = ContractFixtureEnv::create(Driver.authorized_execution(), Duration::from_secs(4));
+    let agent = Driver.fixture(ContractScenario::ApprovalRequest, &env);
+    let mut session = agent.open(env.context.clone()).await.unwrap();
+    session
+        .start_turn(TurnInput::Initial {
+            prompt: "fixture".into(),
+            controller_feedback: None,
+        })
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(4), async {
+        loop {
+            match session.next_event().await.unwrap() {
+                // The fixture asserts the reply is a native `deny`.
+                SessionEvent::ApprovalRequested { request_id, .. } => {
+                    session.decline_approval(request_id).await.unwrap();
+                }
+                SessionEvent::TurnCompleted { outcome, .. } => {
+                    assert!(matches!(
+                        outcome,
+                        symphony_core::TurnOutcome::Completed { .. }
+                    ));
+                    break;
+                }
+                SessionEvent::TransportFailed { .. } => panic!("declined permission failed"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn claude_allows_matching_approval_fingerprint() {
     let mut env = ContractFixtureEnv::create(Driver.authorized_execution(), Duration::from_secs(4));
     let operation = json!(["claude-code", "Bash", {"command": "rm ./disposable"}]);

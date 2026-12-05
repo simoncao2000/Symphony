@@ -105,12 +105,14 @@ for line in sys.stdin:
             reply = sys.stdin.readline()
             if not reply:
                 break
-            assert json.loads(reply) == {
-                "type": "control_response", "response": {
-                    "subtype": "success", "request_id": "permission",
-                    "response": {"behavior": "allow", "updatedInput": operation}
-                }
-            }
+            answer = json.loads(reply)
+            assert answer["type"] == "control_response", answer
+            assert answer["response"]["subtype"] == "success", answer
+            assert answer["response"]["request_id"] == "permission", answer
+            decision = answer["response"]["response"]
+            assert decision == {"behavior": "allow", "updatedInput": operation} or (
+                decision["behavior"] == "deny" and decision["message"]
+            ), answer
         if scenario == "CrashDuringTurn":
             block_group(crash=True)
         if scenario == "Interrupt":

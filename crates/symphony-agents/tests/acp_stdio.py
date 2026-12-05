@@ -283,10 +283,11 @@ def main():
                 assert reply is not None and reply.get("id") == 99
                 outcome = reply.get("result", {}).get("outcome", {})
                 if scenario != "standard_approved":
-                    assert outcome["outcome"] == "cancelled"
+                    assert outcome == {"outcome": "selected", "optionId": "reject-1"}, reply
                 else:
                     assert outcome.get("optionId") == "allow-1", reply
-                if scenario == "standard_approved":
+                # Allowed or natively rejected, the agent keeps working and answers.
+                if outcome.get("outcome") == "selected":
                     send({
                         "jsonrpc": "2.0", "method": "session/update",
                         "params": {"sessionId": session_id, "update": {

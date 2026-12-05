@@ -34,6 +34,8 @@ pub struct AcpSession {
     provider: symphony_core::ProviderId,
     next_turn_seq: u64,
     turn: TurnState,
+    /// Permission request answered with a native `reject_once` option.
+    declined: Option<String>,
 }
 
 enum TurnState {
@@ -72,6 +74,7 @@ impl AcpSession {
             provider,
             next_turn_seq: 1,
             turn: TurnState::Initial,
+            declined: None,
         }
     }
 
@@ -235,9 +238,20 @@ impl AcpSession {
                             .await?;
                         return Ok(None);
                     }
-                    self.transport()?
-                        .send_response(&id, json!({"outcome": {"outcome": "cancelled"}}))
-                        .await?;
+                    // Prefer the agent's native reject option so the turn can continue.
+                    // Without one, `cancelled` is the only refusal ACP offers.
+                    let reject = req
+                        .options
+                        .iter()
+                        .find(|option| option.kind.as_deref() == Some("reject_once"));
+                    let outcome = match reject {
+                        Some(option) => {
+                            json!({"outcome": {"outcome": "selected", "optionId": option.option_id}})
+                        }
+                        None => json!({"outcome": {"outcome": "cancelled"}}),
+                    };
+                    self.declined = reject.is_some().then(|| request_id.clone());
+                    self.transport()?.send_response(&id, outcome).await?;
                     let title = req.tool_call["title"].as_str().unwrap_or("tool");
                     let target = req.tool_call["rawInput"]["command"]
                         .as_str()
@@ -411,6 +425,21 @@ impl Session for AcpSession {
             {
                 self.turn = TurnState::Terminal;
                 return Err(error);
+            }
+            Ok(())
+        })
+    }
+
+    fn decline_approval(&mut self, request_id: String) -> BoxFuture<'_, Result<(), AgentError>> {
+        Box::pin(async move {
+            if self.declined.take() != Some(request_id) {
+                return Err(AgentError::Unsupported {
+                    message: "ACP permission request offered no reject_once option".into(),
+                });
+            }
+            // The reject option is already on the wire. Let the turn finish on its own merits.
+            if let TurnState::Active(turn) = &mut self.turn {
+                turn.block = None;
             }
             Ok(())
         })

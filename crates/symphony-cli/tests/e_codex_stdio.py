@@ -213,6 +213,19 @@ while True:
             target.write_text(f"completed turn {global_turn}\n")
             complete_turn(thread_id, turn_id, "ready_for_review", f"wrote {target.name}", usage_total=120)
 
+        elif scenario == "approval_then_write":
+            # Escalation request first; record Symphony's reply, then finish inside the sandbox.
+            send({"id": "esc-1", "method": "item/commandExecution/requestApproval", "params": {
+                "threadId": thread_id, "turnId": turn_id, "itemId": "cmd-1",
+                "command": "/bin/zsh -c './test.sh && rm -f /tmp/outside'", "cwd": cwd,
+            }})
+            answer = read_msg()
+            assert answer is not None and answer.get("id") == "esc-1", answer
+            append_jsonl("approval_replies.jsonl", answer)
+            target = pathlib.Path(cwd) / f"deliverable-{global_turn}.txt"
+            target.write_text(f"completed turn {global_turn}\n")
+            complete_turn(thread_id, turn_id, "ready_for_review", f"wrote {target.name}", usage_total=120)
+
         elif scenario == "gated_write_ready":
             gate_flag = control_dir / f"gate-{global_turn}.enabled"
             if gate_flag.exists():

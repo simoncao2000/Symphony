@@ -253,6 +253,48 @@ async fn antigravity_forwards_and_replays_an_exact_one_time_permission() {
 }
 
 #[tokio::test]
+async fn acp_declines_permission_natively_and_turn_continues() {
+    use contract::AdapterContractDriver as _;
+    let mut authorized = AcpContractDriver.authorized_execution();
+    authorized.approval_policy = ApprovalPolicy::OnRequest;
+    let env = contract::ContractFixtureEnv::create(authorized, std::time::Duration::from_secs(5));
+    let mut config = base_provider_config(fixture_command("standard_approval", &env.marker_path));
+    config.approval_policy = ApprovalPolicy::OnRequest;
+    let agent = AntigravityAcpAgent::from_provider_config(config)
+        .unwrap()
+        .with_worktree(env.worktree_manager.clone(), env.worktree_record.clone());
+    let mut session = agent.open(env.context.clone()).await.unwrap();
+    session
+        .start_turn(TurnInput::Initial {
+            prompt: "fixture".into(),
+            controller_feedback: None,
+        })
+        .await
+        .unwrap();
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), session.next_event())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            // The fixture asserts the reply selected the `reject_once` option.
+            SessionEvent::ApprovalRequested { request_id, .. } => {
+                session.decline_approval(request_id).await.unwrap();
+            }
+            SessionEvent::TurnCompleted {
+                outcome: TurnOutcome::Completed { .. },
+                ..
+            } => break,
+            SessionEvent::TurnCompleted { .. } | SessionEvent::TransportFailed { .. } => {
+                panic!("declined permission must not fail the turn")
+            }
+            _ => {}
+        }
+    }
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn acp_emits_unknown_usage_when_turn_completes_without_token_counts() {
     use contract::AdapterContractDriver as _;
     use symphony_core::UsageSnapshot;
