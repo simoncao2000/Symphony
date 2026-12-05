@@ -19,7 +19,9 @@ use symphony_core::{
     WorkflowFileFingerprint, WorktreeManager, WorktreeRecord, lock_path_for_task,
     receipt_path_for_generation, resolve_effective_mode,
 };
-use symphony_trackers::{JiraTracker, LocalTracker, validate_tracker_config};
+use symphony_trackers::{
+    JiraTracker, LocalTracker, TaskInteractionOptions, validate_tracker_config,
+};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
@@ -1684,14 +1686,43 @@ async fn dispatch_ipc(
             Ok(report) => (IpcResponse::ok(&report), Some(reason)),
             Err(err) => (IpcResponse::err("shutdown_error", false, err), Some(reason)),
         },
-        IpcRequest::TaskAdd {
-            input,
-            mode,
-            owner,
-            parent,
-            workspace_key,
-        } => {
-            let local = match tracker.require_local("task add") {
+        IpcRequest::TaskAdd { .. } | IpcRequest::TaskAddDraft { .. } => {
+            let (draft, input, mode, owner, parent, workspace_key, command_name) = match req {
+                IpcRequest::TaskAdd {
+                    input,
+                    mode,
+                    owner,
+                    parent,
+                    workspace_key,
+                    command_name,
+                } => (
+                    false,
+                    input,
+                    mode,
+                    owner,
+                    parent,
+                    workspace_key,
+                    command_name,
+                ),
+                IpcRequest::TaskAddDraft {
+                    input,
+                    mode,
+                    owner,
+                    parent,
+                    workspace_key,
+                    command_name,
+                } => (
+                    true,
+                    input,
+                    mode,
+                    owner,
+                    parent,
+                    workspace_key,
+                    command_name,
+                ),
+                _ => unreachable!(),
+            };
+            let local = match tracker.require_local(command_name.as_deref().unwrap_or("task add")) {
                 Ok(local) => local,
                 Err(resp) => return (resp, None),
             };
@@ -1702,42 +1733,103 @@ async fn dispatch_ipc(
                 },
                 None => None,
             };
-            match local.add_task(input).await {
+            let interaction = TaskInteractionOptions {
+                mode,
+                owner,
+                parent_task_id,
+                workspace_key,
+            };
+            let hold_for_setup = !interaction.is_empty();
+            match local
+                .add_task_with_options(input, draft, hold_for_setup, interaction)
+                .await
+            {
                 Ok(outcome) => {
-                    if mode.is_some()
-                        || owner.is_some()
-                        || parent_task_id.is_some()
-                        || workspace_key.is_some()
-                    {
+                    // Hold `setup_pending` in `local_tasks.control_json` across interaction setup
+                    // so the scheduler cannot claim/dispatch the task before metadata commits.
+                    // Init + setup-hold release commit in ONE SQLite transaction via
+                    // `LocalTrackerTxHook`, using the persisted original interaction options.
+                    let task = if outcome.task.state != TrackerState::Open {
+                        outcome.task
+                    } else if outcome.setup_pending {
+                        let persisted = outcome.interaction;
                         let meta = journal.get_service_meta().await.unwrap_or_default();
                         let wf_mode = svc_ctx.current_workflow().config.interaction.mode;
                         let resolved = resolve_effective_mode(
-                            mode,
+                            persisted.mode,
                             meta.project_mode.or(wf_mode),
                             meta.global_mode,
                         );
                         if let Err(err) = journal
-                            .initialize_task_interaction(
+                            .initialize_task_interaction_atomic(
                                 local.tracker_id(),
                                 &outcome.task.id,
-                                mode,
+                                persisted.mode,
                                 resolved.mode,
-                                owner.unwrap_or_default(),
-                                parent_task_id,
-                                workspace_key,
+                                persisted.owner.unwrap_or_default(),
+                                persisted.parent_task_id,
+                                persisted.workspace_key,
                                 Utc::now(),
+                                local.local_tx_hook(),
                             )
                             .await
                         {
                             return (journal_err_to_ipc(err), None);
                         }
-                    }
+                        match local.get_task(outcome.task.id.as_str()).await {
+                            Ok(released) => released,
+                            Err(err) => return (tracker_err_to_ipc(err), None),
+                        }
+                    } else {
+                        outcome.task
+                    };
                     let _ = handle.trigger_tick().await;
                     let view = TaskAddView {
                         service_running: true,
                         replayed: outcome.replayed,
-                        task: outcome.task,
+                        task,
                     };
+                    (IpcResponse::ok(&view), None)
+                }
+                Err(err) => (tracker_err_to_ipc(err), None),
+            }
+        }
+        IpcRequest::TaskStart {
+            reference,
+            expected_revision,
+        } => {
+            let local = match tracker.require_local("task start") {
+                Ok(local) => local,
+                Err(resp) => return (resp, None),
+            };
+            match local.start_draft_task(&reference, expected_revision).await {
+                Ok(task) => {
+                    let _ = handle.trigger_tick().await;
+                    let jrec = journal
+                        .get_task(local.tracker_id(), &task.id)
+                        .await
+                        .ok()
+                        .flatten();
+                    let view = TaskView::from_parts(true, task, jrec);
+                    (IpcResponse::ok(&view), None)
+                }
+                Err(err) => (tracker_err_to_ipc(err), None),
+            }
+        }
+        IpcRequest::TaskEdit { reference, input } => {
+            let local = match tracker.require_local("task edit") {
+                Ok(local) => local,
+                Err(resp) => return (resp, None),
+            };
+            match local.edit_task(&reference, input).await {
+                Ok(task) => {
+                    let _ = handle.trigger_tick().await;
+                    let jrec = journal
+                        .get_task(local.tracker_id(), &task.id)
+                        .await
+                        .ok()
+                        .flatten();
+                    let view = TaskView::from_parts(true, task, jrec);
                     (IpcResponse::ok(&view), None)
                 }
                 Err(err) => (tracker_err_to_ipc(err), None),
