@@ -186,7 +186,7 @@ The examples below assume `symphony` is on your `PATH`.
 
 ### Configure `WORKFLOW.md`
 
-Run `symphony init [PATH]` to create a Git repository if needed and install the bundled [WORKFLOW.md](WORKFLOW.md) at its root. Init uses the current branch as the base, preserves existing files, and creates an initial commit only when the repository has no commits. Adjust the workspace root, provider profile, and verification commands for your project. The file has YAML front matter and a Liquid prompt body. Symphony rejects unknown keys, unknown template variables, and empty verification commands, and names the offending field.
+Run `symphony init [PATH]` to create a Git repository if needed and write a neutral starter `WORKFLOW.md` at its root. Init sets `workspace.base_ref` to the current branch (or detached commit), points `workspace.root` under the project's state directory, leaves the starter provider unauthorized until you configure and authorize one, and installs a failing placeholder verification command so an unedited project does not silently pass verification. It preserves existing files and creates an initial commit only when the repository has no commits. Edit the provider and `verification.commands` in `WORKFLOW.md` for your project, then check it with `symphony preflight`. The file has YAML front matter and a Liquid prompt body. Symphony rejects unknown keys, unknown template variables, and empty verification commands, and names the offending field.
 
 | Key | Purpose |
 | --- | --- |

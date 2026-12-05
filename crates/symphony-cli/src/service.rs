@@ -865,6 +865,16 @@ impl Tracker for ServiceTracker {
         }
     }
 
+    fn plan_predecessor<'a>(
+        &'a self,
+        task_id: &'a TaskId,
+    ) -> BoxFuture<'a, std::result::Result<Option<TaskId>, TrackerError>> {
+        match self {
+            Self::Local(t) => t.plan_predecessor(task_id),
+            Self::Jira(t) => t.plan_predecessor(task_id),
+        }
+    }
+
     fn local_tx_hook(&self) -> Option<Arc<dyn symphony_core::LocalTrackerTxHook>> {
         match self {
             Self::Local(t) => t.local_tx_hook(),

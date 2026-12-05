@@ -674,7 +674,7 @@ fn main() -> Result<()> {
 
 async fn run_async_cli(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::Init { path } => init::initialize(&path),
+        Command::Init { path } => init::initialize(&path, cli.state_dir.as_deref()),
         Command::WorkerSupervisor => unreachable!("handled synchronously"),
         Command::Preflight { workflow, json } => run_preflight(workflow, json),
         Command::Start {

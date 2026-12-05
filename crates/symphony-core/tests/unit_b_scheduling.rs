@@ -14,11 +14,11 @@ mod phase5c_accounting;
 
 use chrono::{DateTime, TimeZone, Utc};
 use symphony_core::{
-    AgentError, Attempt, BoxFuture, ClaimRequest, Clock, DependencyRef, Dispatchability, Journal,
-    JournalError, JournalState, ProgressEvent, ProjectDb, Scheduler, SeedJournalTask, Task, TaskId,
-    TeardownReceipt, TokioAnchoredClock, Tracker, TrackerError, TrackerId, TrackerState,
-    UsageSnapshot, WorkerCommand, WorkerEvent, WorkerEventEnvelope, WorkerLaunch, WorkerSpawner,
-    Workflow, WorkflowDigest,
+    AgentError, Attempt, BoxFuture, ChainPosition, ClaimRequest, Clock, DependencyRef,
+    Dispatchability, Journal, JournalError, JournalState, LocalTrackerTxHook, ProgressEvent,
+    ProjectDb, Scheduler, SeedJournalTask, Task, TaskId, TeardownReceipt, TokioAnchoredClock,
+    Tracker, TrackerError, TrackerId, TrackerState, UsageSnapshot, WorkerCommand, WorkerEvent,
+    WorkerEventEnvelope, WorkerLaunch, WorkerSpawner, Workflow, WorkflowDigest,
 };
 use tempfile::tempdir;
 use tokio::sync::{Notify, mpsc};
@@ -1695,4 +1695,217 @@ async fn c3_hook_startup_reconciliation_receipt_vs_missing_fencing() {
         .unwrap();
     assert_eq!(rec_fenced.state, JournalState::Blocked);
     assert!(rec_fenced.fenced);
+}
+
+struct RefusingDoneHook {
+    done_attempts: std::sync::atomic::AtomicUsize,
+}
+
+impl LocalTrackerTxHook for RefusingDoneHook {
+    fn verify_claim_preconditions_in_tx(
+        &self,
+        _tx: &rusqlite::Transaction<'_>,
+        _task_id: &TaskId,
+        _expected_revision: u64,
+        _required_labels: &[String],
+    ) -> Result<(), TrackerError> {
+        Ok(())
+    }
+
+    fn check_and_bump_revision_in_tx(
+        &self,
+        _tx: &rusqlite::Transaction<'_>,
+        _task_id: &TaskId,
+        _expected_revision: Option<u64>,
+        _now: DateTime<Utc>,
+    ) -> Result<u64, TrackerError> {
+        Ok(2)
+    }
+
+    fn mark_canceled_in_tx(
+        &self,
+        _tx: &rusqlite::Transaction<'_>,
+        _task_id: &TaskId,
+        _now: DateTime<Utc>,
+    ) -> Result<u64, TrackerError> {
+        Ok(2)
+    }
+
+    fn mark_done_in_tx(
+        &self,
+        _tx: &rusqlite::Transaction<'_>,
+        task_id: &TaskId,
+        _expected_revision: Option<u64>,
+        _now: DateTime<Utc>,
+    ) -> Result<u64, TrackerError> {
+        self.done_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(TrackerError::InvalidTransition {
+            task_id: task_id.as_str().to_owned(),
+            from: "Canceled".to_owned(),
+            to: "Done".to_owned(),
+            reason: "local task is no longer Open".to_owned(),
+        })
+    }
+}
+
+struct HookedTracker {
+    inner: ScriptedTracker,
+    hook: Arc<RefusingDoneHook>,
+}
+
+impl Tracker for HookedTracker {
+    fn tracker_id(&self) -> &TrackerId {
+        self.inner.tracker_id()
+    }
+
+    fn by_states<'a>(
+        &'a self,
+        states: &'a [TrackerState],
+    ) -> BoxFuture<'a, Result<Vec<Task>, TrackerError>> {
+        self.inner.by_states(states)
+    }
+
+    fn by_ids<'a>(&'a self, ids: &'a [TaskId]) -> BoxFuture<'a, Result<Vec<Task>, TrackerError>> {
+        self.inner.by_ids(ids)
+    }
+
+    fn local_tx_hook(&self) -> Option<Arc<dyn LocalTrackerTxHook>> {
+        Some(self.hook.clone())
+    }
+}
+
+struct EvidenceVerificationWorker {
+    evidence_path: PathBuf,
+    done: Arc<Notify>,
+}
+
+impl WorkerSpawner for EvidenceVerificationWorker {
+    fn spawn<'a>(
+        &'a self,
+        launch: WorkerLaunch,
+        _cmd_rx: mpsc::Receiver<WorkerCommand>,
+        event_tx: mpsc::Sender<WorkerEventEnvelope>,
+        _progress_tx: mpsc::Sender<ProgressEvent>,
+    ) -> BoxFuture<'a, Result<(), AgentError>> {
+        let evidence_path = self.evidence_path.clone();
+        let done = self.done.clone();
+        Box::pin(async move {
+            tokio::spawn(async move {
+                let _ = event_tx
+                    .send(WorkerEventEnvelope {
+                        tracker_id: launch.tracker_id.clone(),
+                        task_id: launch.task_id.clone(),
+                        generation: launch.generation,
+                        event: WorkerEvent::Prepared {
+                            base_commit: None,
+                            worktree_path: Some(PathBuf::from("/tmp/wt/step-1")),
+                            worktree_identity: None,
+                        },
+                    })
+                    .await;
+                let _ = event_tx
+                    .send(WorkerEventEnvelope {
+                        tracker_id: launch.tracker_id,
+                        task_id: launch.task_id,
+                        generation: launch.generation,
+                        event: WorkerEvent::VerificationPassed {
+                            worktree_content_digest: "verified-digest-1".to_owned(),
+                            evidence_path: Some(evidence_path),
+                            summary: "verified step 1".to_owned(),
+                        },
+                    })
+                    .await;
+                done.notify_one();
+            });
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn auto_accept_tracker_refusal_falls_back_to_human_review_instead_of_stranding() {
+    let t0 = Utc.with_ymd_and_hms(2026, 4, 2, 12, 0, 0).unwrap();
+    let clock = Arc::new(TokioAnchoredClock::new(t0));
+
+    let mut task = make_task(
+        "scripted",
+        "chain-step-1",
+        "SYM-1",
+        Some(1),
+        Some(t0),
+        &[],
+        vec![],
+        Dispatchability::Eligible,
+        TrackerState::Open,
+    );
+    task.chain = Some(ChainPosition { index: 1, count: 2 });
+    let task_id = task.id.clone();
+
+    let hook = Arc::new(RefusingDoneHook {
+        done_attempts: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let tracker = Arc::new(HookedTracker {
+        inner: ScriptedTracker::new(vec![task]),
+        hook: hook.clone(),
+    });
+    let db = ProjectDb::open_in_memory_inline().unwrap();
+    let journal = Journal::new(db).unwrap();
+    let evidence_path = PathBuf::from("/tmp/evidence/chain-step-1.json");
+    let worker_done = Arc::new(Notify::new());
+    let worker = Arc::new(EvidenceVerificationWorker {
+        evidence_path: evidence_path.clone(),
+        done: worker_done.clone(),
+    });
+    let wf = make_workflow(&[], 1, Some(1), 3, 10, 300);
+
+    let (scheduler, handle) = Scheduler::with_clock(
+        wf.config,
+        wf.digest,
+        tracker.clone(),
+        journal.clone(),
+        worker,
+        Arc::new(fixture_route::FixturePrecheck),
+        clock,
+    );
+    let sched_task = tokio::spawn(scheduler.run());
+
+    handle.trigger_tick().await.unwrap();
+    worker_done.notified().await;
+    // Let the scheduler drain the VerificationPassed event.
+    let mut snapshot = handle.status().await.unwrap();
+    for _ in 0..20 {
+        if snapshot.active_workers.is_empty() {
+            break;
+        }
+        tokio::task::yield_now().await;
+        snapshot = handle.status().await.unwrap();
+    }
+    assert!(snapshot.active_workers.is_empty());
+    assert_eq!(
+        hook.done_attempts.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "auto-accept must have attempted mark_done_in_tx"
+    );
+
+    let rec = journal
+        .get_task(tracker.tracker_id(), &task_id)
+        .await
+        .unwrap()
+        .expect("journal task record");
+    assert_eq!(
+        rec.state,
+        JournalState::HumanReview,
+        "failed auto-accept must fall back to HumanReview instead of stranding in {:?}",
+        rec.state
+    );
+    assert_eq!(rec.claimed_generation, None);
+    assert_eq!(
+        rec.verified_content_digest.as_deref(),
+        Some("verified-digest-1")
+    );
+    assert_eq!(rec.evidence_path.as_deref(), Some(evidence_path.as_path()));
+
+    let _ = handle.shutdown("test done".to_owned()).await;
+    let _ = sched_task.await;
 }

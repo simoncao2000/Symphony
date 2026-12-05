@@ -5,7 +5,78 @@ use std::process::{Command, Output};
 
 use anyhow::{Context, Result, bail, ensure};
 
-const TEMPLATE: &str = include_str!("../../../WORKFLOW.md");
+use crate::project::ProjectPaths;
+
+const WORKFLOW_TEMPLATE: &str = r#"---
+tracker:
+  kind: local
+  required_labels: []
+
+workspace:
+  # Directory for per-task Git worktrees (defaults under this project's state directory).
+  root: __WORKSPACE_ROOT__
+  base_ref: __BASE_REF__
+
+polling:
+  interval_seconds: 30
+
+agent:
+  max_concurrent_agents: 1
+  max_concurrent_agents_by_state:
+    Open: 1
+  max_turns: 20
+  max_task_turns: 20
+  max_failure_retries: 3
+  retry_base_backoff_seconds: 10
+  retry_max_backoff_seconds: 300
+  inactivity_timeout_seconds: 300
+  task_timeout_seconds: 3600
+
+providers:
+  # Configure the provider(s) you use and set `authorized: true` before `symphony start`.
+  # See README.md for codex, claude, opencode, and antigravity-acp examples.
+  claude:
+    command:
+      - claude
+    account_class: subscription
+    model: sonnet
+    authorized: false
+
+routing:
+  default_provider: claude
+
+verification:
+  # Replace with your project's build/test command(s) before running tasks.
+  commands:
+    - - /bin/sh
+      - -c
+      - "echo 'Configure verification.commands in WORKFLOW.md before running tasks' >&2; exit 1"
+  timeout_seconds: 300
+---
+You are an autonomous Symphony worker executing a local Symphony task.
+
+Task: {{ issue.identifier }} ({{ issue.id }}) — {{ issue.title }}
+State: {{ issue.state }}
+{% if issue.priority %}Priority: {{ issue.priority }}{% endif %}
+{% if issue.description %}
+Description:
+{{ issue.description }}
+{% endif %}
+{% if issue.labels.size > 0 %}
+Labels:
+{% for label in issue.labels %}- {{ label }}
+{% endfor %}{% endif %}
+{% if issue.blockers.size > 0 %}
+Dependencies:
+{% for blocker in issue.blockers %}- {{ blocker.identifier }} ({{ blocker.id }}): {{ blocker.state }}{% if blocker.title %} — {{ blocker.title }}{% endif %}
+{% endfor %}{% endif %}
+{% if attempt %}
+This is retry attempt #{{ attempt }}. Review prior changes in the worktree and resolve any remaining failure before requesting verification.
+{% else %}
+This is the initial attempt for this task.
+{% endif %}
+Work inside the assigned worktree. Ask before destructive operations, outside-project modifications, or system changes. Leave pushes and merges to the operator. Report `ready_for_review` once verification checks pass.
+"#;
 
 fn git_command(dir: &Path) -> Command {
     let mut command = Command::new("git");
@@ -42,7 +113,7 @@ fn checked(output: Output) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?.trim_end().to_owned())
 }
 
-pub fn initialize(path: &Path) -> Result<()> {
+pub fn initialize(path: &Path, state_dir_override: Option<&Path>) -> Result<()> {
     fs::create_dir_all(path)?;
     let top = git(path, &["rev-parse", "--show-toplevel"])?;
     let root = if top.status.success() {
@@ -83,16 +154,17 @@ pub fn initialize(path: &Path) -> Result<()> {
             } else {
                 checked(branch)?
             };
+            let workspace_root =
+                ProjectPaths::default_workspace_root_for_repo(&root, state_dir_override)?;
+            let rendered = WORKFLOW_TEMPLATE
+                .replacen(
+                    "__WORKSPACE_ROOT__",
+                    &serde_json::to_string(&workspace_root.to_string_lossy())?,
+                    1,
+                )
+                .replacen("__BASE_REF__", &serde_json::to_string(&base)?, 1);
             let mut file = tempfile::NamedTempFile::new_in(&root)?;
-            file.write_all(
-                TEMPLATE
-                    .replacen(
-                        "base_ref: refs/heads/main",
-                        &format!("base_ref: {}", serde_json::to_string(&base)?),
-                        1,
-                    )
-                    .as_bytes(),
-            )?;
+            file.write_all(rendered.as_bytes())?;
             file.as_file().sync_all()?;
             match file.persist_noclobber(&workflow) {
                 Ok(_) => true,

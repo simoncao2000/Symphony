@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{Id, JoinError, JoinSet};
 use tokio::time::{Instant, sleep_until};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::agent::{
     AgentError, FallbackHandoff, FinalResultStatus, MAX_HANDOFF_REASON_BYTES, ProgressEvent,
@@ -2503,20 +2503,67 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                     })
                     .and_then(|_| self.tracker.local_tx_hook());
                 let elapsed_ms = self.remove_worker_elapsed_ms(&envelope.task_id, now_inst);
-                let _ = self
-                    .journal
-                    .finish_verification(
-                        &envelope.tracker_id,
-                        &envelope.task_id,
-                        envelope.generation,
-                        worktree_content_digest,
-                        evidence_path,
-                        auto_accept,
-                        summary,
-                        elapsed_ms,
-                        now_utc,
-                    )
-                    .await;
+                if let Some(hook) = auto_accept {
+                    if let Err(err) = self
+                        .journal
+                        .finish_verification(
+                            &envelope.tracker_id,
+                            &envelope.task_id,
+                            envelope.generation,
+                            worktree_content_digest.clone(),
+                            evidence_path.clone(),
+                            Some(hook),
+                            summary.clone(),
+                            elapsed_ms,
+                            now_utc,
+                        )
+                        .await
+                    {
+                        warn!(
+                            task_id = %envelope.task_id,
+                            generation = envelope.generation,
+                            error = %err,
+                            "auto-accept failed during finish_verification; falling back to HumanReview"
+                        );
+                        if let Err(fallback_err) = self
+                            .journal
+                            .finish_verification(
+                                &envelope.tracker_id,
+                                &envelope.task_id,
+                                envelope.generation,
+                                worktree_content_digest,
+                                evidence_path,
+                                None,
+                                summary,
+                                elapsed_ms,
+                                now_utc,
+                            )
+                            .await
+                        {
+                            error!(
+                                task_id = %envelope.task_id,
+                                generation = envelope.generation,
+                                error = %fallback_err,
+                                "failed to finalize verification into HumanReview after auto-accept failure"
+                            );
+                        }
+                    }
+                } else {
+                    let _ = self
+                        .journal
+                        .finish_verification(
+                            &envelope.tracker_id,
+                            &envelope.task_id,
+                            envelope.generation,
+                            worktree_content_digest,
+                            evidence_path,
+                            None,
+                            summary,
+                            elapsed_ms,
+                            now_utc,
+                        )
+                        .await;
+                }
                 true
             }
             WorkerEvent::VerificationFailed {
