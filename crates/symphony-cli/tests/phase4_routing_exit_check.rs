@@ -223,6 +223,8 @@ impl Session for HeldSession {
                     assert!(guidance.contains("Fixture cleanup requests approval"));
                     assert!(!guidance.contains("SUPERVISED:PLAN"));
                 } else {
+                    // This session keeps the default `decline_approval` (Unsupported), so even
+                    // Auto mode falls back to pausing for a human.
                     self.events.push_back(SessionEvent::ApprovalRequested {
                         request_id: "scripted-permission".into(),
                         detail: "Fixture cleanup requests approval".into(),

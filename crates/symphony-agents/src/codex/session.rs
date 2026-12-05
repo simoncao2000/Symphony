@@ -28,6 +28,8 @@ pub(super) struct CodexSession {
     authorized: AuthorizedExecution,
     turn_worktree: Option<std::path::PathBuf>,
     turn: TurnState,
+    /// Approval request the transport already answered with the native decline.
+    declined: Option<String>,
 }
 
 enum TurnState {
@@ -68,6 +70,7 @@ impl CodexSession {
             authorized,
             turn_worktree,
             turn: TurnState::Initial,
+            declined: None,
         }
     }
 
@@ -146,6 +149,14 @@ impl CodexSession {
                 } else {
                     format!("Codex server request denied: {method}")
                 };
+                // These methods were answered with Codex's native decline; others got an RPC error.
+                self.declined = matches!(
+                    method.as_str(),
+                    "item/commandExecution/requestApproval"
+                        | "item/fileChange/requestApproval"
+                        | "item/permissions/requestApproval"
+                )
+                .then(|| id.clone());
                 if let TurnState::Active(turn) = &mut self.turn {
                     turn.block = Some(detail.clone());
                 }
@@ -339,6 +350,21 @@ impl Session for CodexSession {
             if response != json!({}) {
                 self.turn = TurnState::Terminal;
                 return Err(protocol("invalid turn/interrupt response"));
+            }
+            Ok(())
+        })
+    }
+
+    fn decline_approval(&mut self, request_id: String) -> BoxFuture<'_, Result<(), AgentError>> {
+        Box::pin(async move {
+            if self.declined.take() != Some(request_id) {
+                return Err(AgentError::Unsupported {
+                    message: "Codex request was not answered with a native decline".into(),
+                });
+            }
+            // The decline is already on the wire. Let the turn finish on its own merits.
+            if let TurnState::Active(turn) = &mut self.turn {
+                turn.block = None;
             }
             Ok(())
         })

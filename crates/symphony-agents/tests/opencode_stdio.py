@@ -348,7 +348,7 @@ def handle_acp(scenario, marker_path):
                 reply = recv()
                 assert reply is not None and reply.get("id") == 99
                 outcome = reply.get("result", {}).get("outcome", {})
-                assert outcome["outcome"] == "cancelled", reply
+                assert outcome == {"outcome": "selected", "optionId": "reject-1"}, reply
                 send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
                 continue
 

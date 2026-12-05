@@ -1352,8 +1352,35 @@ impl AutonomousWorker {
                                     .await;
                                 return;
                             }
-                            SessionEvent::ApprovalRequested { detail, fingerprint, .. } => {
+                            SessionEvent::ApprovalRequested { request_id, detail, fingerprint } => {
                                 let clean = redact_and_bound(&detail, 512);
+                                // Auto mode never approves or pauses: the native decline keeps the
+                                // agent inside its provider sandbox. Other modes ask a human.
+                                if current_mode == ExecutionMode::Auto {
+                                    match session.decline_approval(request_id).await {
+                                        Ok(()) => {
+                                            self.logger.write_event(
+                                                Some(task_id.as_str()),
+                                                Some(generation),
+                                                Some(&session_id),
+                                                Some(&turn_id),
+                                                "info",
+                                                "approval_declined",
+                                                &format!("auto mode declined native approval request: {clean}"),
+                                            );
+                                            continue;
+                                        }
+                                        Err(error) => self.logger.write_event(
+                                            Some(task_id.as_str()),
+                                            Some(generation),
+                                            Some(&session_id),
+                                            Some(&turn_id),
+                                            "warn",
+                                            "approval_decline_unsupported",
+                                            &redact_and_bound(error.message(), 256),
+                                        ),
+                                    }
+                                }
                                 self.logger.write_event(
                                     Some(task_id.as_str()),
                                     Some(generation),

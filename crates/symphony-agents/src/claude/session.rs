@@ -279,6 +279,24 @@ impl Session for ClaudeSession {
         })
     }
 
+    fn decline_approval(&mut self, request_id: String) -> BoxFuture<'_, Result<(), AgentError>> {
+        Box::pin(async move {
+            // Claude Code's native permission denial. The model sees the message and continues.
+            self.process
+                .send(json!({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "success", "request_id": request_id,
+                        "response": {
+                            "behavior": "deny",
+                            "message": "Declined by Symphony. Continue inside the sandbox without this escalation."
+                        }
+                    }
+                }))
+                .await
+        })
+    }
+
     fn close<'a>(mut self: Box<Self>) -> BoxFuture<'a, Result<(), AgentError>> {
         Box::pin(async move {
             self.process

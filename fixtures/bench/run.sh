@@ -49,7 +49,11 @@ cleanup() {
         kill "$SERVICE_PID" >/dev/null 2>&1 || true
         wait "$SERVICE_PID" >/dev/null 2>&1 || true
     fi
-    rm -rf "$WORK_DIR"
+    if [ "${BENCH_KEEP:-0}" = "1" ]; then
+        echo "kept work dir: $WORK_DIR" >&2
+    else
+        rm -rf "$WORK_DIR"
+    fi
 }
 trap cleanup EXIT INT TERM
 
@@ -154,6 +158,11 @@ verification:
 wf_path.write_text(front_matter + body, encoding="utf-8")
 PY
 
+    if [ "$DRY_RUN" != "1" ]; then
+        # Symphony runs Codex in a private home; copy the operator's login in, as `codex exec` uses it.
+        SYMPHONY_CODEX_AUTH_FILE="${SYMPHONY_CODEX_AUTH_FILE:-${CODEX_HOME:-$HOME/.codex}/auth.json}"
+        export SYMPHONY_CODEX_AUTH_FILE
+    fi
     (
         cd "$REPO_DIR"
         "$SYMPHONY_BIN_RESOLVED" start --state-dir "$STATE_DIR" >"$WORK_DIR/service.log" 2>&1
@@ -233,6 +242,24 @@ PY
                 Blocked|BudgetExhausted|Canceled)
                     HALTED=1
                     break
+                    ;;
+                AwaitingHuman)
+                    # Match `codex exec`, which declines escalations itself: reject and let the agent continue.
+                    REQ="$(python3 - "$WORK_DIR/task-$tid.json" <<'PY'
+import json, sys
+r = (json.load(open(sys.argv[1])).get("journal") or {}).get("pending_request") or {}
+if r.get("status") == "pending" and r.get("kind") == "approval":
+    print(r["request_id"], r["bound_journal_revision"])
+PY
+)"
+                    REJECTS=$((${REJECTS:-0} + 1))
+                    if [ -z "$REQ" ] || [ "$REJECTS" -gt 5 ]; then
+                        HALTED=1
+                        break
+                    fi
+                    set -- $REQ
+                    (cd "$REPO_DIR" && "$SYMPHONY_BIN_RESOLVED" task reject "$tid" --request-id "$1" --revision "$2" \
+                        --reason "benchmark: escalation declined; stay inside the worktree" --state-dir "$STATE_DIR" >/dev/null) || true
                     ;;
             esac
         done

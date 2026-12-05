@@ -587,6 +587,21 @@ pub trait Session: Send {
     /// Returns success only after the adapter has reaped its child and verified group exit.
     fn close<'a>(self: Box<Self>) -> BoxFuture<'a, Result<(), AgentError>>;
 
+    /// Confirms the native decline of the approval request just reported by `ApprovalRequested`
+    /// and keeps the turn running. Adapters that cannot decline natively return `Unsupported`,
+    /// and the worker then pauses for a human instead.
+    fn decline_approval<'a>(
+        &'a mut self,
+        _request_id: String,
+    ) -> BoxFuture<'a, Result<(), AgentError>> {
+        Box::pin(async {
+            Err(AgentError::Unsupported {
+                message: "active agent adapter cannot decline approval requests natively"
+                    .to_owned(),
+            })
+        })
+    }
+
     /// Whether this adapter session supports live human-to-session messaging in Collaborate mode (Phase 3C).
     /// Defaults to `false` so adapters never silently fake unsupported communication.
     fn supports_messaging(&self) -> bool {

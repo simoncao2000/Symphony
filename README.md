@@ -71,7 +71,7 @@ The **Tested against** column says how each feature has been exercised. "Live" m
 
 Other exits:
 
-- A provider approval or input request moves the task to `AwaitingHuman` and frees its worker slot.
+- A provider input request moves the task to `AwaitingHuman` and frees its worker slot. So does a native approval request outside Auto mode. In Auto mode Symphony declines the request at the provider and the agent continues.
 - Exhausting the task's turn or time allowance moves it to `BudgetExhausted`. Extend it with `task retry --add-turns` or `--add-seconds`.
 - `symphony task cancel` records the intent, tears down the worker, and then marks the task `Canceled`.
 
@@ -155,6 +155,8 @@ Symphony labels each control as **enforced** or **advisory**. An enforced contro
 | Antigravity | `agy --sandbox` in its default mode. agy decides which operations prompt. Symphony forwards permission requests. | Advisory |
 | OpenCode | OpenCode permission rules with `ask` for destructive commands, `git push`, and `gh pr merge`. Private HOME and XDG directories. Shell tools have host filesystem access. | Advisory |
 
+A native approval request asks to run something outside these settings. Auto mode never approves one. Symphony answers with the provider's native decline (Codex `decline`, or an empty grant for a Codex permission request; Claude Code `deny`; ACP `reject_once`), logs `approval_declined` with the redacted request, and the turn continues. The work stays inside the provider sandbox, so the sandbox boundary is enforced. Supervised, Collaborate, and Learn modes pause the task in `AwaitingHuman` and ask a human. A request the adapter cannot decline natively pauses in every mode: an ACP request that offers no `reject_once` option, and a Codex server request Symphony answers with an RPC error.
+
 Symphony's controller enforces its own limits independently of providers: `agent.max_concurrent_agents`, `agent.max_task_turns`, and `agent.task_timeout_seconds`. Token budgets (`agent.advisory_token_budget`) are advisory, because providers report usage after the fact.
 
 See [Provider trust posture](docs/SPEC.md#provider-trust-posture) for the full table.
@@ -173,6 +175,8 @@ See [Provider trust posture](docs/SPEC.md#provider-trust-posture) for the full t
 | `claude` | `claude` (Claude Code) | `subscription` |
 | `antigravity-acp` | `agy` (Google Antigravity CLI) | `oauth` |
 | `opencode` | `opencode` | `free` |
+
+Codex runs in a private Codex home with no login of its own. Set `SYMPHONY_CODEX_AUTH_FILE` to your Codex `auth.json` (usually `~/.codex/auth.json`) before `symphony start`; without it the Codex route is suspended with `no authenticated account`.
 
 [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) lists the provider versions that have been tested.
 
@@ -377,8 +381,8 @@ For a split plan in Auto mode, each passing step leaves a local commit on `symph
 
 The modes:
 
-- `auto`: the agent works without stopping. This is the default.
-- `supervised`: the agent plans in a read-only sandbox, then waits for your approval before it edits.
+- `auto`: the agent works without stopping. Symphony declines native approval requests where the adapter can, so the agent stays inside the provider sandbox. This is the default.
+- `supervised`: the agent plans in a read-only sandbox, then waits for your approval before it edits. Native approval requests also wait for you.
 - `collaborate`: tasks have an explicit `agent` or `human` owner and can be split into subtasks.
 - `learn`: the agent explains the code and gives hints. You write the change, and Symphony reviews and verifies it.
 

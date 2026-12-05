@@ -380,6 +380,103 @@ fn e1_dependency_verified_review_and_unblocking() {
 }
 
 #[test]
+fn auto_mode_declines_native_approval_and_continues_to_review() {
+    let tmp = short_tempdir();
+    let (repo, _) = init_disposable_repo(tmp.path());
+    let state_dir = tmp.path().join("state");
+    let control_dir = tmp.path().join("ctl");
+    let wf = write_e_workflow(
+        tmp.path(),
+        &tmp.path().join("wt"),
+        "approval_then_write",
+        &control_dir,
+        "    - - /bin/sh\n      - -c\n      - test -f deliverable-1.txt",
+        4,
+        8,
+        0,
+        1,
+        30,
+        30,
+    );
+    let mut svc = ServiceGuard::spawn(&repo, &state_dir, &wf);
+    let added = run_cli_json(
+        &state_dir,
+        &["task", "add", "--title", "Escalating task", "--json"],
+    );
+    let id = added["task"]["id"].as_str().unwrap().to_owned();
+
+    let shown = wait_for_journal_state(&state_dir, &id, "HumanReview", Duration::from_secs(20));
+    assert_eq!(shown["journal"]["effective_mode"], "auto");
+    assert!(shown["journal"]["pending_request"].is_null());
+    assert_eq!(shown["review"]["passed"], true);
+    let replies = fs::read_to_string(control_dir.join("approval_replies.jsonl")).unwrap();
+    let reply: Value = serde_json::from_str(replies.trim()).unwrap();
+    assert_eq!(reply["result"], serde_json::json!({"decision": "decline"}));
+    assert_eq!(read_counter(&control_dir, "session"), 1);
+    svc.stop_cleanly();
+    let logs = fs::read_to_string(state_dir.join("logs/symphony.log.jsonl")).unwrap();
+    assert!(
+        logs.lines().any(|line| line.contains("approval_declined")
+            && line.contains("item/commandExecution/requestApproval")),
+        "decline must be logged with the native action: {logs}"
+    );
+}
+
+#[test]
+fn supervised_mode_still_pauses_on_native_approval() {
+    let tmp = short_tempdir();
+    let (repo, _) = init_disposable_repo(tmp.path());
+    let state_dir = tmp.path().join("state");
+    let control_dir = tmp.path().join("ctl");
+    let wf = write_e_workflow(
+        tmp.path(),
+        &tmp.path().join("wt"),
+        "approval_then_write",
+        &control_dir,
+        "    - - /bin/sh\n      - -c\n      - test -f deliverable-1.txt",
+        4,
+        8,
+        0,
+        1,
+        30,
+        30,
+    );
+    // Skip the read-only planning stage so the native request arrives in a writable turn.
+    let workflow = fs::read_to_string(&wf).unwrap().replacen(
+        "verification:\n",
+        "interaction:\n  consequential_actions: [command]\nverification:\n",
+        1,
+    );
+    fs::write(&wf, workflow).unwrap();
+    let mut svc = ServiceGuard::spawn(&repo, &state_dir, &wf);
+    let added = run_cli_json(
+        &state_dir,
+        &[
+            "task",
+            "add",
+            "--title",
+            "Escalating task",
+            "--mode",
+            "supervised",
+            "--json",
+        ],
+    );
+    let id = added["task"]["id"].as_str().unwrap().to_owned();
+
+    let shown = wait_for_journal_state(&state_dir, &id, "AwaitingHuman", Duration::from_secs(20));
+    let request = &shown["journal"]["pending_request"];
+    assert_eq!(request["kind"], "approval");
+    assert_eq!(request["status"], "pending");
+    assert!(
+        request["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("item/commandExecution/requestApproval")),
+        "pending request must carry the native action: {request}"
+    );
+    svc.stop_cleanly();
+}
+
+#[test]
 fn e2_verification_failure_feedback_blocked_tamper_refusal_verify_and_changes() {
     let tmp = short_tempdir();
     let (repo, _) = init_disposable_repo(tmp.path());
