@@ -2,7 +2,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use symphony_core::{ExecutionMode, SubtaskSpec, TaskOwner, TrackerState};
-use symphony_trackers::{CreateTaskInput, EditTaskInput};
+use symphony_trackers::{CreateTaskInput, EditTaskInput, PlanSplitOwnership};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
@@ -27,6 +27,8 @@ pub enum IpcRequest {
         workspace_key: Option<String>,
         #[serde(default)]
         command_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan_split: Option<PlanSplitOwnership>,
     },
     /// Distinct IPC op for `--review` draft creation so pre-6D services fail closed
     /// with `invalid_request` (unknown variant) rather than silently ignoring a `draft`
@@ -41,6 +43,16 @@ pub enum IpcRequest {
         parent: Option<String>,
         #[serde(default)]
         workspace_key: Option<String>,
+        #[serde(default)]
+        command_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan_split: Option<PlanSplitOwnership>,
+    },
+    /// Pre-flight check for keyed `run --plan` splitting before any subtask is created or replayed.
+    PlanSplitPreflight {
+        base_key: String,
+        count: usize,
+        plan_digest: String,
         #[serde(default)]
         command_name: Option<String>,
     },

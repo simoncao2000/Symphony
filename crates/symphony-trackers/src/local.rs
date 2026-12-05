@@ -45,6 +45,29 @@ impl TaskInteractionOptions {
     }
 }
 
+/// Ownership metadata persisted in `local_tasks.control_json` for subtasks created by
+/// keyed `symphony run --plan` splitting (`--id <base>` -> `<base>-1`, `<base>-2`, ...).
+///
+/// Prevents derived keys from adopting unrelated standalone tasks on replay and enables
+/// pre-flight detection of edited-plan replays before any subtask is created or replayed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanSplitOwnership {
+    pub base_key: String,
+    pub index: usize,
+    pub count: usize,
+    pub plan_digest: String,
+}
+
+/// Conflict discovered during keyed `run --plan` pre-flight validation before any subtask
+/// is created or replayed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanSplitConflict {
+    pub key: String,
+    pub task_id: TaskId,
+    pub identifier: String,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum DraftState {
@@ -74,6 +97,8 @@ struct LocalTaskControl {
     setup_pending: bool,
     #[serde(default, skip_serializing_if = "TaskInteractionOptions::is_empty")]
     interaction: TaskInteractionOptions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan_split: Option<PlanSplitOwnership>,
 }
 
 fn parse_control_json(raw: Option<&str>) -> Result<LocalTaskControl, TrackerError> {
@@ -247,10 +272,33 @@ impl LocalTracker {
         hold_for_setup: bool,
         interaction: TaskInteractionOptions,
     ) -> Result<CreateTaskOutcome, TrackerError> {
+        self.add_task_with_split_options(input, draft, hold_for_setup, interaction, None)
+            .await
+    }
+
+    /// Creates a new task with optional draft/setup holds, interaction options, and keyed
+    /// plan-split ownership metadata, or replays an identical keyed add (returning
+    /// `IdempotencyConflict` if any field, interaction option, or split ownership differs).
+    pub async fn add_task_with_split_options(
+        &self,
+        input: CreateTaskInput,
+        draft: bool,
+        hold_for_setup: bool,
+        interaction: TaskInteractionOptions,
+        plan_split: Option<PlanSplitOwnership>,
+    ) -> Result<CreateTaskOutcome, TrackerError> {
         let tracker_id = self.tracker_id.clone();
         self.db
             .interact(move |conn| {
-                add_task_conn(conn, &tracker_id, input, draft, hold_for_setup, interaction)
+                add_task_conn(
+                    conn,
+                    &tracker_id,
+                    input,
+                    draft,
+                    hold_for_setup,
+                    interaction,
+                    plan_split,
+                )
             })
             .await
             .map_err(flatten_err)
@@ -296,10 +344,65 @@ impl LocalTracker {
         hold_for_setup: bool,
         interaction: TaskInteractionOptions,
     ) -> Result<CreateTaskOutcome, TrackerError> {
+        self.add_task_with_split_options_blocking(input, draft, hold_for_setup, interaction, None)
+    }
+
+    /// Synchronous variant of `add_task_with_split_options` for offline CLI mutations.
+    pub fn add_task_with_split_options_blocking(
+        &self,
+        input: CreateTaskInput,
+        draft: bool,
+        hold_for_setup: bool,
+        interaction: TaskInteractionOptions,
+        plan_split: Option<PlanSplitOwnership>,
+    ) -> Result<CreateTaskOutcome, TrackerError> {
         let tracker_id = self.tracker_id.clone();
         self.db
             .interact_blocking(move |conn| {
-                add_task_conn(conn, &tracker_id, input, draft, hold_for_setup, interaction)
+                add_task_conn(
+                    conn,
+                    &tracker_id,
+                    input,
+                    draft,
+                    hold_for_setup,
+                    interaction,
+                    plan_split,
+                )
+            })
+            .map_err(flatten_err)
+    }
+
+    /// Pre-flight check for a keyed `run --plan` split: verifies that any existing derived-key
+    /// tasks (`<base>-<i>`) or subtasks owned by `<base>` match the current `count` and
+    /// `plan_digest`, returning the first conflict without mutating any state.
+    pub async fn find_plan_split_conflict(
+        &self,
+        base_key: &str,
+        count: usize,
+        plan_digest: &str,
+    ) -> Result<Option<PlanSplitConflict>, TrackerError> {
+        let base_key = base_key.to_owned();
+        let plan_digest = plan_digest.to_owned();
+        self.db
+            .interact(move |conn| {
+                find_plan_split_conflict_conn(conn, &base_key, count, &plan_digest)
+            })
+            .await
+            .map_err(flatten_err)
+    }
+
+    /// Synchronous variant of `find_plan_split_conflict` for offline CLI validation.
+    pub fn find_plan_split_conflict_blocking(
+        &self,
+        base_key: &str,
+        count: usize,
+        plan_digest: &str,
+    ) -> Result<Option<PlanSplitConflict>, TrackerError> {
+        let base_key = base_key.to_owned();
+        let plan_digest = plan_digest.to_owned();
+        self.db
+            .interact_blocking(move |conn| {
+                find_plan_split_conflict_conn(conn, &base_key, count, &plan_digest)
             })
             .map_err(flatten_err)
     }
@@ -887,6 +990,173 @@ fn validate_idempotency_key(key: &str) -> Result<String, TrackerError> {
     Ok(trimmed.to_owned())
 }
 
+fn validate_plan_split_ownership(
+    owner: PlanSplitOwnership,
+    idempotency_key: Option<&str>,
+) -> Result<PlanSplitOwnership, TrackerError> {
+    let base_key = validate_idempotency_key(&owner.base_key)?;
+    if owner.count < 2 {
+        return Err(TrackerError::InvalidInput {
+            reason: format!("plan split count must be at least 2, got {}", owner.count),
+        });
+    }
+    if owner.index == 0 || owner.index > owner.count {
+        return Err(TrackerError::InvalidInput {
+            reason: format!(
+                "plan split index {} out of range 1..={}",
+                owner.index, owner.count
+            ),
+        });
+    }
+    let plan_digest = owner.plan_digest.trim().to_owned();
+    if plan_digest.is_empty() {
+        return Err(TrackerError::InvalidInput {
+            reason: "plan split digest must not be empty".to_owned(),
+        });
+    }
+    let expected_key = format!("{base_key}-{}", owner.index);
+    if idempotency_key != Some(expected_key.as_str()) {
+        return Err(TrackerError::InvalidInput {
+            reason: format!(
+                "plan split ownership for `{base_key}` index {} requires idempotency key `{expected_key}`",
+                owner.index
+            ),
+        });
+    }
+    Ok(PlanSplitOwnership {
+        base_key,
+        index: owner.index,
+        count: owner.count,
+        plan_digest,
+    })
+}
+
+fn parse_derived_split_index(base_key: &str, key: &str) -> Option<usize> {
+    let suffix = key.strip_prefix(base_key)?.strip_prefix('-')?;
+    let idx: usize = suffix.parse().ok()?;
+    if idx >= 1 && format!("{base_key}-{idx}") == key {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
+fn find_plan_split_conflict_conn(
+    conn: &Connection,
+    base_key: &str,
+    count: usize,
+    plan_digest: &str,
+) -> Result<Option<PlanSplitConflict>, InternalError> {
+    let base_key = validate_idempotency_key(base_key)?;
+    if count < 2 {
+        return Err(TrackerError::InvalidInput {
+            reason: format!("plan split count must be at least 2, got {count}"),
+        }
+        .into());
+    }
+    let plan_digest = plan_digest.trim();
+    if plan_digest.is_empty() {
+        return Err(TrackerError::InvalidInput {
+            reason: "plan split digest must not be empty".to_owned(),
+        }
+        .into());
+    }
+
+    let prefix = format!("{base_key}-");
+    let mut stmt = conn.prepare(
+        "SELECT id, identifier, idempotency_key, control_json
+         FROM local_tasks
+         WHERE idempotency_key IS NOT NULL
+           AND substr(idempotency_key, 1, length(?1)) = ?1",
+    )?;
+    let rows = stmt.query_map(params![prefix], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<String>>(3)?,
+        ))
+    })?;
+
+    let mut candidates = Vec::new();
+    for row in rows {
+        candidates.push(row?);
+    }
+    // Sort by numeric derived index first so `<base>-1` is checked before `<base>-2` / `<base>-10`.
+    candidates.sort_by(|a, b| {
+        let ia = parse_derived_split_index(&base_key, &a.2).unwrap_or(usize::MAX);
+        let ib = parse_derived_split_index(&base_key, &b.2).unwrap_or(usize::MAX);
+        ia.cmp(&ib).then_with(|| a.2.cmp(&b.2))
+    });
+
+    for (id_str, identifier, key, control_json) in candidates {
+        let control = parse_control_json(control_json.as_deref())?;
+        let derived_idx = parse_derived_split_index(&base_key, &key);
+        let task_id = TaskId::new(id_str)
+            .ok_or_else(|| TrackerError::Db("invalid task id in local_tasks".to_owned()))?;
+
+        if let Some(owner) = control.plan_split {
+            if owner.base_key == base_key {
+                if owner.count != count {
+                    return Ok(Some(PlanSplitConflict {
+                        message: format!(
+                            "idempotency conflict for split plan `{base_key}`: existing subtask `{key}` ({identifier}) belongs to a {}-section plan, but current plan has {count} sections; refusing to replay edited plan",
+                            owner.count
+                        ),
+                        key,
+                        task_id,
+                        identifier,
+                    }));
+                }
+                if owner.plan_digest != plan_digest {
+                    return Ok(Some(PlanSplitConflict {
+                        message: format!(
+                            "idempotency conflict for split plan `{base_key}`: existing subtask `{key}` ({identifier}) belongs to a different {count}-section plan (plan digest mismatch); refusing to replay edited plan"
+                        ),
+                        key,
+                        task_id,
+                        identifier,
+                    }));
+                }
+                if derived_idx != Some(owner.index) || owner.index == 0 || owner.index > count {
+                    return Ok(Some(PlanSplitConflict {
+                        message: format!(
+                            "idempotency conflict for split plan `{base_key}`: existing subtask `{key}` ({identifier}) has mismatched split index {}",
+                            owner.index
+                        ),
+                        key,
+                        task_id,
+                        identifier,
+                    }));
+                }
+                continue;
+            }
+            if derived_idx.is_some_and(|idx| (1..=count).contains(&idx)) {
+                return Ok(Some(PlanSplitConflict {
+                    message: format!(
+                        "idempotency key `{key}` ({identifier}) already exists under a different split plan `{}`",
+                        owner.base_key
+                    ),
+                    key,
+                    task_id,
+                    identifier,
+                }));
+            }
+        } else if derived_idx.is_some_and(|idx| (1..=count).contains(&idx)) {
+            return Ok(Some(PlanSplitConflict {
+                message: format!(
+                    "idempotency key `{key}` ({identifier}) already exists without split ownership for `{base_key}`"
+                ),
+                key,
+                task_id,
+                identifier,
+            }));
+        }
+    }
+
+    Ok(None)
+}
+
 fn add_task_conn(
     conn: &mut Connection,
     tracker_id: &TrackerId,
@@ -894,6 +1164,7 @@ fn add_task_conn(
     draft: bool,
     hold_for_setup: bool,
     interaction: TaskInteractionOptions,
+    plan_split: Option<PlanSplitOwnership>,
 ) -> Result<CreateTaskOutcome, InternalError> {
     let title = input.title.trim().to_owned();
     if title.is_empty() {
@@ -909,6 +1180,13 @@ fn add_task_conn(
     let description = input.description.filter(|d| !d.trim().is_empty());
     let idempotency_key = match input.idempotency_key {
         Some(raw) => Some(validate_idempotency_key(&raw)?),
+        None => None,
+    };
+    let plan_split = match plan_split {
+        Some(owner) => Some(validate_plan_split_ownership(
+            owner,
+            idempotency_key.as_deref(),
+        )?),
         None => None,
     };
 
@@ -960,6 +1238,7 @@ fn add_task_conn(
             && existing_task.category == input.category
             && existing_dep_ids == resolved_deps
             && (!has_recorded_control || existing_control.interaction == interaction)
+            && existing_control.plan_split == plan_split
         {
             tx.commit()?;
             return Ok(CreateTaskOutcome {
@@ -1001,6 +1280,7 @@ fn add_task_conn(
         },
         setup_pending: hold_for_setup,
         interaction,
+        plan_split,
     };
     let control_json = encode_control_json(&control)?;
 

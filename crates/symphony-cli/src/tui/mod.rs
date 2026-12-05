@@ -233,6 +233,7 @@ async fn create(paths: &ProjectPaths, title: String, description: String) -> Res
         parent: None,
         workspace_key: None,
         draft: false,
+        plan_split: None,
     };
     Ok(submit_local_task_add(paths, args).await?.task.id)
 }

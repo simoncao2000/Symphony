@@ -156,6 +156,24 @@ pub struct TaskAddView {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanSubtaskView {
+    pub index: usize,
+    pub id: String,
+    pub identifier: String,
+    pub title: String,
+    pub replayed: bool,
+    pub depends_on: Vec<String>,
+    pub task: Task,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanRunView {
+    pub service_running: bool,
+    pub split: bool,
+    pub subtasks: Vec<PlanSubtaskView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskListView {
     pub service_running: bool,
     pub snapshot_mode: String,

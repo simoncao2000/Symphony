@@ -1687,41 +1687,46 @@ async fn dispatch_ipc(
             Err(err) => (IpcResponse::err("shutdown_error", false, err), Some(reason)),
         },
         IpcRequest::TaskAdd { .. } | IpcRequest::TaskAddDraft { .. } => {
-            let (draft, input, mode, owner, parent, workspace_key, command_name) = match req {
-                IpcRequest::TaskAdd {
-                    input,
-                    mode,
-                    owner,
-                    parent,
-                    workspace_key,
-                    command_name,
-                } => (
-                    false,
-                    input,
-                    mode,
-                    owner,
-                    parent,
-                    workspace_key,
-                    command_name,
-                ),
-                IpcRequest::TaskAddDraft {
-                    input,
-                    mode,
-                    owner,
-                    parent,
-                    workspace_key,
-                    command_name,
-                } => (
-                    true,
-                    input,
-                    mode,
-                    owner,
-                    parent,
-                    workspace_key,
-                    command_name,
-                ),
-                _ => unreachable!(),
-            };
+            let (draft, input, mode, owner, parent, workspace_key, command_name, plan_split) =
+                match req {
+                    IpcRequest::TaskAdd {
+                        input,
+                        mode,
+                        owner,
+                        parent,
+                        workspace_key,
+                        command_name,
+                        plan_split,
+                    } => (
+                        false,
+                        input,
+                        mode,
+                        owner,
+                        parent,
+                        workspace_key,
+                        command_name,
+                        plan_split,
+                    ),
+                    IpcRequest::TaskAddDraft {
+                        input,
+                        mode,
+                        owner,
+                        parent,
+                        workspace_key,
+                        command_name,
+                        plan_split,
+                    } => (
+                        true,
+                        input,
+                        mode,
+                        owner,
+                        parent,
+                        workspace_key,
+                        command_name,
+                        plan_split,
+                    ),
+                    _ => unreachable!(),
+                };
             let local = match tracker.require_local(command_name.as_deref().unwrap_or("task add")) {
                 Ok(local) => local,
                 Err(resp) => return (resp, None),
@@ -1741,7 +1746,7 @@ async fn dispatch_ipc(
             };
             let hold_for_setup = !interaction.is_empty();
             match local
-                .add_task_with_options(input, draft, hold_for_setup, interaction)
+                .add_task_with_split_options(input, draft, hold_for_setup, interaction, plan_split)
                 .await
             {
                 Ok(outcome) => {
@@ -1791,6 +1796,28 @@ async fn dispatch_ipc(
                     };
                     (IpcResponse::ok(&view), None)
                 }
+                Err(err) => (tracker_err_to_ipc(err), None),
+            }
+        }
+        IpcRequest::PlanSplitPreflight {
+            base_key,
+            count,
+            plan_digest,
+            command_name,
+        } => {
+            let local = match tracker.require_local(command_name.as_deref().unwrap_or("run")) {
+                Ok(local) => local,
+                Err(resp) => return (resp, None),
+            };
+            match local
+                .find_plan_split_conflict(&base_key, count, &plan_digest)
+                .await
+            {
+                Ok(None) => (IpcResponse::ok(&serde_json::json!({ "ok": true })), None),
+                Ok(Some(conflict)) => (
+                    IpcResponse::err("idempotency_conflict", false, conflict.message),
+                    None,
+                ),
                 Err(err) => (tracker_err_to_ipc(err), None),
             }
         }

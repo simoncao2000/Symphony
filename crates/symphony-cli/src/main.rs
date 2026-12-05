@@ -11,6 +11,7 @@ mod views;
 mod worker;
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,7 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use symphony_core::{
     Attempt, ExecutionMode, InteractionDecision, Issue, Journal, ModeChangeReceipt, ProjectDb,
     ProviderCapabilities, ProviderId, ServiceMetaRecord, SessionMessageOutcome, ShutdownReport,
@@ -28,7 +30,8 @@ use symphony_core::{
 };
 use symphony_trackers::{
     CreateTaskInput, DRAFT_INELIGIBLE_REASON, EditTaskInput, JIRA_TRACKER_ID, LOCAL_TRACKER_ID,
-    LocalTracker, LocalTrackerHook, TaskInteractionOptions, validate_tracker_config,
+    LocalTracker, LocalTrackerHook, PlanSplitOwnership, TaskInteractionOptions,
+    validate_tracker_config,
 };
 
 const MAX_DERIVED_TITLE_BYTES: usize = 120;
@@ -38,8 +41,9 @@ use crate::ipc::{IpcClientError, IpcRequest, IpcResponse, send_request};
 use crate::project::{ProjectLock, ProjectPaths};
 use crate::service::{TestWorkerMode, run_service};
 use crate::views::{
-    DecomposeView, LearnHintView, LogsView, ModeView, SNAPSHOT_MODE_OFFLINE, StatusView,
-    TaskAddView, TaskListView, TaskView, build_offline_status_view,
+    DecomposeView, LearnHintView, LogsView, ModeView, PlanRunView, PlanSubtaskView,
+    SNAPSHOT_MODE_OFFLINE, StatusView, TaskAddView, TaskListView, TaskView,
+    build_offline_status_view,
 };
 
 #[derive(Debug, Parser)]
@@ -143,9 +147,13 @@ enum Command {
         #[arg(long = "dep", alias = "depends-on")]
         deps: Vec<String>,
 
-        /// Hold the created task as a draft awaiting review until `symphony task start <ID>`.
+        /// Hold the created task(s) as drafts awaiting review until `symphony task start <ID>`.
         #[arg(long)]
         review: bool,
+
+        /// Disable deterministic `## ` section splitting for `--plan` files and create a single task.
+        #[arg(long)]
+        no_split: bool,
 
         /// Emit machine-readable JSON output.
         #[arg(long)]
@@ -685,6 +693,7 @@ async fn run_async_cli(cli: Cli) -> Result<()> {
             labels,
             deps,
             review,
+            no_split,
             json,
         } => {
             let paths = ProjectPaths::resolve(cli.state_dir)?;
@@ -701,6 +710,7 @@ async fn run_async_cli(cli: Cli) -> Result<()> {
                     labels,
                     deps,
                     review,
+                    no_split,
                     json,
                 },
             )
@@ -905,6 +915,7 @@ struct QuickRunArgs {
     labels: Vec<String>,
     deps: Vec<String>,
     review: bool,
+    no_split: bool,
     json: bool,
 }
 
@@ -916,6 +927,7 @@ struct LocalTaskAddArgs {
     parent: Option<String>,
     workspace_key: Option<String>,
     draft: bool,
+    plan_split: Option<PlanSplitOwnership>,
 }
 
 fn truncate_at_char_boundary(text: &str, max_bytes: usize) -> &str {
@@ -1007,30 +1019,181 @@ fn fence_run(unindented: &str) -> Option<(char, usize, &str)> {
     Some((first, len, &unindented[len..]))
 }
 
-fn title_from_plan(path: &Path, content: &str) -> Result<String> {
-    let mut open_fence: Option<(char, usize)> = None;
-    for line in content.lines() {
+/// Advances HTML comment block state starting from a line known to be inside (or opening)
+/// a CommonMark §4.6 type 2 HTML comment block (`<!-- ... -->`).
+/// Returns `true` when an HTML comment remains open past the end of `rest`.
+fn html_comment_remains_open(mut rest: &str) -> bool {
+    loop {
+        let Some(close_pos) = rest.find("-->") else {
+            return true;
+        };
+        let after_close = rest[close_pos + 3..].trim_start();
+        if after_close.starts_with("<!--") {
+            rest = after_close;
+        } else {
+            return false;
+        }
+    }
+}
+
+#[derive(Default)]
+struct MarkdownFenceTracker {
+    open_fence: Option<(char, usize)>,
+    in_html_comment: bool,
+    /// Set when a prior pass found an unclosed `<!--`; headings are then never hidden by comments.
+    ignore_html_comments: bool,
+}
+
+impl MarkdownFenceTracker {
+    /// Advances CommonMark fenced-code and HTML-comment block state for `line`
+    /// (without trailing `\r`/`\n`).
+    /// Returns `Some(unindented)` only for active non-indented lines outside code fences
+    /// and HTML comment blocks.
+    fn process_line<'a>(&mut self, line: &'a str) -> Option<&'a str> {
         let unindented = strip_up_to_3_spaces(line);
-        if let Some((fence_char, fence_len)) = open_fence {
+        if let Some((fence_char, fence_len)) = self.open_fence {
             if let Some(candidate) = unindented
                 && let Some((ch, len, rest)) = fence_run(candidate)
                 && ch == fence_char
                 && len >= fence_len
                 && rest.trim().is_empty()
             {
-                open_fence = None;
+                self.open_fence = None;
             }
-            continue;
+            return None;
         }
-        let Some(candidate) = unindented else {
-            continue;
-        };
+        if self.in_html_comment {
+            self.in_html_comment = html_comment_remains_open(line);
+            return None;
+        }
+        let candidate = unindented?;
         if let Some((ch, len, rest)) = fence_run(candidate)
             && (ch != '`' || !rest.contains('`'))
         {
-            open_fence = Some((ch, len));
-            continue;
+            self.open_fence = Some((ch, len));
+            return None;
         }
+        if !self.ignore_html_comments && candidate.starts_with("<!--") {
+            self.in_html_comment = html_comment_remains_open(candidate);
+            return None;
+        }
+        Some(candidate)
+    }
+}
+
+struct PlanSection {
+    title: String,
+    description: String,
+}
+
+/// Computes a deterministic SHA-256 hex digest over the full ordered split plan (count plus
+/// each section's title and verbatim description) with length-prefixed framing.
+fn compute_plan_split_digest(sections: &[PlanSection]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"symphony-plan-split-v1\0");
+    hasher.update((sections.len() as u64).to_le_bytes());
+    for section in sections {
+        hasher.update((section.title.len() as u64).to_le_bytes());
+        hasher.update(section.title.as_bytes());
+        hasher.update((section.description.len() as u64).to_le_bytes());
+        hasher.update(section.description.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Deterministically splits a Markdown plan into ordered sections on CommonMark ATX level-2
+/// headings (`## ` with non-empty text, indented 0..=3 spaces) outside fenced code blocks
+/// and HTML comment blocks (`<!-- ... -->`).
+///
+/// Returns `Vec::new()` when fewer than 2 sections are found so callers keep single-task behavior.
+/// When 2+ sections are found, each section's description is the verbatim shared preamble before
+/// the first `## ` heading concatenated with that section verbatim.
+fn split_plan_sections(content: &str) -> Vec<PlanSection> {
+    let (mut section_starts, unclosed_comment) = scan_plan_sections(content, false);
+    if unclosed_comment {
+        // An unclosed `<!--` would hide every later heading; fail safe by not treating it as a comment.
+        section_starts = scan_plan_sections(content, true).0;
+    }
+
+    if section_starts.len() < 2 {
+        return Vec::new();
+    }
+
+    let preamble = &content[..section_starts[0].0];
+    let mut sections = Vec::with_capacity(section_starts.len());
+    for (idx, (start, title)) in section_starts.iter().enumerate() {
+        let end = section_starts
+            .get(idx + 1)
+            .map_or(content.len(), |(next_start, _)| *next_start);
+        let section_verbatim = &content[*start..end];
+        let mut description = String::with_capacity(preamble.len() + section_verbatim.len());
+        description.push_str(preamble);
+        description.push_str(section_verbatim);
+        sections.push(PlanSection {
+            title: title.clone(),
+            description,
+        });
+    }
+    sections
+}
+
+/// Returns `(section starts, whether an HTML comment was still open at end of file)`.
+fn scan_plan_sections(content: &str, ignore_html_comments: bool) -> (Vec<(usize, String)>, bool) {
+    let mut fences = MarkdownFenceTracker {
+        ignore_html_comments,
+        ..MarkdownFenceTracker::default()
+    };
+    let mut section_starts: Vec<(usize, String)> = Vec::new();
+    let mut offset = 0;
+    while offset < content.len() {
+        let rest = &content[offset..];
+        let (raw_line, line_len) = match rest.find('\n') {
+            Some(pos) => (&rest[..pos], pos + 1),
+            None => (rest, rest.len()),
+        };
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some(candidate) = fences.process_line(line)
+            && let Some(heading_rest) = candidate.strip_prefix("## ")
+        {
+            let heading = heading_rest.trim();
+            if !heading.is_empty() {
+                let title = truncate_at_char_boundary(heading, MAX_DERIVED_TITLE_BYTES);
+                if !title.is_empty() {
+                    section_starts.push((offset, title.to_owned()));
+                }
+            }
+        }
+        offset += line_len;
+    }
+
+    (section_starts, fences.in_html_comment)
+}
+
+fn normalize_split_idempotency_base(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '/' || c == '\\')
+    {
+        bail!(
+            "invalid idempotency key `{raw}`: must be non-empty without whitespace, control characters, or path separators"
+        );
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn title_from_plan(path: &Path, content: &str) -> Result<String> {
+    let mut fences = MarkdownFenceTracker::default();
+    for line in content.lines() {
+        let Some(candidate) = fences.process_line(line) else {
+            continue;
+        };
         if let Some(rest) = candidate.strip_prefix("# ") {
             let heading = rest.trim();
             if !heading.is_empty() {
@@ -1062,6 +1225,51 @@ fn title_from_plan(path: &Path, content: &str) -> Result<String> {
     Ok(truncated.to_owned())
 }
 
+async fn preflight_plan_split(
+    paths: &ProjectPaths,
+    base_key: &str,
+    count: usize,
+    plan_digest: &str,
+) -> Result<()> {
+    let req = IpcRequest::PlanSplitPreflight {
+        base_key: base_key.to_owned(),
+        count,
+        plan_digest: plan_digest.to_owned(),
+        command_name: Some("run".to_owned()),
+    };
+    match send_request(&paths.socket_path, &req).await {
+        Ok(IpcResponse::Err {
+            code,
+            retryable: false,
+            message,
+        }) if code == "invalid_request" && message.contains("plan_split_preflight") => {
+            bail!(
+                "{code}: running service does not support keyed plan-split validation (`plan_split_preflight`); restart `symphony start` with the updated binary ({message})"
+            );
+        }
+        Ok(resp) => {
+            let _: serde_json::Value = parse_ipc_data(resp)?;
+            Ok(())
+        }
+        Err(IpcClientError::Unavailable) => {
+            ensure_local_tracker_offline(paths, "run")?;
+            if !paths.db_path.exists() {
+                return Ok(());
+            }
+            let _lock = acquire_offline_mutation_lock(paths)?;
+            let db = ProjectDb::open(&paths.db_path)?;
+            let tracker = LocalTracker::new(db)?;
+            if let Some(conflict) =
+                tracker.find_plan_split_conflict_blocking(base_key, count, plan_digest)?
+            {
+                bail!("idempotency_conflict: {}", conflict.message);
+            }
+            Ok(())
+        }
+        Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
+    }
+}
+
 async fn submit_local_task_add(
     paths: &ProjectPaths,
     args: LocalTaskAddArgs,
@@ -1074,6 +1282,7 @@ async fn submit_local_task_add(
             parent: args.parent.clone(),
             workspace_key: args.workspace_key.clone(),
             command_name: Some(args.command_name.to_owned()),
+            plan_split: args.plan_split.clone(),
         }
     } else {
         IpcRequest::TaskAdd {
@@ -1083,6 +1292,7 @@ async fn submit_local_task_add(
             parent: args.parent.clone(),
             workspace_key: args.workspace_key.clone(),
             command_name: Some(args.command_name.to_owned()),
+            plan_split: args.plan_split.clone(),
         }
     };
     match send_request(&paths.socket_path, &req).await {
@@ -1115,11 +1325,12 @@ async fn submit_local_task_add(
                 workspace_key: args.workspace_key,
             };
             let hold_for_setup = !interaction.is_empty();
-            let outcome = tracker.add_task_with_options_blocking(
+            let outcome = tracker.add_task_with_split_options_blocking(
                 args.input,
                 args.draft,
                 hold_for_setup,
                 interaction,
+                args.plan_split,
             )?;
             // Hold `setup_pending` in `local_tasks.control_json` across interaction setup so a
             // service starting concurrently or after an init failure cannot claim the task
@@ -1157,6 +1368,117 @@ async fn submit_local_task_add(
     }
 }
 
+fn is_draft_task(task: &symphony_core::Task) -> bool {
+    matches!(
+        &task.dispatchability,
+        symphony_core::Dispatchability::Ineligible { reason }
+            if reason == DRAFT_INELIGIBLE_REASON
+    )
+}
+
+fn print_single_run_result(view: &TaskAddView, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(view)?);
+    } else {
+        let mode = if view.service_running {
+            "online"
+        } else {
+            "offline"
+        };
+        let replay_note = if view.replayed { " (replayed)" } else { "" };
+        let is_draft = is_draft_task(&view.task);
+        let draft_note = if is_draft { " [draft]" } else { "" };
+        println!(
+            "{} ({}) [{} rev {}]{draft_note}{replay_note}: {} [mode: {mode}]",
+            view.task.identifier,
+            view.task.id,
+            view.task.state,
+            view.task.revision,
+            view.task.title
+        );
+        if !view.service_running {
+            if is_draft {
+                println!(
+                    "Task {} is queued as a draft awaiting review (no service is running). Review with `symphony task show {}`, release with `symphony task start {}`, and run `symphony start` to begin execution.",
+                    view.task.identifier, view.task.identifier, view.task.identifier
+                );
+            } else {
+                println!(
+                    "Task {} is queued (no service is running). Run `symphony start` to begin execution.",
+                    view.task.identifier
+                );
+            }
+        } else if is_draft {
+            println!(
+                "Task {} is held as a draft awaiting review. Review with `symphony task show {}`, edit with `symphony task edit {}`, and release with `symphony task start {}`.",
+                view.task.identifier,
+                view.task.identifier,
+                view.task.identifier,
+                view.task.identifier
+            );
+        }
+    }
+    Ok(())
+}
+
+fn print_split_run_result(view: &PlanRunView, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(view)?);
+    } else {
+        let mode = if view.service_running {
+            "online"
+        } else {
+            "offline"
+        };
+        let count = view.subtasks.len();
+        println!("Split plan into {count} subtasks [mode: {mode}]:");
+        for item in &view.subtasks {
+            let draft_note = if is_draft_task(&item.task) {
+                " [draft]"
+            } else {
+                ""
+            };
+            let replay_note = if item.replayed { " (replayed)" } else { "" };
+            let deps = if item.task.dependencies.is_empty() {
+                "none".to_owned()
+            } else {
+                item.task
+                    .dependencies
+                    .iter()
+                    .map(|dep| format!("{} ({})", dep.identifier, dep.id))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            println!(
+                "  {}. {} ({}) [{} rev {}]{draft_note}{replay_note}: {} [depends on: {deps}]",
+                item.index,
+                item.identifier,
+                item.id,
+                item.task.state,
+                item.task.revision,
+                item.title,
+            );
+        }
+        let any_draft = view.subtasks.iter().any(|item| is_draft_task(&item.task));
+        if !view.service_running {
+            if any_draft {
+                println!(
+                    "{count} subtasks are queued as drafts awaiting review (no service is running). Review with `symphony task show <ID>`, release with `symphony task start <ID>`, and run `symphony start` to begin execution."
+                );
+            } else {
+                println!(
+                    "{count} subtasks are queued in dependency order (no service is running). Run `symphony start` to begin execution."
+                );
+            }
+        } else if any_draft {
+            println!(
+                "{count} subtasks are held as drafts awaiting review. Review with `symphony task show <ID>`, edit with `symphony task edit <ID>`, and release with `symphony task start <ID>`."
+            );
+        }
+    }
+    Ok(())
+}
+
 async fn run_quick_task(paths: &ProjectPaths, args: QuickRunArgs) -> Result<()> {
     let (title, description) = match (args.requirement, args.plan) {
         (Some(req_text), None) => {
@@ -1165,6 +1487,122 @@ async fn run_quick_task(paths: &ProjectPaths, args: QuickRunArgs) -> Result<()> 
         }
         (None, Some(plan_path)) => {
             let content = read_bounded_utf8_file(&plan_path, "plan file")?;
+            if !args.no_split {
+                let sections = split_plan_sections(&content);
+                if sections.len() >= 2 {
+                    let base_key = match args.idempotency_key.as_deref() {
+                        Some(raw) => Some(normalize_split_idempotency_base(raw)?),
+                        None => None,
+                    };
+                    let total = sections.len();
+                    let plan_digest = base_key
+                        .as_ref()
+                        .map(|_| compute_plan_split_digest(&sections));
+                    if let (Some(base), Some(digest)) =
+                        (base_key.as_deref(), plan_digest.as_deref())
+                    {
+                        preflight_plan_split(paths, base, total, digest).await?;
+                    }
+                    let mut created: Vec<PlanSubtaskView> = Vec::with_capacity(total);
+                    let mut prev_task_id: Option<String> = None;
+                    let mut service_running = false;
+
+                    for (idx, section) in sections.into_iter().enumerate() {
+                        let idempotency_key =
+                            base_key.as_deref().map(|key| format!("{key}-{}", idx + 1));
+                        let plan_split =
+                            base_key
+                                .as_ref()
+                                .zip(plan_digest.as_ref())
+                                .map(|(base, digest)| PlanSplitOwnership {
+                                    base_key: base.clone(),
+                                    index: idx + 1,
+                                    count: total,
+                                    plan_digest: digest.clone(),
+                                });
+                        let dependencies = match &prev_task_id {
+                            None => args.deps.clone(),
+                            Some(prev_id) => vec![prev_id.clone()],
+                        };
+                        let input = CreateTaskInput {
+                            idempotency_key,
+                            title: section.title.clone(),
+                            description: Some(section.description),
+                            priority: args.priority,
+                            labels: args.labels.clone(),
+                            dependencies,
+                            provider: args.provider.clone(),
+                            category: args.category.clone(),
+                            created_at: None,
+                        };
+                        match submit_local_task_add(
+                            paths,
+                            LocalTaskAddArgs {
+                                command_name: "run",
+                                input,
+                                mode: args.mode,
+                                owner: None,
+                                parent: None,
+                                workspace_key: None,
+                                draft: args.review,
+                                plan_split,
+                            },
+                        )
+                        .await
+                        {
+                            Ok(view) => {
+                                service_running = view.service_running;
+                                let id = view.task.id.as_str().to_owned();
+                                let identifier = view.task.identifier.clone();
+                                let title = view.task.title.clone();
+                                let depends_on = view
+                                    .task
+                                    .dependencies
+                                    .iter()
+                                    .map(|dep| dep.id.as_str().to_owned())
+                                    .collect();
+                                prev_task_id = Some(id.clone());
+                                created.push(PlanSubtaskView {
+                                    index: idx + 1,
+                                    id,
+                                    identifier,
+                                    title,
+                                    replayed: view.replayed,
+                                    depends_on,
+                                    task: view.task,
+                                });
+                            }
+                            Err(err) => {
+                                if created.is_empty() {
+                                    return Err(err);
+                                }
+                                let created_ids: Vec<String> = created
+                                    .iter()
+                                    .map(|item| format!("{} ({})", item.identifier, item.id))
+                                    .collect();
+                                let rerun_hint = if base_key.is_some() {
+                                    " Re-run the same command with `--id` to replay created subtasks and create the remaining ones."
+                                } else {
+                                    ""
+                                };
+                                bail!(
+                                    "failed to create subtask {}/{total} (`{}`): {err:#}; already created: [{}].{rerun_hint}",
+                                    idx + 1,
+                                    section.title,
+                                    created_ids.join(", "),
+                                );
+                            }
+                        }
+                    }
+
+                    let plan_view = PlanRunView {
+                        service_running,
+                        split: true,
+                        subtasks: created,
+                    };
+                    return print_split_run_result(&plan_view, args.json);
+                }
+            }
             let title = title_from_plan(&plan_path, &content)?;
             (title, Some(content))
         }
@@ -1198,57 +1636,12 @@ async fn run_quick_task(paths: &ProjectPaths, args: QuickRunArgs) -> Result<()> 
             parent: None,
             workspace_key: None,
             draft: args.review,
+            plan_split: None,
         },
     )
     .await?;
 
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&view)?);
-    } else {
-        let mode = if view.service_running {
-            "online"
-        } else {
-            "offline"
-        };
-        let replay_note = if view.replayed { " (replayed)" } else { "" };
-        let is_draft = matches!(
-            &view.task.dispatchability,
-            symphony_core::Dispatchability::Ineligible { reason }
-                if reason == DRAFT_INELIGIBLE_REASON
-        );
-        let draft_note = if is_draft { " [draft]" } else { "" };
-        println!(
-            "{} ({}) [{} rev {}]{draft_note}{replay_note}: {} [mode: {mode}]",
-            view.task.identifier,
-            view.task.id,
-            view.task.state,
-            view.task.revision,
-            view.task.title
-        );
-        if !view.service_running {
-            if is_draft {
-                println!(
-                    "Task {} is queued as a draft awaiting review (no service is running). Review with `symphony task show {}`, release with `symphony task start {}`, and run `symphony start` to begin execution.",
-                    view.task.identifier, view.task.identifier, view.task.identifier
-                );
-            } else {
-                println!(
-                    "Task {} is queued (no service is running). Run `symphony start` to begin execution.",
-                    view.task.identifier
-                );
-            }
-        } else if is_draft {
-            println!(
-                "Task {} is held as a draft awaiting review. Review with `symphony task show {}`, edit with `symphony task edit {}`, and release with `symphony task start {}`.",
-                view.task.identifier,
-                view.task.identifier,
-                view.task.identifier,
-                view.task.identifier
-            );
-        }
-    }
-
-    Ok(())
+    print_single_run_result(&view, args.json)
 }
 
 async fn run_mode_action(paths: &ProjectPaths, action: ModeAction) -> Result<()> {
@@ -1335,6 +1728,7 @@ async fn run_task_action(paths: &ProjectPaths, action: TaskAction) -> Result<()>
                     parent,
                     workspace_key,
                     draft: false,
+                    plan_split: None,
                 },
             )
             .await?;
@@ -3062,4 +3456,30 @@ fn format_fallback_decision(decision: &symphony_core::FallbackDecision) -> Strin
         outcome,
         excluded
     )
+}
+
+#[cfg(test)]
+mod plan_split_tests {
+    use super::split_plan_sections;
+
+    #[test]
+    fn unclosed_html_comment_does_not_hide_later_sections() {
+        let plan =
+            "# Plan\n\n## One\n- item <!-- note\n  <!-- unclosed\n\n## Two\nB\n\n## Three\nC\n";
+        let titles: Vec<String> = split_plan_sections(plan)
+            .into_iter()
+            .map(|s| s.title)
+            .collect();
+        assert_eq!(titles, ["One", "Two", "Three"]);
+    }
+
+    #[test]
+    fn closed_html_comment_still_hides_its_heading() {
+        let plan = "# Plan\n\n## One\nA\n<!--\n## Hidden\n-->\n## Two\nB\n";
+        let titles: Vec<String> = split_plan_sections(plan)
+            .into_iter()
+            .map(|s| s.title)
+            .collect();
+        assert_eq!(titles, ["One", "Two"]);
+    }
 }
