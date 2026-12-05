@@ -55,6 +55,23 @@ Global option: `--state-dir <DIR>` (or `SYMPHONY_STATE_DIR`) overrides the per-u
 
 Typical flow: copy [`WORKFLOW.md`](WORKFLOW.md) into your repo, edit `verification.commands`, optional `hooks`, optional `interaction`, and the prompt, run `symphony preflight`, then `symphony start` in one terminal and `symphony task add ...` in another. When a task reaches `HumanReview`, inspect its worktree and `task show --json` change inventory, then `task done`. Phase 2 automatically removes only positively owned, reviewed `Done` worktrees whose contents still match the accepted revision and whose workers have stopped; unreviewed, dirty, human-owned, interrupted, or ambiguous worktrees and their evidence are retained. Phase 3 adds `mode show|set`, per-task `--mode`/`--owner`, `task approve|reject|respond`, `task decompose`, `task message`, and `task learn hint|submit` on the same service and worktrees.
 
+### Terminal task monitor
+
+Run `symphony tui` in an interactive terminal. It refreshes every 1.5 seconds and after task changes. When the scheduler is down, the footer labels the last committed snapshot as offline.
+
+| Key | Action |
+| --- | --- |
+| Up / Down | Select a task. |
+| Page Up / Page Down | Scroll the task detail. |
+| `a` | Add a task. Tab switches between title and description, Enter inserts a line in the description, F2 saves, and Esc closes the form. |
+| `1`–`4` | Set the selected task’s priority. |
+| `c` | Ask to cancel the selected task. Press `y` to confirm or `n` / Esc to go back. |
+| `s` | Start the selected draft. |
+| `r` | Request a retry of the selected task. |
+| `q` / Ctrl-C | Close the monitor. The scheduler keeps running. Press Esc first to use `q` from a form. |
+
+Creation, draft starts, and priority changes work offline for local tasks. Use `symphony task edit` to edit a task. Cancel and retry require a live scheduler. Use `symphony task retry` when a retry needs review feedback or a budget extension.
+
 ### Provider routing
 
 Symphony checks `--provider`, the task's configured category route, and `routing.default_provider` in that order. A top-level `codex` block supplies the legacy default. Choose routing fields only if you need to override that behavior. This example routes `--category docs` to the existing Codex adapter.
