@@ -1,5 +1,3 @@
-use std::time::Instant;
-
 use ratatui::backend::TestBackend;
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -9,7 +7,7 @@ use tokio::net::UnixListener;
 use super::*;
 use crate::ipc::{IpcRequest, IpcResponse};
 use crate::service::TestWorkerMode;
-use crate::{Cli, Command, run_service, run_stop, run_task_action};
+use crate::{Cli, Command, run_async_cli, run_service, run_stop, run_task_action};
 use clap::Parser;
 
 #[path = "../../tests/support/local_workflow.rs"]
@@ -156,7 +154,7 @@ async fn fixture_service_survives_app_exit_and_views_agree_with_cli_json() -> Re
             KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
         ] {
             let mut terminal = Terminal::new(TestBackend::new(120, 28))?;
-            app_loop(&paths, &mut terminal, || Ok(Some(Event::Key(quit)))).await?;
+            app_loop(&paths, &mut terminal, |_| Ok(Some(Event::Key(quit)))).await?;
             let after = read_status(&paths).await?;
             assert!(after.service_running);
             assert_eq!(after.counts.active, 1);
@@ -176,18 +174,63 @@ async fn fixture_service_survives_app_exit_and_views_agree_with_cli_json() -> Re
 }
 
 #[tokio::test]
+async fn silent_service_times_out_task_creation() -> Result<()> {
+    let dir = tempdir()?;
+    let paths = ProjectPaths::resolve(Some(dir.path().join("state")))?;
+    paths.ensure_dirs()?;
+    let listener = UnixListener::bind(&paths.socket_path)?;
+    let mut app = App {
+        dialog: Dialog::Create {
+            title: "New task".into(),
+            description: String::new(),
+            editing_description: false,
+        },
+        ..App::default()
+    };
+    let accept_request = async {
+        let (stream, _) = listener.accept().await?;
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        stream.read_line(&mut line).await?;
+        // Keep the connection open without sending a reply until the action finishes.
+        Ok::<_, anyhow::Error>((stream, serde_json::from_str::<IpcRequest>(&line)?))
+    };
+
+    let key = KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE);
+    let (accepted, refresh) = tokio::time::timeout(IPC_DEADLINE + IPC_DEADLINE, async {
+        tokio::join!(accept_request, app.handle_key(&paths, key))
+    })
+    .await?;
+    assert!(matches!(accepted?.1, IpcRequest::TaskAdd { .. }));
+    assert!(refresh);
+    assert!(rendered(&mut app).contains("Timed out; the request may still have applied"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn actions_issue_the_same_ipc_as_cli_commands() -> Result<()> {
     let dir = tempdir()?;
     let paths = ProjectPaths::resolve(Some(dir.path().join("state")))?;
-    let id = create(&paths, "Existing".into(), String::new()).await?;
-    let task = show_task(&paths, id.to_string()).await?;
+    run_async_cli(Cli::try_parse_from([
+        "symphony",
+        "--state-dir",
+        paths.state_dir.to_str().unwrap(),
+        "run",
+        "--review",
+        "Existing draft",
+    ])?)
+    .await?;
+    let mut app = App::default();
+    app.refresh(&paths).await?;
+    let task = app.selected().unwrap().clone();
+    let id = task.task.id.clone();
     let id_string = id.to_string();
     let revision = task.task.revision.to_string();
 
     let listener = UnixListener::bind(&paths.socket_path)?;
     let server = tokio::spawn(async move {
         let mut received = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..10 {
             let (stream, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(stream);
             let mut line = String::new();
@@ -210,7 +253,15 @@ async fn actions_issue_the_same_ipc_as_cli_commands() -> Result<()> {
         ] {
             assert_eq!(result.unwrap_err().to_string(), "fixture: exact message");
         }
-        let commands: [&[&str]; 4] = [
+        assert!(
+            app.handle_key(
+                &paths,
+                KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE)
+            )
+            .await
+        );
+        assert_eq!(app.notice, "fixture: exact message");
+        let commands: [&[&str]; 5] = [
             &[
                 "add",
                 "--title",
@@ -227,6 +278,7 @@ async fn actions_issue_the_same_ipc_as_cli_commands() -> Result<()> {
             ],
             &["cancel", &id_string],
             &["retry", &id_string],
+            &["start", &id_string, "--expected-revision", &revision],
         ];
         for args in commands {
             let cli =
@@ -248,13 +300,19 @@ async fn actions_issue_the_same_ipc_as_cli_commands() -> Result<()> {
     let requests = tokio::time::timeout(Duration::from_secs(5), server).await??;
     for (index, (request, operation)) in requests
         .iter()
-        .take(4)
-        .zip(["task_add", "task_priority", "task_cancel", "task_retry"])
+        .take(5)
+        .zip([
+            "task_add",
+            "task_priority",
+            "task_cancel",
+            "task_retry",
+            "task_start",
+        ])
         .enumerate()
     {
         let tui = serde_json::to_value(request)?;
         assert_eq!(tui["op"], Value::String(operation.into()));
-        assert_eq!(tui, serde_json::to_value(&requests[index + 4])?);
+        assert_eq!(tui, serde_json::to_value(&requests[index + 5])?);
     }
     Ok(())
 }

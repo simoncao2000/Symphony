@@ -145,6 +145,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App) {
             let text = app
                 .detail
                 .as_ref()
+                .or_else(|| app.selected())
                 .map_or_else(|| "Select a task to inspect.".to_owned(), detail_text);
             let widget = Paragraph::new(text)
                 .wrap(Wrap { trim: false })
@@ -156,7 +157,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App) {
                 .detail_scroll
                 .min(u16::try_from(max_scroll).unwrap_or(u16::MAX));
             frame.render_widget(widget.scroll((app.detail_scroll, 0)), detail);
-            "↑↓ select | PgUp/PgDn detail | a add | 1–4 priority | c cancel | r retry | q quit"
+            "↑↓ select | PgUp/PgDn detail | a add | 1–4 priority | c cancel | s start draft | r retry | q quit"
         }
     };
     frame.render_widget(Paragraph::new(help).wrap(Wrap { trim: true }), keys);
