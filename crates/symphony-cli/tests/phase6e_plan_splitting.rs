@@ -826,7 +826,7 @@ fn review_drafts_all_subtasks_and_blocks_dispatch() {
 }
 
 #[test]
-fn scheduler_dispatches_only_first_subtask_until_predecessor_is_done() {
+fn supervised_plan_waits_for_each_review() {
     let tmp = tempdir().expect("tempdir");
     let state_dir = tmp.path().join("state");
     let workflow_path = write_test_workflow(tmp.path());
@@ -842,7 +842,14 @@ fn scheduler_dispatches_only_first_subtask_until_predecessor_is_done() {
 
     let split = run_cli_json(
         &state_dir,
-        &["run", "--plan", plan_path.to_str().unwrap(), "--json"],
+        &[
+            "run",
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--mode",
+            "supervised",
+            "--json",
+        ],
     );
     let subtasks = split["subtasks"].as_array().unwrap();
     assert_eq!(subtasks.len(), 3);

@@ -11,7 +11,7 @@ The **Tested against** column says how each feature has been exercised. "Live" m
 | Feature | What it does | Tested against |
 | --- | --- | --- |
 | Local task tracker | SQLite task queue with priorities 1 to 4, labels, dependencies, and idempotent `--id` keys. | Live |
-| Quick submission | `symphony run "<idea>"` queues one task without a model call. `symphony run --plan FILE` does the same for a Markdown plan; a plan with two or more `## ` sections becomes an ordered chain of subtasks, each depending on the previous one (`--no-split` keeps one task). `--review` holds tasks as drafts until `symphony task start`. `symphony task edit` changes an unclaimed `Open` task. | Fixtures |
+| Quick submission | `symphony run "<idea>"` queues one task without a model call. `symphony run --plan FILE` does the same for a Markdown plan; a plan with two or more `## ` sections becomes an ordered chain of subtasks, each building on the previous verified commit (`--no-split` keeps one task). Auto mode accepts passing intermediate steps and leaves the final worktree for human review. `--review` holds tasks as drafts until `symphony task start`. `symphony task edit` changes an unclaimed `Open` task. | Fixtures |
 | Codex | Codex App Server over stdio (`codex app-server`). | Live |
 | Claude Code | `claude` with stream-json and native permission modes. | Live |
 | Antigravity | `agy acp` over the Agent Client Protocol (ACP). | Live |
@@ -186,7 +186,7 @@ The examples below assume `symphony` is on your `PATH`.
 
 ### Configure `WORKFLOW.md`
 
-Copy [WORKFLOW.md](WORKFLOW.md) into the root of the repository you want agents to work on. The file has YAML front matter and a Liquid prompt body. Symphony rejects unknown keys, unknown template variables, and empty verification commands, and names the offending field.
+Run `symphony init [PATH]` to create a Git repository if needed and install the bundled [WORKFLOW.md](WORKFLOW.md) at its root. Init uses the current branch as the base, preserves existing files, and creates an initial commit only when the repository has no commits. Adjust the workspace root, provider profile, and verification commands for your project. The file has YAML front matter and a Liquid prompt body. Symphony rejects unknown keys, unknown template variables, and empty verification commands, and names the offending field.
 
 | Key | Purpose |
 | --- | --- |
@@ -346,6 +346,8 @@ Global option: `--state-dir DIR` (or `SYMPHONY_STATE_DIR`). Run commands from in
 | `symphony task priority ID 1..4 [--expected-revision N]` | Reprioritize an `Open` task. |
 | `symphony task list [--state Open\|Done\|Canceled]` | List tasks with eligibility and journal state. |
 | `symphony task show ID` | Show one task, including route, usage, pending requests, and change inventory. |
+
+For a split plan in Auto mode, each passing step leaves a local commit on `symphony/<task-id>`. The next step starts from that commit. Review the final task branch against the plan’s starting commit to see all changes, then use `task done`. Interactive modes keep their human gates. Verification failures pause dependent steps. After fixing an exhausted step, use `task retry ID`. Symphony never merges or pushes.
 
 ### Controlling tasks
 

@@ -124,6 +124,18 @@ pub struct WorktreeRecord {
 }
 
 impl WorktreeRecord {
+    /// Recheck the registered worktree against its passing verification evidence.
+    pub fn verify_digest(&self, expected: &str) -> Result<(), WorktreeError> {
+        let manager = WorktreeManager::new(&self.git_common_dir, &self.workspace_root)?;
+        if manager.inspect_worktree(self)?.content_digest != expected {
+            return Err(WorktreeError::IdentityMismatch {
+                path: self.worktree_path.clone(),
+                reason: "worktree contents changed since last passing verification; run `symphony task verify <ID>` first".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     pub fn to_identity_string(&self) -> Result<String, WorktreeError> {
         serde_json::to_string(self).map_err(|err| WorktreeError::IdentityMismatch {
             path: self.worktree_path.clone(),
@@ -343,7 +355,7 @@ impl WorktreeManager {
         existing_record: Option<&WorktreeRecord>,
     ) -> Result<WorktreeRecord, WorktreeError> {
         Ok(self
-            .prepare_worktree_with_status(task_id, base_ref, existing_record)?
+            .prepare_worktree_with_status(task_id, base_ref, existing_record, false)?
             .record)
     }
 
@@ -354,6 +366,7 @@ impl WorktreeManager {
         task_id: &TaskId,
         base_ref: &BaseRef,
         existing_record: Option<&WorktreeRecord>,
+        require_new_branch: bool,
     ) -> Result<PreparedWorktree, WorktreeError> {
         validate_task_key(task_id.as_str())?;
         verify_owner_only_dir(&self.workspace_root)?;
@@ -447,6 +460,12 @@ impl WorktreeManager {
             Err(error) => return Err(error),
         };
         let mut args = vec![git_dir_arg.as_str(), "worktree", "add"];
+        if exists && require_new_branch {
+            return Err(WorktreeError::IdentityMismatch {
+                path: target_path,
+                reason: format!("unregistered plan branch {branch} already exists"),
+            });
+        }
         if exists {
             // Git rejects a branch already checked out by another worktree.
             args.extend([target_str.as_str(), branch.as_str()]);
@@ -654,6 +673,71 @@ impl WorktreeManager {
         }
 
         Ok(())
+    }
+
+    /// Store passing plan contents on the owned branch before recording
+    /// its verification digest. A single-parent commit also covers untracked files.
+    pub fn inspect_for_review(
+        &self,
+        record: &WorktreeRecord,
+        checkpoint: bool,
+    ) -> Result<WorktreeInspection, WorktreeError> {
+        let inspection = self.inspect_worktree(record)?;
+        if !checkpoint {
+            return Ok(inspection);
+        }
+        let dir = format!("--git-dir={}", record.git_admin_dir.display());
+        let tree = format!("--work-tree={}", record.worktree_path.display());
+        let branch = format!("refs/heads/symphony/{}", record.task_id);
+        let git = |args: &[&str]| {
+            let mut command = vec![dir.as_str(), tree.as_str()];
+            command.extend_from_slice(args);
+            run_git_capture(&self.git_bin, &command, Some(&record.worktree_path))
+        };
+        if git(&["symbolic-ref", "HEAD"])?.trim() != branch {
+            return Err(WorktreeError::IdentityMismatch {
+                path: record.worktree_path.clone(),
+                reason: format!("expected task branch {branch}"),
+            });
+        }
+        git(&[
+            "merge-base",
+            "--is-ancestor",
+            &record.base_commit,
+            &inspection.head_commit,
+        ])?;
+        if inspection.entries.is_empty() {
+            return Ok(inspection);
+        }
+        git(&["add", "-A", "--", "."])?;
+        let tree_id = git(&["write-tree"])?;
+        let commit = git(&[
+            "-c",
+            "user.name=Symphony",
+            "-c",
+            "user.email=symphony@localhost",
+            "commit-tree",
+            tree_id.trim(),
+            "-p",
+            &inspection.head_commit,
+            "-m",
+            &format!("Checkpoint {}", record.task_id),
+        ])?;
+        git(&[
+            "update-ref",
+            "--no-deref",
+            &branch,
+            commit.trim(),
+            &inspection.head_commit,
+        ])?;
+        let result = self.inspect_worktree(record)?;
+        if result.head_commit != commit.trim() || !result.entries.is_empty() {
+            return Err(WorktreeError::IdentityMismatch {
+                path: record.worktree_path.clone(),
+                reason: "checkpoint does not contain all verified changes".to_owned(),
+            });
+        }
+        Ok(result)
     }
 
     /// Executes trusted controller-side Git status, untracked inventory, diff stat,

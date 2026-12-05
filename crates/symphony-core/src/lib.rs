@@ -79,8 +79,8 @@ pub use supervisor::{
     reconcile_startup_from_disk, run_supervisor_from_stdio, write_teardown_receipt_durable,
 };
 pub use tracker::{
-    BoxFuture, DependencyRef, Dispatchability, LocalTrackerTxHook, Task, Tracker, TrackerError,
-    TrackerState,
+    BoxFuture, ChainPosition, DependencyRef, Dispatchability, LocalTrackerTxHook, Task, Tracker,
+    TrackerError, TrackerState,
 };
 pub use workflow::{
     AgentLimitsConfig, BaseRef, DEFAULT_HOOK_TIMEOUT_MS, FallbackPolicyConfig, HooksConfig,

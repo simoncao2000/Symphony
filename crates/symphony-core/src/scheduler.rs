@@ -138,6 +138,8 @@ pub fn admissible_journal_reservation(
 /// Summary of one currently active worker held by the scheduler.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveWorkerSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain: Option<crate::ChainPosition>,
     pub task_id: TaskId,
     pub identifier: String,
     pub tracker_state: TrackerState,
@@ -594,6 +596,7 @@ impl StopIntent {
 }
 
 struct ActiveWorker {
+    chain: Option<crate::ChainPosition>,
     task_id: TaskId,
     identifier: String,
     tracker_state: TrackerState,
@@ -1065,10 +1068,18 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
             return CleanupReport::default();
         };
         let active_ids: HashSet<TaskId> = self.active_workers.keys().cloned().collect();
+        let retained = match self.tracker.retained_plan_worktrees().await {
+            Ok(ids) => ids,
+            Err(err) => {
+                warn!(error = %err, "cleanup deferred: could not establish plan ownership");
+                return CleanupReport::default();
+            }
+        };
         let report = reconcile_terminal_worktrees(
             &self.journal,
             self.tracker_id(),
             &active_ids,
+            &retained,
             &ctx,
             None,
             self.clock.now_utc(),
@@ -2080,6 +2091,7 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
             self.active_workers.insert(
                 task.id.clone(),
                 ActiveWorker {
+                    chain: task.chain,
                     task_id: task.id.clone(),
                     identifier: task.identifier.clone(),
                     tracker_state: task.state,
@@ -2483,15 +2495,23 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                 evidence_path,
                 summary,
             } => {
+                let auto_accept = self
+                    .active_workers
+                    .get(&envelope.task_id)
+                    .filter(|w| {
+                        w.chain.is_some_and(|p| p.has_successor()) && evidence_path.is_some()
+                    })
+                    .and_then(|_| self.tracker.local_tx_hook());
                 let elapsed_ms = self.remove_worker_elapsed_ms(&envelope.task_id, now_inst);
                 let _ = self
                     .journal
-                    .enter_human_review(
+                    .finish_verification(
                         &envelope.tracker_id,
                         &envelope.task_id,
                         envelope.generation,
                         worktree_content_digest,
                         evidence_path,
+                        auto_accept,
                         summary,
                         elapsed_ms,
                         now_utc,
@@ -3555,6 +3575,7 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
             .active_workers
             .values()
             .map(|w| ActiveWorkerSummary {
+                chain: w.chain,
                 task_id: w.task_id.clone(),
                 identifier: w.identifier.clone(),
                 tracker_state: w.tracker_state,

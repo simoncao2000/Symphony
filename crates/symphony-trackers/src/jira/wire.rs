@@ -214,6 +214,7 @@ pub(super) fn normalize_issue(
         provider: None,
         category: None,
         dependencies,
+        chain: None,
         dispatchability,
     })
 }

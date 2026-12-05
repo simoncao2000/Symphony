@@ -730,6 +730,7 @@ async fn d3_scheduler_retries_cools_down_suspends_or_blocks() {
             priority: None,
             labels: Vec::new(),
             dependencies: Vec::new(),
+            chain: None,
             dispatchability: Dispatchability::Eligible,
         };
         let (scheduler, handle) = Scheduler::new(

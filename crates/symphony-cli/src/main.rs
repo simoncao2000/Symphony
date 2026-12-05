@@ -2,6 +2,7 @@
 
 mod adapters;
 mod evidence;
+mod init;
 mod ipc;
 mod logging;
 mod project;
@@ -59,6 +60,11 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Initialize a local Git project and its default workflow.
+    Init {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
     /// Validate a workflow file and render deterministic example prompts without launching a provider or mutating the project.
     Preflight {
         /// Path to the workflow file (defaults to ./WORKFLOW.md).
@@ -668,6 +674,7 @@ fn main() -> Result<()> {
 
 async fn run_async_cli(cli: Cli) -> Result<()> {
     match cli.command {
+        Command::Init { path } => init::initialize(&path),
         Command::WorkerSupervisor => unreachable!("handled synchronously"),
         Command::Preflight { workflow, json } => run_preflight(workflow, json),
         Command::Start {
@@ -1490,36 +1497,28 @@ async fn run_quick_task(paths: &ProjectPaths, args: QuickRunArgs) -> Result<()> 
             if !args.no_split {
                 let sections = split_plan_sections(&content);
                 if sections.len() >= 2 {
-                    let base_key = match args.idempotency_key.as_deref() {
-                        Some(raw) => Some(normalize_split_idempotency_base(raw)?),
-                        None => None,
-                    };
                     let total = sections.len();
-                    let plan_digest = base_key
-                        .as_ref()
-                        .map(|_| compute_plan_split_digest(&sections));
-                    if let (Some(base), Some(digest)) =
-                        (base_key.as_deref(), plan_digest.as_deref())
-                    {
-                        preflight_plan_split(paths, base, total, digest).await?;
-                    }
+                    let plan_digest = compute_plan_split_digest(&sections);
+                    let base_key = match args.idempotency_key.as_deref() {
+                        Some(raw) => {
+                            let base = normalize_split_idempotency_base(raw)?;
+                            preflight_plan_split(paths, &base, total, &plan_digest).await?;
+                            base
+                        }
+                        None => format!("plan-{}", uuid::Uuid::new_v4()),
+                    };
                     let mut created: Vec<PlanSubtaskView> = Vec::with_capacity(total);
                     let mut prev_task_id: Option<String> = None;
                     let mut service_running = false;
 
                     for (idx, section) in sections.into_iter().enumerate() {
-                        let idempotency_key =
-                            base_key.as_deref().map(|key| format!("{key}-{}", idx + 1));
-                        let plan_split =
-                            base_key
-                                .as_ref()
-                                .zip(plan_digest.as_ref())
-                                .map(|(base, digest)| PlanSplitOwnership {
-                                    base_key: base.clone(),
-                                    index: idx + 1,
-                                    count: total,
-                                    plan_digest: digest.clone(),
-                                });
+                        let idempotency_key = Some(format!("{base_key}-{}", idx + 1));
+                        let plan_split = Some(PlanSplitOwnership {
+                            base_key: base_key.clone(),
+                            index: idx + 1,
+                            count: total,
+                            plan_digest: plan_digest.clone(),
+                        });
                         let dependencies = match &prev_task_id {
                             None => args.deps.clone(),
                             Some(prev_id) => vec![prev_id.clone()],
@@ -1580,7 +1579,7 @@ async fn run_quick_task(paths: &ProjectPaths, args: QuickRunArgs) -> Result<()> 
                                     .iter()
                                     .map(|item| format!("{} ({})", item.identifier, item.id))
                                     .collect();
-                                let rerun_hint = if base_key.is_some() {
+                                let rerun_hint = if args.idempotency_key.is_some() {
                                     " Re-run the same command with `--id` to replay created subtasks and create the remaining ones."
                                 } else {
                                     ""
@@ -1850,7 +1849,7 @@ async fn run_task_action(paths: &ProjectPaths, action: TaskAction) -> Result<()>
                             }
                         };
                         println!(
-                            "{} ({}) | {} | journal={} | {} | rev={} | {} | {}",
+                            "{} ({}) | {} | journal={} | {} | rev={} | {} | {}{}",
                             tv.task.identifier,
                             tv.task.id,
                             prio,
@@ -1858,7 +1857,11 @@ async fn run_task_action(paths: &ProjectPaths, action: TaskAction) -> Result<()>
                             tv.task.state,
                             tv.task.revision,
                             elig,
-                            tv.task.title
+                            tv.task.title,
+                            tv.task.chain.map_or_else(String::new, |p| format!(
+                                " | chain: {}/{}",
+                                p.index, p.count
+                            ))
                         );
                     }
                 }
@@ -1945,9 +1948,10 @@ async fn run_task_action(paths: &ProjectPaths, action: TaskAction) -> Result<()>
                             jrec.worktree_identity.as_deref(),
                             jrec.verified_content_digest.as_deref(),
                         )
-                        && symphony_core::WorktreeRecord::from_identity_string(identity).is_ok()
+                        && let Ok(record) =
+                            symphony_core::WorktreeRecord::from_identity_string(identity)
                     {
-                        worker::revalidate_worktree_digest(identity, expected_digest)?;
+                        record.verify_digest(expected_digest)?;
                     }
                     let hook = Arc::new(LocalTrackerHook::new(tracker.tracker_id().clone()));
                     let (jrec, _new_rev) = journal.mark_done_atomic_blocking_with_hook(
@@ -2524,7 +2528,7 @@ async fn run_status(paths: &ProjectPaths, json: bool) -> Result<()> {
             println!("  active_workers:");
             for w in &view.active_workers {
                 println!(
-                    "    - {} ({}) gen={} state={} provider={} rule={} stopping={}",
+                    "    - {} ({}) gen={} state={} provider={} rule={} stopping={}{}",
                     w.identifier,
                     w.task_id,
                     w.generation,
@@ -2533,7 +2537,9 @@ async fn run_status(paths: &ProjectPaths, json: bool) -> Result<()> {
                     w.matched_rule
                         .as_ref()
                         .map_or_else(|| "<unknown>".to_owned(), ToString::to_string),
-                    w.stopping
+                    w.stopping,
+                    w.chain
+                        .map_or_else(String::new, |p| format!(" chain: {}/{}", p.index, p.count))
                 );
             }
         }
@@ -3180,6 +3186,9 @@ fn print_task_view(view: &TaskView, json: bool) -> Result<()> {
             "  tracker_state: {} (rev {})",
             view.task.state, view.task.revision
         );
+        if let Some(chain) = view.task.chain {
+            println!("  chain: {}/{}", chain.index, chain.count);
+        }
         println!("  journal_state: {}", view.journal_state);
         if let Some(route) = &view.route {
             println!("  {}", route_summary(route));

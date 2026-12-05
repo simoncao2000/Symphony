@@ -719,6 +719,32 @@ impl Tracker for LocalTracker {
         })
     }
 
+    fn retained_plan_worktrees(&self) -> BoxFuture<'_, Result<HashSet<TaskId>, TrackerError>> {
+        Box::pin(async {
+            self.db.interact(|conn| {
+                // An incomplete submission may not have a final row yet. Retain its
+                // predecessors too, so a keyed replay can finish submitting the plan.
+                let mut query = conn.prepare(
+                    "WITH members AS (
+                         SELECT id, state, json_extract(control_json, '$.plan_split.base_key') AS plan,
+                                json_extract(control_json, '$.plan_split.index') AS idx,
+                                json_extract(control_json, '$.plan_split.count') AS total
+                         FROM local_tasks WHERE json_extract(control_json, '$.plan_split') IS NOT NULL
+                     )
+                     SELECT id FROM members WHERE state = 'Done' AND idx < total
+                     AND plan NOT IN (SELECT plan FROM members WHERE state = 'Canceled'
+                                      OR (idx = total AND state = 'Done'))"
+                )?;
+                let ids = query.query_map([], |r| r.get::<_, String>(0))?;
+                let mut retained = HashSet::new();
+                for id in ids {
+                    retained.insert(TaskId::new(id?).ok_or_else(|| TrackerError::Db("empty plan task id".to_owned()))?);
+                }
+                Ok(retained)
+            }).await.map_err(flatten_err)
+        })
+    }
+
     fn local_tx_hook(&self) -> Option<Arc<dyn LocalTrackerTxHook>> {
         Some(Arc::new(LocalTrackerHook {
             tracker_id: self.tracker_id.clone(),
@@ -2241,6 +2267,10 @@ fn load_task_by_id(
         labels,
         provider,
         category,
+        chain: control.plan_split.map(|p| symphony_core::ChainPosition {
+            index: p.index,
+            count: p.count,
+        }),
         dependencies,
         dispatchability,
     }))

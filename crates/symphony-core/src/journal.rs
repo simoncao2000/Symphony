@@ -2170,15 +2170,16 @@ impl Journal {
             .await
     }
 
-    /// Transitions a verified generation into `HumanReview` with its verified content digest.
+    /// Record verification and, for an unattended intermediate step, accept it in the same transaction.
     #[allow(clippy::too_many_arguments)]
-    pub async fn enter_human_review(
+    pub async fn finish_verification(
         &self,
         tracker_id: &TrackerId,
         task_id: &TaskId,
         generation: u64,
         verified_content_digest: String,
         evidence_path: Option<PathBuf>,
+        auto_accept: Option<Arc<dyn LocalTrackerTxHook>>,
         summary: String,
         elapsed_ms: u64,
         now: DateTime<Utc>,
@@ -2192,12 +2193,23 @@ impl Journal {
                 let now_str = now.to_rfc3339();
                 let new_elapsed = rec.active_execution_ms.saturating_add(elapsed_ms);
 
+                let accept = auto_accept.filter(|_| {
+                    rec.effective_mode == ExecutionMode::Auto
+                        && rec
+                            .pending_mode
+                            .is_none_or(|mode| mode == ExecutionMode::Auto)
+                        && rec.owner == TaskOwner::Agent
+                });
                 close_generation_tx(
                     &tx,
                     &tracker_str,
                     &task_str,
                     generation,
-                    JournalState::HumanReview,
+                    if accept.is_some() {
+                        JournalState::Done
+                    } else {
+                        JournalState::HumanReview
+                    },
                     &summary,
                     None,
                     &now_str,
@@ -2228,6 +2240,22 @@ impl Journal {
                 )?;
                 delete_fallback_transfer_tx(&tx, &tracker_str, &task_str)?;
 
+                if let Some(hook) = accept {
+                    // HumanReview above is private to this transaction. Neither readers nor
+                    // recovery can observe a half-accepted predecessor.
+                    let (done, _) = mark_done_tx(
+                        &tx,
+                        &tracker_str,
+                        &rec.task_id,
+                        None,
+                        Some(hook.as_ref()),
+                        now,
+                        "accepted verified intermediate plan task",
+                    )?;
+                    tx.commit()?;
+                    return Ok(done);
+                }
+
                 insert_event_tx(
                     &tx,
                     &tracker_str,
@@ -2243,7 +2271,7 @@ impl Journal {
 
                 let updated = load_task_record(&tx, &tracker_str, &task_str)?.ok_or_else(|| {
                     JournalError::CorruptState {
-                        detail: "task missing after enter_human_review".to_owned(),
+                        detail: "task missing after verification".to_owned(),
                     }
                 })?;
                 tx.commit()?;
@@ -5432,8 +5460,30 @@ fn mark_done_atomic_conn(
     now: DateTime<Utc>,
 ) -> Result<(JournalTaskRecord, u64), JournalError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let result = mark_done_tx(
+        &tx,
+        tracker_str,
+        task_id,
+        expected_revision,
+        tx_hook,
+        now,
+        "operator marked verified HumanReview task Done",
+    )?;
+    tx.commit()?;
+    Ok(result)
+}
+
+fn mark_done_tx(
+    tx: &rusqlite::Transaction<'_>,
+    tracker_str: &str,
+    task_id: &TaskId,
+    expected_revision: Option<u64>,
+    tx_hook: Option<&dyn LocalTrackerTxHook>,
+    now: DateTime<Utc>,
+    audit_message: &str,
+) -> Result<(JournalTaskRecord, u64), JournalError> {
     let task_str = task_id.as_str();
-    let rec = load_task_record(&tx, tracker_str, task_str)?.ok_or_else(|| {
+    let rec = load_task_record(tx, tracker_str, task_str)?.ok_or_else(|| {
         JournalError::InvalidTransition {
             task_id: task_str.to_owned(),
             from: "Queued".to_owned(),
@@ -5458,7 +5508,7 @@ fn mark_done_atomic_conn(
     }
 
     let new_rev = if let Some(hook) = tx_hook {
-        hook.mark_done_in_tx(&tx, task_id, expected_revision, now)?
+        hook.mark_done_in_tx(tx, task_id, expected_revision, now)?
     } else {
         if let Some(exp) = expected_revision
             && rec.journal_revision != exp
@@ -5484,9 +5534,9 @@ fn mark_done_atomic_conn(
          WHERE tracker_id = ?1 AND task_id = ?2",
         params![tracker_str, task_str, now_str],
     )?;
-    delete_fallback_transfer_tx(&tx, tracker_str, task_str)?;
+    delete_fallback_transfer_tx(tx, tracker_str, task_str)?;
     insert_event_tx(
-        &tx,
+        tx,
         tracker_str,
         task_str,
         None,
@@ -5494,16 +5544,14 @@ fn mark_done_atomic_conn(
         None,
         "info",
         "done",
-        "operator marked verified HumanReview task Done",
+        audit_message,
         now,
     )?;
 
-    let updated = load_task_record(&tx, tracker_str, task_str)?.ok_or_else(|| {
-        JournalError::CorruptState {
+    let updated =
+        load_task_record(tx, tracker_str, task_str)?.ok_or_else(|| JournalError::CorruptState {
             detail: "task missing after mark_done".to_owned(),
-        }
-    })?;
-    tx.commit()?;
+        })?;
     Ok((updated, new_rev))
 }
 

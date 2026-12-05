@@ -544,6 +544,7 @@ fn open_task() -> Task {
         priority: Some(1),
         labels: Vec::new(),
         dependencies: Vec::new(),
+        chain: None,
         dispatchability: Dispatchability::Eligible,
     }
 }
@@ -1088,9 +1089,16 @@ async fn c_cleanup_removes_only_owned_reviewed_stopped_worktrees_and_preserves_e
     let human_dir = workspace_root.join("human-owned-dir");
     fs::create_dir_all(&human_dir).expect("human dir");
 
-    let report =
-        reconcile_terminal_worktrees(&journal, &tracker_id(), &HashSet::new(), &ctx, None, now())
-            .await;
+    let report = reconcile_terminal_worktrees(
+        &journal,
+        &tracker_id(),
+        &HashSet::new(),
+        &HashSet::new(),
+        &ctx,
+        None,
+        now(),
+    )
+    .await;
 
     assert!(was_removed(&report, &owned_id));
     assert_eq!(report.removed.len(), 1);
@@ -1139,9 +1147,16 @@ async fn c_cleanup_removes_only_owned_reviewed_stopped_worktrees_and_preserves_e
     assert!(human_dir.is_dir());
 
     // Repeated reconciliation is idempotent and preserves remaining work/evidence.
-    let second =
-        reconcile_terminal_worktrees(&journal, &tracker_id(), &HashSet::new(), &ctx, None, now())
-            .await;
+    let second = reconcile_terminal_worktrees(
+        &journal,
+        &tracker_id(),
+        &HashSet::new(),
+        &HashSet::new(),
+        &ctx,
+        None,
+        now(),
+    )
+    .await;
     assert!(second.removed.is_empty());
     assert!(!owned.worktree_path.exists());
     assert!(owned_evidence.is_file());
@@ -1250,6 +1265,7 @@ async fn c_startup_recovery_marks_inflight_cleanup_interrupted_and_is_idempotent
         let cleanup = reconcile_terminal_worktrees(
             &journal,
             &tracker_id(),
+            &HashSet::new(),
             &HashSet::new(),
             &ctx,
             None,

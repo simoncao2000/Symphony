@@ -37,8 +37,7 @@ use crate::views::{
     TaskListView, TaskView, build_live_status_view, env_advisory_token_budget,
 };
 use crate::worker::{
-    AutonomousWorker, VerificationRunOutcome, format_verification_feedback,
-    revalidate_worktree_digest, run_verification_suite,
+    AutonomousWorker, VerificationRunOutcome, format_verification_feedback, run_verification_suite,
 };
 
 #[cfg(unix)]
@@ -857,6 +856,15 @@ impl Tracker for ServiceTracker {
         }
     }
 
+    fn retained_plan_worktrees(
+        &self,
+    ) -> BoxFuture<'_, std::result::Result<std::collections::HashSet<TaskId>, TrackerError>> {
+        match self {
+            Self::Local(t) => t.retained_plan_worktrees(),
+            Self::Jira(t) => t.retained_plan_worktrees(),
+        }
+    }
+
     fn local_tx_hook(&self) -> Option<Arc<dyn symphony_core::LocalTrackerTxHook>> {
         match self {
             Self::Local(t) => t.local_tx_hook(),
@@ -984,6 +992,7 @@ pub(crate) fn synthesize_task_from_journal(jrec: &JournalTaskRecord) -> Task {
         provider: jrec.pinned_route.as_ref().map(|r| r.provider.clone()),
         category: None,
         dependencies: Vec::new(),
+        chain: None,
         dispatchability,
     }
 }
@@ -2050,8 +2059,8 @@ async fn dispatch_ipc(
                             jrec.worktree_identity.as_deref(),
                             jrec.verified_content_digest.as_deref(),
                         )
-                        && WorktreeRecord::from_identity_string(identity).is_ok()
-                        && let Err(err) = revalidate_worktree_digest(identity, expected_digest)
+                        && let Ok(record) = WorktreeRecord::from_identity_string(identity)
+                        && let Err(err) = record.verify_digest(expected_digest)
                     {
                         return (
                             IpcResponse::err("worktree_changed", false, err.to_string()),
@@ -2524,7 +2533,7 @@ async fn run_operator_verify(
     };
 
     let all_passed = results.iter().all(|r| r.passed);
-    let inspection = match manager.inspect_worktree(&record) {
+    let inspection = match manager.inspect_for_review(&record, all_passed && task.chain.is_some()) {
         Ok(ins) => ins,
         Err(err) => {
             let reason = format!("worktree inspection failed: {err}");

@@ -997,3 +997,246 @@ fn e4_full_cli_surface_offline_status_unknown_usage_cooldown_and_redaction() {
     );
     assert_eq!(offline_rl["provider_status"]["health"], "rate_limited");
 }
+
+struct PlanFixture {
+    _tmp: TempDir,
+    repo: PathBuf,
+    workflow: PathBuf,
+    state: PathBuf,
+    control: PathBuf,
+    service: ServiceGuard,
+    ids: Vec<String>,
+}
+
+impl PlanFixture {
+    fn new(verifier: &str, retries: u32, backoff: u64) -> Self {
+        let tmp = short_tempdir();
+        let (repo, _) = init_disposable_repo(tmp.path());
+        let state = tmp.path().join("state");
+        let control = tmp.path().join("ctl");
+        let verifier = verifier.replace("CONTROL", control.to_str().unwrap());
+        let script = tmp.path().join("check.sh");
+        fs::write(&script, verifier).unwrap();
+        let workflow = write_e_workflow(
+            tmp.path(),
+            &tmp.path().join("wt"),
+            "write_ready",
+            &control,
+            &format!("    - - /bin/sh\n      - {}", script.display()),
+            4,
+            12,
+            retries,
+            backoff,
+            30,
+            1,
+        );
+        let service = ServiceGuard::spawn(&repo, &state, &workflow);
+        let plan = tmp.path().join("plan.md");
+        fs::write(&plan, "## First\nA\n## Second\nB\n## Third\nC\n").unwrap();
+        let split = run_cli_json(&state, &["run", "--plan", plan.to_str().unwrap(), "--json"]);
+        let ids = split["subtasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().unwrap().to_owned())
+            .collect();
+        Self {
+            _tmp: tmp,
+            repo,
+            workflow,
+            state,
+            control,
+            service,
+            ids,
+        }
+    }
+
+    fn wait(&self, index: usize, state: &str) -> Value {
+        wait_for_journal_state(
+            &self.state,
+            &self.ids[index],
+            state,
+            Duration::from_secs(30),
+        )
+    }
+
+    fn kill_and_restart(&mut self) {
+        let mut child = self.service.child.take().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        self.service = ServiceGuard::spawn(&self.repo, &self.state, &self.workflow);
+    }
+}
+
+#[test]
+fn stacked_plan_runs_to_one_review_and_retains_predecessors() {
+    let mut plan = PlanFixture::new("test -f deliverable-1.txt", 0, 1);
+    let last = plan.wait(2, "HumanReview");
+    assert_eq!(read_counter(&plan.control, "session"), 3);
+    let mut previous = git_cmd(&plan.repo, &["rev-parse", "HEAD"]);
+    let listed = run_cli_json(&plan.state, &["task", "list", "--json"]);
+    for (index, id) in plan.ids.iter().enumerate() {
+        let shown = plan.wait(index, if index == 2 { "HumanReview" } else { "Done" });
+        assert_eq!(
+            shown["task"]["chain"],
+            serde_json::json!({"index":index + 1, "count":3})
+        );
+        assert!(
+            listed["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["task"]["id"] == *id && t["task"]["chain"] == shown["task"]["chain"])
+        );
+        assert_eq!(shown["review"]["pinned_base_commit"], previous);
+        let branch = format!("refs/heads/symphony/{id}");
+        previous = git_cmd(&plan.repo, &["rev-parse", &branch]);
+        assert_eq!(shown["review"]["head_commit"], previous);
+        let wt = Path::new(shown["journal"]["worktree_path"].as_str().unwrap());
+        assert!(wt.is_dir());
+        for n in 1..=index + 1 {
+            assert_eq!(
+                git_cmd(wt, &["show", &format!("HEAD:deliverable-{n}.txt")]),
+                format!("completed turn {n}")
+            );
+        }
+    }
+    let evidence = PathBuf::from(last["journal"]["evidence_path"].as_str().unwrap());
+    run_cli_json(&plan.state, &["task", "done", &plan.ids[2], "--json"]);
+    assert!(evidence.is_file());
+    for i in 0..3 {
+        let task = plan.wait(i, "Done");
+        assert!(!Path::new(task["journal"]["worktree_path"].as_str().unwrap()).exists());
+        assert!(Path::new(task["journal"]["evidence_path"].as_str().unwrap()).exists());
+    }
+    plan.service.stop_cleanly();
+}
+
+#[test]
+fn stacked_plan_pauses_at_failure_and_explicit_retry_resumes() {
+    let mut plan = PlanFixture::new("test ! -f deliverable-2.txt || test -f CONTROL/allow", 0, 1);
+    plan.wait(1, "Blocked");
+    plan.wait(0, "Done");
+    assert_eq!(
+        plan.wait(2, "Queued")["task"]["dispatchability"]["status"],
+        "ineligible"
+    );
+    fs::write(plan.control.join("allow"), "").unwrap();
+    run_cli_json(&plan.state, &["task", "retry", &plan.ids[1], "--json"]);
+    plan.wait(2, "HumanReview");
+    assert_eq!(read_counter(&plan.control, "session"), 4);
+    plan.service.stop_cleanly();
+}
+
+#[test]
+fn stacked_plan_restarts_mid_chain_with_one_reserved_retry() {
+    let mut plan = PlanFixture::new("test ! -f deliverable-2.txt || test -f CONTROL/allow", 1, 7);
+    plan.wait(1, "RetryWait");
+    let first = plan.wait(0, "Done");
+    fs::write(plan.control.join("allow"), "").unwrap();
+    plan.kill_and_restart();
+    plan.wait(2, "HumanReview");
+    let first_after = plan.wait(0, "Done");
+    assert_eq!(first_after["task"]["revision"], first["task"]["revision"]);
+    assert_eq!(
+        first_after["journal"]["current_generation"],
+        first["journal"]["current_generation"]
+    );
+    assert_eq!(plan.wait(1, "Done")["journal"]["current_generation"], 2);
+    assert_eq!(read_counter(&plan.control, "session"), 4);
+    plan.service.stop_cleanly();
+}
+
+#[test]
+fn stacked_plan_canceled_predecessor_gates_successor() {
+    let mut plan = PlanFixture::new("test ! -f deliverable-2.txt", 0, 1);
+    plan.wait(1, "Blocked");
+    run_cli_json(&plan.state, &["task", "cancel", &plan.ids[1], "--json"]);
+    plan.kill_and_restart();
+    plan.wait(1, "Canceled");
+    let last = plan.wait(2, "Queued");
+    assert_eq!(last["task"]["dispatchability"]["status"], "ineligible");
+    assert_eq!(read_counter(&plan.control, "session"), 2);
+    plan.service.stop_cleanly();
+}
+
+#[test]
+fn init_creates_only_its_files_and_preserves_existing_state() {
+    let tmp = short_tempdir();
+    let repo = tmp.path().join("fresh");
+    let init = |dir: &Path| {
+        let out = Command::new(symphony_bin())
+            .arg("init")
+            .arg(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    init(&repo);
+    let head = git_cmd(&repo, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        git_cmd(&repo, &["ls-tree", "--name-only", "HEAD"]),
+        "WORKFLOW.md"
+    );
+    assert!(init(&repo).contains("WORKFLOW.md already exists"));
+    assert_eq!(git_cmd(&repo, &["rev-parse", "HEAD"]), head);
+
+    let (existing, previous) = init_disposable_repo(tmp.path());
+    init(&existing);
+    assert_eq!(git_cmd(&existing, &["rev-parse", "HEAD"]), previous);
+    assert!(existing.join("WORKFLOW.md").is_file());
+
+    let staged = tmp.path().join("staged-workflow");
+    fs::create_dir(&staged).unwrap();
+    git_cmd(&staged, &["init", "-b", "main"]);
+    fs::write(staged.join("WORKFLOW.md"), "staged contents").unwrap();
+    git_cmd(&staged, &["add", "WORKFLOW.md"]);
+    fs::remove_file(staged.join("WORKFLOW.md")).unwrap();
+    thread::scope(|scope| {
+        let parallel = scope.spawn(|| init(&staged));
+        init(&staged);
+        parallel.join().unwrap();
+    });
+    assert_eq!(
+        git_cmd(&staged, &["show", ":WORKFLOW.md"]),
+        "staged contents"
+    );
+    assert_eq!(git_cmd(&staged, &["rev-list", "--count", "HEAD"]), "1");
+    assert!(git_cmd(&staged, &["show", "HEAD:WORKFLOW.md"]).contains("verification:"));
+
+    for existing_workflow in [true, false] {
+        let dir = tmp.path().join(format!("unborn-{existing_workflow}"));
+        fs::create_dir(&dir).unwrap();
+        git_cmd(&dir, &["init", "-b", "trunk"]);
+        git_cmd(&dir, &["remote", "add", "origin", "file:///unused"]);
+        fs::write(dir.join("staged"), "operator data").unwrap();
+        git_cmd(&dir, &["add", "staged"]);
+        if existing_workflow {
+            fs::write(dir.join("WORKFLOW.md"), "existing workflow").unwrap();
+        }
+        init(&dir);
+        assert_eq!(
+            git_cmd(&dir, &["diff", "--cached", "--name-only"]),
+            "staged"
+        );
+        assert_eq!(
+            git_cmd(&dir, &["ls-tree", "--name-only", "HEAD"]),
+            if existing_workflow { "" } else { "WORKFLOW.md" }
+        );
+        let contents = fs::read_to_string(dir.join("WORKFLOW.md")).unwrap();
+        if existing_workflow {
+            assert_eq!(contents, "existing workflow");
+        } else {
+            assert!(contents.contains("refs/heads/trunk"));
+        }
+        assert_eq!(
+            git_cmd(&dir, &["remote", "get-url", "origin"]),
+            "file:///unused"
+        );
+    }
+}
