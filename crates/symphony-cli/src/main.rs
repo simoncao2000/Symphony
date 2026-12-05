@@ -166,11 +166,7 @@ enum Command {
     },
 
     /// Open the terminal task monitor.
-    Tui {
-        /// Override the workflow path used for offline reads and mutations.
-        #[arg(long)]
-        workflow: Option<PathBuf>,
-    },
+    Tui,
 
     /// Inspect live service status or the last committed offline snapshot.
     Status {
@@ -652,7 +648,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    if !matches!(cli.command, Command::Tui { .. }) {
+    if !matches!(cli.command, Command::Tui) {
         init_tracing();
     }
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -718,11 +714,8 @@ async fn run_async_cli(cli: Cli) -> Result<()> {
             let paths = ProjectPaths::resolve(cli.state_dir)?;
             run_task_action(&paths, action).await
         }
-        Command::Tui { workflow } => {
-            let mut paths = ProjectPaths::resolve(cli.state_dir)?;
-            if let Some(workflow) = workflow {
-                paths.workflow_path = workflow;
-            }
+        Command::Tui => {
+            let paths = ProjectPaths::resolve(cli.state_dir)?;
             tui::run(&paths).await
         }
         Command::Status { json } => {
@@ -1372,26 +1365,7 @@ async fn run_task_action(paths: &ProjectPaths, action: TaskAction) -> Result<()>
             expected_revision,
             json,
         } => {
-            let req = IpcRequest::TaskStart {
-                reference: id.clone(),
-                expected_revision,
-            };
-            let view: TaskView = match send_request(&paths.socket_path, &req).await {
-                Ok(resp) => parse_ipc_data(resp)?,
-                Err(IpcClientError::Unavailable) => {
-                    ensure_local_tracker_offline(paths, "task start")?;
-                    let _lock = acquire_offline_mutation_lock(paths)?;
-                    paths.ensure_dirs()?;
-                    let db = ProjectDb::open(&paths.db_path)?;
-                    let journal = Journal::new(db.clone())?;
-                    let tracker = LocalTracker::new(db)?;
-                    let task = tracker.start_draft_task_blocking(&id, expected_revision)?;
-                    let jrec = journal.get_task_blocking(tracker.tracker_id(), &task.id)?;
-                    TaskView::from_parts(false, task, jrec)
-                }
-                Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
-            };
-
+            let view = start_task(paths, id, expected_revision).await?;
             print_task_view(&view, json)
         }
 
@@ -1856,6 +1830,33 @@ async fn show_task(paths: &ProjectPaths, id: String) -> Result<TaskView> {
     let view: TaskView = match send_request(&paths.socket_path, &req).await {
         Ok(resp) => parse_ipc_data(resp)?,
         Err(IpcClientError::Unavailable) => read_task_show_offline(paths, &id)?,
+        Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
+    };
+    Ok(view)
+}
+
+async fn start_task(
+    paths: &ProjectPaths,
+    id: String,
+    expected_revision: Option<u64>,
+) -> Result<TaskView> {
+    let req = IpcRequest::TaskStart {
+        reference: id.clone(),
+        expected_revision,
+    };
+    let view: TaskView = match send_request(&paths.socket_path, &req).await {
+        Ok(resp) => parse_ipc_data(resp)?,
+        Err(IpcClientError::Unavailable) => {
+            ensure_local_tracker_offline(paths, "task start")?;
+            let _lock = acquire_offline_mutation_lock(paths)?;
+            paths.ensure_dirs()?;
+            let db = ProjectDb::open(&paths.db_path)?;
+            let journal = Journal::new(db.clone())?;
+            let tracker = LocalTracker::new(db)?;
+            let task = tracker.start_draft_task_blocking(&id, expected_revision)?;
+            let jrec = journal.get_task_blocking(tracker.tracker_id(), &task.id)?;
+            TaskView::from_parts(false, task, jrec)
+        }
         Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
     };
     Ok(view)

@@ -1981,7 +1981,6 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
- "crossterm",
  "nix",
  "ratatui",
  "serde",

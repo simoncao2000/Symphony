@@ -57,7 +57,7 @@ Typical flow: copy [`WORKFLOW.md`](WORKFLOW.md) into your repo, edit `verificati
 
 ### Terminal task monitor
 
-Run `symphony tui [--workflow PATH]` in an interactive terminal. It refreshes every 1.5 seconds and on keypress. When the scheduler is down, the footer labels the last committed snapshot as offline. Use `--workflow` to override the workflow path for offline reads and mutations.
+Run `symphony tui` in an interactive terminal. It refreshes every 1.5 seconds and after task changes. When the scheduler is down, the footer labels the last committed snapshot as offline.
 
 | Key | Action |
 | --- | --- |
@@ -66,10 +66,11 @@ Run `symphony tui [--workflow PATH]` in an interactive terminal. It refreshes ev
 | `a` | Add a task. Tab switches between title and description, Enter inserts a line in the description, F2 saves, and Esc closes the form. |
 | `1`–`4` | Set the selected task’s priority. |
 | `c` | Ask to cancel the selected task. Press `y` to confirm or `n` / Esc to go back. |
+| `s` | Start the selected draft. |
 | `r` | Request a retry of the selected task. |
 | `q` / Ctrl-C | Close the monitor. The scheduler keeps running. Press Esc first to use `q` from a form. |
 
-Creation and priority changes work offline for local tasks. Cancel and retry require a live scheduler. Use `symphony task retry` when a retry needs review feedback or a budget extension.
+Creation, draft starts, and priority changes work offline for local tasks. Use `symphony task edit` to edit a task. Cancel and retry require a live scheduler. Use `symphony task retry` when a retry needs review feedback or a budget extension.
 
 ### Provider routing
 

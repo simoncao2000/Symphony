@@ -1,8 +1,8 @@
 use std::io::{self, IsTerminal};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{Terminal, backend::Backend};
 use symphony_core::TaskId;
 use symphony_trackers::CreateTaskInput;
@@ -11,7 +11,7 @@ use crate::project::ProjectPaths;
 use crate::views::{StatusView, TaskView};
 use crate::{
     LocalTaskAddArgs, cancel_task, list_tasks, read_status, retry_task, set_task_priority,
-    show_task, submit_local_task_add,
+    show_task, start_task, submit_local_task_add,
 };
 
 mod render;
@@ -90,7 +90,17 @@ impl App {
         Ok(())
     }
 
-    async fn handle_key(&mut self, paths: &ProjectPaths, key: KeyEvent) {
+    async fn handle_key(&mut self, paths: &ProjectPaths, key: KeyEvent) -> bool {
+        match tokio::time::timeout(IPC_DEADLINE, self.apply_key(paths, key)).await {
+            Ok(refresh) => refresh,
+            Err(_) => {
+                self.notice = "Timed out; the request may still have applied".to_owned();
+                true
+            }
+        }
+    }
+
+    async fn apply_key(&mut self, paths: &ProjectPaths, key: KeyEvent) -> bool {
         match &mut self.dialog {
             Dialog::Create {
                 title,
@@ -105,6 +115,7 @@ impl App {
                         self.dialog = Dialog::None;
                     }
                     self.report(result, "Task created");
+                    return true;
                 }
                 KeyCode::Enter if *editing_description => description.push('\n'),
                 KeyCode::Enter => *editing_description = true,
@@ -136,6 +147,7 @@ impl App {
                     let id = id.clone();
                     self.dialog = Dialog::None;
                     self.report(cancel(paths, id).await, "Task canceled");
+                    return true;
                 }
                 KeyCode::Esc | KeyCode::Char('n') => self.dialog = Dialog::None,
                 _ => {}
@@ -165,16 +177,29 @@ impl App {
                         let priority = character as u8 - b'0';
                         let result = prioritize(paths, task, priority).await;
                         self.report(result, "Priority updated");
+                        return true;
+                    }
+                }
+                KeyCode::Char('s') => {
+                    if let Some(task) = self.selected() {
+                        let result =
+                            start_task(paths, task.task.id.to_string(), Some(task.task.revision))
+                                .await
+                                .map(|view| view.task.id);
+                        self.report(result, "Draft started");
+                        return true;
                     }
                 }
                 KeyCode::Char('r') => {
                     if let Some(id) = self.selected_id.clone() {
                         self.report(retry(paths, id).await, "Retry requested");
+                        return true;
                     }
                 }
                 _ => {}
             },
         }
+        false
     }
 
     fn report(&mut self, result: Result<TaskId>, success: &str) {
@@ -183,7 +208,7 @@ impl App {
                 self.select(Some(id));
                 success.to_owned()
             }
-            Err(error) => error.to_string(),
+            Err(error) => format!("{error:#}"),
         };
     }
 }
@@ -258,8 +283,8 @@ pub(crate) async fn run(paths: &ProjectPaths) -> Result<()> {
     Ok(())
 }
 
-fn read_event() -> io::Result<Option<Event>> {
-    if event::poll(REFRESH_INTERVAL)? {
+fn read_event(wait: Duration) -> io::Result<Option<Event>> {
+    if event::poll(wait)? {
         event::read().map(Some)
     } else {
         Ok(None)
@@ -274,16 +299,21 @@ async fn app_loop<B, F>(
 where
     B: Backend,
     B::Error: Send + Sync + 'static,
-    F: FnMut() -> io::Result<Option<Event>>,
+    F: FnMut(Duration) -> io::Result<Option<Event>>,
 {
     let mut app = App::default();
+    let mut next_refresh = Instant::now();
     loop {
-        app.refresh_error = match tokio::time::timeout(IPC_DEADLINE, app.refresh(paths)).await {
-            Ok(result) => result.err().map(|error| error.to_string()),
-            Err(_) => Some("Timed out refreshing Symphony status".to_owned()),
-        };
+        if Instant::now() >= next_refresh {
+            app.refresh_error = match tokio::time::timeout(IPC_DEADLINE, app.refresh(paths)).await {
+                Ok(result) => result.err().map(|error| format!("{error:#}")),
+                Err(_) => Some("Timed out refreshing Symphony status".to_owned()),
+            };
+            next_refresh = Instant::now() + REFRESH_INTERVAL;
+        }
         terminal.draw(|frame| render::draw(frame, &mut app))?;
-        if let Some(Event::Key(key)) = next_event()?
+        if let Some(Event::Key(key)) =
+            next_event(next_refresh.saturating_duration_since(Instant::now()))?
             && key.kind == KeyEventKind::Press
         {
             if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -291,7 +321,9 @@ where
             {
                 return Ok(());
             }
-            app.handle_key(paths, key).await;
+            if app.handle_key(paths, key).await {
+                next_refresh = Instant::now();
+            }
         }
     }
 }
