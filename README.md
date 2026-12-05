@@ -1,107 +1,212 @@
-# Symphony (Rust, Phases 1–5)
+# Symphony
 
-A local-first Rust CLI that takes an eligible task from a queue to a **verified Git worktree ready for human review**. One foreground service runs the scheduling loop; its registered agents use authorized native logins (`codex`, `claude`, `antigravity-acp`, `opencode`), and its only tracker is a local SQLite task queue.
+Symphony is a local Rust CLI that runs coding agents on your tasks and stops each one at a verified Git worktree for you to review. You queue a task. Symphony gives it its own branch and worktree, starts a coding agent (Codex, Claude Code, Antigravity, or OpenCode) with that provider's native sandbox, runs your verification commands, and parks the result in `HumanReview`. It never merges or pushes. One foreground service per repository owns all scheduling, and a SQLite journal lets it recover cleanly after a crash or restart.
 
-Phase 1 and Phase 2 are accepted on fixture-verified evidence; the live subscription-backed Codex check (F2) is **still open** pending separate operator authorization; see [docs/PHASE-1-PROGRESS.md](docs/PHASE-1-PROGRESS.md). Phase 2 adds supervised workspace lifecycle hooks, validated live workflow reload, and conservative terminal workspace cleanup with restart recovery; see [docs/PHASE-2-PROGRESS.md](docs/PHASE-2-PROGRESS.md). Phase 3 adds four human-interaction modes on the same engine (`auto`, `supervised`, `collaborate`, `learn`), verified with scripted providers and deterministic fixtures; no live provider check for Phase 3 has run yet. See [docs/PHASE-3-PLAN.md](docs/PHASE-3-PLAN.md). Phase 4 adds explicit provider routing, multi-provider adapters, and the reusable scripted adapter contract; see [docs/PHASE-4-PLAN.md](docs/PHASE-4-PLAN.md). Phase 5 adds ordered fallback, shared-quota cooldowns, teardown-confirmed transfer, and replay-safe usage/limit visibility, verified with scripted providers and deterministic fixtures (live multi-provider fallback remains open pending separate operator authorization); see [docs/PHASE-5-PLAN.md](docs/PHASE-5-PLAN.md).
+Symphony is a Rust implementation of [openai/symphony](https://github.com/openai/symphony). See [License and attribution](#license-and-attribution).
 
-## Attribution
+## Features
 
-This project implements the behavior described by [openai/symphony](https://github.com/openai/symphony) at revision `be10a1b79df723d6d7612b5651c8522704dafb2e` (Apache License 2.0).
+The **Tested against** column says how each feature has been exercised. "Live" means a real provider or service completed the flow. "Fixtures" means scripted providers, local HTTP fixtures, and deterministic clocks only.
 
-- Upstream specification (reference): [`SPEC.md`](SPEC.md), archived as [`docs/UPSTREAM-SPEC.md`](docs/UPSTREAM-SPEC.md)
-- License: [`docs/upstream/LICENSE`](docs/upstream/LICENSE) · Notice: [`docs/upstream/NOTICE`](docs/upstream/NOTICE)
-- Upstream Elixir README, preserved verbatim: [`docs/upstream/README-ELIXIR.md`](docs/upstream/README-ELIXIR.md)
-- Rust design and deviations: [`docs/SPEC.md`](docs/SPEC.md) · Plan: [`docs/PHASE-1-PLAN.md`](docs/PHASE-1-PLAN.md) · Phase 3 plan: [`docs/PHASE-3-PLAN.md`](docs/PHASE-3-PLAN.md) · Compatibility record: [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md)
+| Feature | What it does | Tested against |
+| --- | --- | --- |
+| Local task tracker | SQLite task queue with priorities 1 to 4, labels, dependencies, and idempotent `--id` keys. | Live |
+| Quick submission | `symphony run "<idea>"` queues one task without a model call. `symphony run --plan FILE` does the same for a Markdown plan; a plan with two or more `## ` sections becomes an ordered chain of subtasks, each depending on the previous one (`--no-split` keeps one task). `--review` holds tasks as drafts until `symphony task start`. `symphony task edit` changes an unclaimed `Open` task. | Fixtures |
+| Codex | Codex App Server over stdio (`codex app-server`). | Live |
+| Claude Code | `claude` with stream-json and native permission modes. | Live |
+| Antigravity | `agy acp` over the Agent Client Protocol (ACP). | Live |
+| OpenCode | `opencode acp` with an isolated HOME and free-tier models. | Live |
+| Provider routing | Per task `--provider`, per category route, or a default provider. | Live |
+| Ordered fallback | Switch to the next authorized provider on configured failure classes. Shared `quota_group` cooldowns. | Live for an `unsupported` failure. The `rate_limited` trigger is tested against fixtures only. |
+| Per-task worktrees | Each task runs in its own Git worktree on branch `symphony/<task-id>`, pinned to a base commit. | Live |
+| Verification and review | Your verification commands run after the agent finishes. Passing work enters `HumanReview` with an evidence record. | Live |
+| Usage accounting | Replay-safe token totals per task, provider, and quota group. Providers that report no token counts show `unknown`, never `0`. | Live. Codex and Claude Code report tokens. Antigravity and OpenCode report `unknown`. |
+| Advisory rate-limit windows | Provider-reported limit windows in `status`. | Live for Claude Code and Antigravity. Codex rate-limit reads are untested live. |
+| Execution modes | `auto`, `supervised`, `collaborate`, and `learn` on the same scheduler. | `auto` live. The other three against fixtures. |
+| Workspace hooks | `after_create`, `before_run`, `after_run`, and `before_remove` shell hooks with a timeout. | Fixtures |
+| Workflow reload | `WORKFLOW.md` changes apply to later dispatches. Changes that widen permissions wait for re-authorization. | Fixtures |
+| Worktree cleanup | Removes only reviewed `Done` worktrees whose contents still match the verified revision. | Fixtures |
+| Jira Cloud tracker | Read-only task source (`tracker.kind: jira`). Symphony never writes to Jira. | Fixtures. Not yet tested against a live Jira site. |
+| Terminal monitor | `symphony tui` shows tasks, details, and scheduler counts. | Fixtures |
 
-## Install and build
+## How it works
 
-Requires a Rust toolchain (see `docs/COMPATIBILITY.md`), Git, and, for real runs, a Codex CLI (0.172.0 observed) logged in with ChatGPT.
+### Task lifecycle
+
+```text
+            symphony run / task add
+                      |
+                      v
+   +-------------- Queued (Open) <------------------------+
+   |                  | claim (scheduler, one transaction) |
+   |                  v                                    |
+   |              Preparing   create worktree on           |
+   |                  |       symphony/<task-id>           |
+   |                  v                                    |
+   |               Running    agent session, one or more   |
+   |                  |       turns on the same thread     |
+   |                  | ready_for_review                   |
+   |                  v                                    |
+   |              Verifying   your verification commands   |
+   |             pass |   | fail                           |
+   |                  |   +--> RetryWait (backoff) --------+
+   |                  v
+   |             HumanReview  you inspect the worktree
+   |                  | symphony task done
+   |                  v
+   |                 Done
+   |
+   +--> Canceling --> Canceled          (symphony task cancel)
+        Blocked, BudgetExhausted, AwaitingHuman   (wait for you)
+```
+
+1. The scheduler polls the tracker on an interval (30 seconds by default). It ranks eligible tasks by priority, then by age.
+2. It commits a claim and an attempt generation to the journal before it touches the filesystem.
+3. It creates a Git worktree under `workspace.root` on branch `symphony/<task-id>`, pinned to the base commit from `workspace.base_ref`.
+4. It resolves the provider route and pins the provider, model, account class, effort, and profile for the task. Retries and restarts reuse that pin.
+5. A worker supervisor process starts the agent in its own process group. The agent runs turns until it reports `ready_for_review`, `blocked`, or `continue`.
+6. After the agent's process group has stopped, Symphony runs `verification.commands`. All pass: the task enters `HumanReview`. One fails: the task enters `RetryWait` with exponential backoff and the redacted failure as feedback. At `agent.max_failure_retries` it enters `Blocked`.
+7. You review the worktree and run `symphony task done ID`. Done tasks unblock their dependents.
+
+Other exits:
+
+- A provider approval or input request moves the task to `AwaitingHuman` and frees its worker slot.
+- Exhausting the task's turn or time allowance moves it to `BudgetExhausted`. Extend it with `task retry --add-turns` or `--add-seconds`.
+- `symphony task cancel` records the intent, tears down the worker, and then marks the task `Canceled`.
+
+### The scheduler owns every transition
+
+One scheduler actor makes all lifecycle changes. CLI commands submit requests to it, and workers send typed events back. Events carry the attempt generation, so a late completion or a stale timer cannot reopen a stopped run. Disk I/O, provider waits, and verification run outside the scheduler's decision loop.
+
+### Journal and restart recovery
+
+The journal is a SQLite database in the per-user state directory. It stores claims, generations, retry deadlines, route pins, usage high-water marks, and block reasons. Each worker supervisor writes a teardown receipt after it confirms its process group is gone.
+
+On startup, Symphony reconciles the journal with the tracker and the worktrees. An in-flight attempt with a current teardown receipt is retried or finalized. An attempt without that proof is fenced as `Blocked`, and its worktree is kept for you to inspect.
+
+### Service, socket, and offline mode
+
+`symphony start` runs the service in the foreground and holds an exclusive project lock. The project identity comes from the Git common directory, so a second `start` from another worktree of the same repository fails. While the service runs, CLI commands talk to it over a private Unix socket (`ctl.sock`).
+
+When the service is stopped, some commands still work. They take the same project lock and use the same SQLite transactions. `run`, `task add`, `task edit`, `task start`, `task priority`, `task done`, and `mode set` work offline. `status`, `task list`, `task show`, and `logs` read the last committed snapshot and label it offline. Commands that control a running agent, such as `task cancel`, `task retry`, and `task verify`, need the live service.
+
+State lives in `$XDG_STATE_HOME/symphony/<project-id>/` (default `~/.local/state/symphony/<project-id>/`). Override it with `--state-dir DIR` or `SYMPHONY_STATE_DIR`.
+
+| Path | Contents |
+| --- | --- |
+| `symphony.db` | Journal and local tracker tables. |
+| `ctl.sock` | Control socket for the running service. |
+| `project.lock` | Exclusive service lock. |
+| `receipts/` | Teardown receipts from worker supervisors. |
+| `evidence/` | Verification and review records. |
+| `logs/` | Structured, redacted, rotated logs. |
+
+## Architecture
+
+Symphony is one Cargo workspace with four crates. Every crate sets `#![forbid(unsafe_code)]`.
+
+```text
+                 symphony-cli  (binary: symphony)
+                /       |       \
+               v        |        v
+  symphony-agents       |        symphony-trackers
+               \        |        /
+                v       v       v
+                  symphony-core
+```
+
+| Crate | Owns |
+| --- | --- |
+| `symphony-core` | Domain types, the `Tracker`, `AgentFactory`, `Agent`, and `Session` traits, the scheduler, the SQLite `Journal`, workflow parsing, routing and fallback, worktree ownership, the process supervisor, and verification policy. It depends on no concrete provider or tracker. |
+| `symphony-agents` | Provider adapters: `codex` (App Server JSON-RPC), `claude` (stream-json), `acp` (shared ACP transport, plus the Antigravity adapter), and `opencode`. |
+| `symphony-trackers` | The local SQLite tracker and the read-only Jira Cloud adapter. |
+| `symphony-cli` | Clap commands, project paths, service composition, the IPC socket, structured logging, evidence files, and the TUI. `production_registry` in [adapters.rs](crates/symphony-cli/src/adapters.rs) registers the four agent factories. |
+
+Key contracts in `symphony-core`:
+
+| Contract | Role |
+| --- | --- |
+| `Tracker` (`tracker.rs`) | `by_states` discovers candidates and returns complete results. `by_ids` refreshes known tasks. An ID missing from a successful refresh means the task is gone. An error says nothing about membership. |
+| `AgentFactory`, `Agent`, `Session` (`agent.rs`) | The factory validates configuration and declares native security controls. `Agent::discover` reports account, models, efforts, and capabilities as `Supported`, `Unsupported`, or `Unknown`. `Agent::open` binds one session to one worktree and attempt. A session runs one turn at a time and emits typed events. |
+| `Journal` (`journal.rs`) | Durable scheduler state in SQLite. Uniqueness constraints prevent duplicate claims. |
+| `Scheduler` (`scheduler.rs`) | Owns claims, transitions, retries, and deadlines. |
+
+Provider wire types stay inside their adapters. JSON-RPC IDs, child handles, Jira HTTP payloads, and provider error objects never cross into `symphony-core`. Core sees normalized `Task` values and typed agent events and errors.
+
+The full design is in [docs/SPEC.md](docs/SPEC.md).
+
+## Security model
+
+Symphony targets a trusted local developer machine. It configures each provider's native sandbox and permission settings, and adds no sandbox of its own around the agent.
+
+- Symphony never merges, pushes, or opens pull requests. Every successful task stops at `HumanReview`. You decide what happens to the branch.
+- Each task runs in its own registered worktree on `symphony/<task-id>`. Symphony validates the path and ownership before use and before cleanup.
+- Credentials come only from environment variables. The workflow file names the variables, never the values. Provider launchers drop ambient API-key overrides and use the provider's own login.
+- Logs and errors redact credentials. Routine logs exclude full prompts and raw protocol frames.
+- Hooks and verification commands are trusted configuration. They run unsandboxed, with a minimal environment.
+
+Symphony labels each control as **enforced** or **advisory**. An enforced control is applied by the provider's OS sandbox or by the Symphony controller. An advisory control depends on a provider setting or the prompt, and a program the agent runs may bypass it. Run `symphony preflight --json` or `symphony status --json` to see the controls for each provider.
+
+| Provider | Native configuration | Shared Git ref protection |
+| --- | --- | --- |
+| Codex | `workspace-write` sandbox, `on-request` approvals with prompts for destructive commands, `git push`, and `gh pr merge`. Network is allowed. | Enforced |
+| Claude Code | `acceptEdits`, host permission prompts, Bash sandbox, and deny rules for credential paths and the Git common directory. WebFetch and WebSearch bypass the Bash network sandbox. | Enforced |
+| Antigravity | `agy --sandbox` in its default mode. agy decides which operations prompt. Symphony forwards permission requests. | Advisory |
+| OpenCode | OpenCode permission rules with `ask` for destructive commands, `git push`, and `gh pr merge`. Private HOME and XDG directories. Shell tools have host filesystem access. | Advisory |
+
+Symphony's controller enforces its own limits independently of providers: `agent.max_concurrent_agents`, `agent.max_task_turns`, and `agent.task_timeout_seconds`. Token budgets (`agent.advisory_token_budget`) are advisory, because providers report usage after the fact.
+
+See [Provider trust posture](docs/SPEC.md#provider-trust-posture) for the full table.
+
+## Setup
+
+### Prerequisites
+
+- A Rust toolchain, 1.89 or newer (edition 2024).
+- Git.
+- At least one provider CLI, installed and logged in with its own login:
+
+| Provider ID | Executable | Account class |
+| --- | --- | --- |
+| `codex` | `codex` (Codex CLI) | `chatgpt` |
+| `claude` | `claude` (Claude Code) | `subscription` |
+| `antigravity-acp` | `agy` (Google Antigravity CLI) | `oauth` |
+| `opencode` | `opencode` | `free` |
+
+[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) lists the provider versions that have been tested.
+
+### Build
 
 ```bash
-cargo build --workspace            # debug binary: target/debug/symphony
-cargo build --release -p symphony-cli   # optional: target/release/symphony
-target/debug/symphony --help
+cargo build --release -p symphony-cli
+target/release/symphony --help
 ```
 
-Workspace crates: `symphony-core` (contracts, scheduler, journal, worktrees, supervision), `symphony-trackers` (local tracker), `symphony-agents` (Codex App Server, Antigravity ACP, and OpenCode ACP adapters), `symphony-cli` (binary `symphony`). All forbid `unsafe` code.
+The examples below assume `symphony` is on your `PATH`.
 
-## Usage
+### Configure `WORKFLOW.md`
 
-Global option: `--state-dir <DIR>` (or `SYMPHONY_STATE_DIR`) overrides the per-user project state directory (database, socket, worktrees, evidence, logs). Run commands from inside the project repository. Most commands accept `--json`.
+Copy [WORKFLOW.md](WORKFLOW.md) into the root of the repository you want agents to work on. The file has YAML front matter and a Liquid prompt body. Symphony rejects unknown keys, unknown template variables, and empty verification commands, and names the offending field.
 
-| Command | Purpose |
+| Key | Purpose |
 | --- | --- |
-| `symphony preflight [--workflow WORKFLOW.md] [--json]` | Validate the workflow, including configured hooks and their timeout, and render deterministic example prompts. Launches no provider and mutates nothing. |
-| `symphony start [--workflow WORKFLOW.md]` | Run the foreground scheduler. Watches the workflow for validated reloads. Holds an exclusive project lock; a second `start` fails before dispatch. |
-| `symphony stop [--reason TEXT] [--json]` | Gracefully stop the service and report teardown status. |
-| `symphony run "<REQUIREMENT>" \| --plan <FILE> [--id KEY] [--priority 1..4] [--mode MODE] [--provider ID] [--category NAME] [--label L]... [--dep REF]... [--review] [--json]` | Queue a local task directly from requirement text or a UTF-8 Markdown plan file (bounded size, deterministic title extraction, verbatim description, no model call). `--id` deduplicates replays; `--review` holds the task as a draft (`draft: awaiting review`) until `task start`. Works live via IPC or offline under the project lock (printing `symphony start` guidance when offline). |
-| `symphony task add --title T [--id KEY] [--description D] [--priority 1..4] [--label L]... [--depends-on REF]... [--provider ID] [--category NAME] [--mode MODE] [--owner agent\|human] [--parent ID] [--workspace-key KEY] [--json]` | Create a task (`tasks` is a visible alias for `task`, e.g. `symphony tasks list`). `--id` makes replays idempotent. Use `--provider` to select a provider or `--category` to match a configured route. |
-| `symphony task start <ID> [--expected-revision N] [--json]` | Release a draft task created with `run --review` for dispatch (idempotent; refuses non-draft or terminal tasks; online or offline under the project lock). |
-| `symphony task edit <ID> [--title T] [--description D \| --description-file FILE] [--priority 1..4] [--label L]... [--provider ID] [--category NAME] [--expected-revision N] [--json]` | Edit an `Open` task that is not claimed, running, in `HumanReview`, or holding a verification record (use `task retry <ID> --changes <TEXT>` for review changes), honoring optimistic `expected_revision` checks (online or offline under the project lock). |
-| `symphony task list` / `tasks list` / `task show <ID>` | Tracker eligibility and journal state (`tasks` is a visible alias for `task`). |
-| `symphony task priority <ID> <1..4>` | Reprioritize an Open task. |
-| `symphony task cancel <ID>` | Cancel safely (needs a live service). |
-| `symphony task retry <ID>` / `task resume <ID>` | Retry a Blocked, BudgetExhausted, or HumanReview task, or clear the route pin of a waiting task (`resume` is an alias for `retry`; live service). |
-| `symphony task verify <ID>` | Re-run verification on a HumanReview task without starting Codex (live service). |
-| `symphony task done <ID>` | Mark a verified HumanReview task Done (online, or offline under the project lock). Unblocks dependents. |
-| `symphony status [--json]` | Live status, or the last committed offline snapshot (`snapshot_mode: offline_last_committed_snapshot`). Includes workflow digest, reload errors and pending reload authorization, and the last cleanup report. Unknown usage is reported as unknown. |
-| `symphony logs <ID> [--limit N] [--json]` | Structured, redacted task events. |
-| `symphony mode show [--json]` / `symphony mode set <auto\|supervised\|collaborate\|learn> [--global\|--project] [--json]` | Show global, project, and effective mode with its source; persist a project or global default (online, or offline under the project lock). |
-| `symphony task mode <ID> <MODE>` / `symphony task owner <ID> <agent\|human>` | Change a task's mode (immediate, or at the next safe checkpoint when live) or transfer edit ownership; conflicting ownership is refused. |
-| `symphony task approve\|reject\|respond <ID> --request-id <ID> --revision <N> ...` | Resolve one pending Supervised approval, rejection, or input request bound to the exact request and journal revision; obsolete replays are refused. `approve`/`reject` take `--note`/`--reason`; `respond` takes `--answer`. |
-| `symphony task decompose <ID> --subtask "TITLE[:agent\|human[:KEY]]"...` | Create Collaborate subtasks linked to a parent; each dispatched subtask gets its own Git worktree. |
-| `symphony task message <ID> --text TEXT` | Deliver a live message only when the active adapter supports it; the Codex App Server session does not, so it refuses explicitly. Needs a live service. |
-| `symphony task learn hint <ID>` / `symphony task learn submit <ID> [--notes TEXT]` | Reveal the next progressive hint, or submit the human attempt for read-only review, shared verification, and a learning summary. |
+| `tracker.kind` | `local` (default queue) or `jira`. |
+| `tracker.required_labels` | Labels a task must carry to be dispatched. |
+| `workspace.root` | Directory for task worktrees. |
+| `workspace.base_ref` | Ref that new task branches start from, for example `refs/heads/main`. |
+| `polling.interval_seconds` | Tracker poll interval. |
+| `agent.*` | Concurrency, turn limits, retries, backoff, inactivity timeout, and task timeout. |
+| `codex` | Legacy single-provider block for Codex: `command` argv, `account_class`, `model`, `effort`, `profile`. |
+| `providers.<id>` | Explicit provider entries. Each needs `authorized: true` to dispatch. |
+| `routing` | Default provider, category routes, and fallback policy. |
+| `verification.commands` | List of argv arrays run in the worktree. All must pass. |
+| `verification.timeout_seconds` | Timeout per verification run. |
+| `hooks` | Optional shell hooks and `timeout_ms`. |
+| `interaction.mode` | Optional project default mode. |
 
-Typical flow: copy [`WORKFLOW.md`](WORKFLOW.md) into your repo, edit `verification.commands`, optional `hooks`, optional `interaction`, and the prompt, run `symphony preflight`, then `symphony start` in one terminal and `symphony task add ...` in another. When a task reaches `HumanReview`, inspect its worktree and `task show --json` change inventory, then `task done`. Phase 2 automatically removes only positively owned, reviewed `Done` worktrees whose contents still match the accepted revision and whose workers have stopped; unreviewed, dirty, human-owned, interrupted, or ambiguous worktrees and their evidence are retained. Phase 3 adds `mode show|set`, per-task `--mode`/`--owner`, `task approve|reject|respond`, `task decompose`, `task message`, and `task learn hint|submit` on the same service and worktrees.
+The prompt body receives `issue` (identifier, title, description, state, priority, labels, blockers) and `attempt` (null on the first attempt).
 
-### Terminal task monitor
-
-Run `symphony tui` in an interactive terminal. It refreshes every 1.5 seconds and after task changes. When the scheduler is down, the footer labels the last committed snapshot as offline.
-
-| Key | Action |
-| --- | --- |
-| Up / Down | Select a task. |
-| Page Up / Page Down | Scroll the task detail. |
-| `a` | Add a task. Tab switches between title and description, Enter inserts a line in the description, F2 saves, and Esc closes the form. |
-| `1`–`4` | Set the selected task’s priority. |
-| `c` | Ask to cancel the selected task. Press `y` to confirm or `n` / Esc to go back. |
-| `s` | Start the selected draft. |
-| `r` | Request a retry of the selected task. |
-| `q` / Ctrl-C | Close the monitor. The scheduler keeps running. Press Esc first to use `q` from a form. |
-
-Creation, draft starts, and priority changes work offline for local tasks. Use `symphony task edit` to edit a task. Cancel and retry require a live scheduler. Use `symphony task retry` when a retry needs review feedback or a budget extension.
-
-### Provider routing
-
-Symphony checks `--provider`, the task's configured category route, and `routing.default_provider` in that order. A top-level `codex` block supplies the legacy default. Choose routing fields only if you need to override that behavior. This example routes `--category docs` to the existing Codex adapter.
-
-```yaml
-routing:
-  default_provider: codex
-  categories:
-    docs: codex
-```
-
-Use `providers.<id>` for explicit provider entries. Set `authorized: true` to permit dispatch. Each entry has a command argv, an account class, a model, and a profile. It can also set effort, allowed modes, and a provider concurrency limit. The legacy top-level `codex` block keeps its existing authorization default.
-
-Run `symphony preflight --json` to check the workflow and see which adapters are registered. For queued tasks, `symphony status` and `symphony task show ID` report the selected provider, the matched rule, and any reason dispatch is blocked. Both commands expose these fields with `--json`. Discovery runs separately for each provider. Ordinary refusals such as a missing executable expire after the initial discovery cooldown. Transient failures use the workflow retry backoff settings.
-
-### Provider permissions
-
-Symphony runs in a trusted local developer environment. It creates a `symphony/<task-id>` branch and configures each provider's native controls. Codex uses workspace-write with network access. Claude Code uses `acceptEdits` and host prompts. Antigravity uses `agy --sandbox` in the provider's default mode. OpenCode uses its v2 permission rules with an isolated HOME and XDG directories.
-
-Use `symphony preflight --json` or `symphony status --json` to see each provider's workspace, network, credentials, approval, and branch controls. For workflows with an explicit `approval_policy: never`, remove it or set `approval_policy: on-request`. Symphony stops completed work at `HumanReview` and performs no merges or pushes. Agent-side shared Git ref protection is reported as enforced for Codex and Claude Code, and advisory for OpenCode and Antigravity. Codex network access is unrestricted. Claude Code's WebFetch and WebSearch bypass its Bash network sandbox. [Provider trust posture](docs/SPEC.md#provider-trust-posture)
-
-When a provider asks for approval, the task waits in `AwaitingHuman` and releases its worker slot. Use `symphony task show ID --json` to find the pending request and revision. Resume with `symphony task approve ID --request-id REQUEST --revision REVISION`, or use `task reject`. Use `task respond` when the task requests input.
-
-A task keeps its pinned provider, model, account class, effort, and profile across automatic retries, continuations, and service restarts. If the workflow no longer authorizes a waiting task's pin, run `symphony task retry ID` to resolve the next attempt under the current workflow. A successful retry clears the discovery cache for the newly selected provider. The task keeps its existing explicit provider and category selections and any scheduled retry delay.
-
-Raising or removing a provider concurrency limit requires reload authorization. Removing a category route also requires it when tasks would move to a different default provider. The service keeps using the active workflow while it checks the providers affected by the change.
-
-### Ordered fallback, shared quotas, and usage visibility (Phase 5)
-
-Routes stay pinned to a single provider by default. To permit deterministic switching on specific failures, configure `routing.fallback` (and optional `routing.category_fallbacks.<category>`), assign shared-pool providers to a common `providers.<id>.quota_group`, and optionally set an advisory token threshold via `agent.advisory_token_budget` (or `SYMPHONY_ADVISORY_TOKEN_BUDGET`):
+To use several providers, add `providers` and `routing`:
 
 ```yaml
 agent:
@@ -114,94 +219,203 @@ providers:
     profile: symphony-worktree
     authorized: true
     quota_group: openai-pool
+  claude:
+    command: [claude]
+    account_class: subscription
+    model: sonnet
+    authorized: true
   opencode:
     command: [opencode, acp]
-    account_class: oauth
+    account_class: free
     model: opencode/deepseek-v4.1-flash-free
     profile: symphony-p1
     authorized: true
-    quota_group: opencode-free
 routing:
   default_provider: codex
+  categories:
+    docs: claude
   fallback:
     alternatives: [opencode]
     on_failures: [rate_limited, transient]
 ```
 
-Runtime fallback waits for a confirmed teardown receipt from the prior worker before launching the next eligible authorized alternative with a fresh session and bounded, redacted handoff feedback. Shared `quota_group` cooldowns persist in SQLite and exclude sibling providers in the same group without affecting independent groups.
+Routing checks `--provider`, then the task's `--category` route, then `routing.default_provider`. A top-level `codex` block acts as the default when `routing.default_provider` is unset. Fallback is off unless `routing.fallback` is set. Available failure classes are `transient`, `rate_limited`, `authentication`, `unsupported`, and `permanent`. `routing.category_fallbacks.<category>` overrides the policy for one category. Providers that share a subscription should share a `quota_group`, so one rate limit cools down all of them.
 
-`symphony status [--json]` and `symphony task show <ID> [--json]` report:
-- Fallback decisions (trigger class, ordered excluded candidates, chosen route, or `fallback_exhausted` stop reason when no eligible alternative remains).
-- Active quota-group cooldowns and advisory provider-reported rate-limit windows.
-- Replay-safe usage rollups per task, provider, and `quota_group`, preserving `unknown` coverage (never coerced to `0`) and reporting mixed totals as `partial`.
-- Independently `[enforced]` ceilings (`max_concurrent_agents`, `max_task_turns`, `task_timeout_seconds`) distinct from `[advisory]` budgets and provider-reported limits.
+### Run your first task
 
-### Jira Cloud tracker (read-only, Phase 6B)
+1. Check the workflow. Preflight launches no provider and changes nothing.
 
-Symphony also supports Jira Cloud as a read-only external task source (`tracker.kind: jira`, fixture-verified; live Jira Cloud verification remains open pending separate operator authorization). Keep credentials in environment variables and reference only the variable names in your workflow file (not the root [`WORKFLOW.md`](WORKFLOW.md)):
+   ```bash
+   symphony preflight --json
+   ```
+
+2. Start the service in one terminal. It runs in the foreground.
+
+   ```bash
+   symphony start
+   ```
+
+3. Queue a task from another terminal.
+
+   ```bash
+   symphony run "Add a --verbose flag to the export command" --priority 2
+   ```
+
+4. Watch progress.
+
+   ```bash
+   symphony status
+   symphony tui
+   ```
+
+5. When the task reaches `HumanReview`, inspect its worktree and change inventory.
+
+   ```bash
+   symphony task show SYM-1 --json
+   ```
+
+6. Accept the work, or send it back with feedback.
+
+   ```bash
+   symphony task done SYM-1
+   symphony task retry SYM-1 --changes "Also update the help text"
+   ```
+
+7. Merge or push the `symphony/<task-id>` branch yourself.
+8. Stop the service.
+
+   ```bash
+   symphony stop
+   ```
+
+`task done` refuses if the worktree changed after verification. Run `symphony task verify ID` to re-verify first.
+
+### Use Jira Cloud as the task source
+
+Symphony reads Jira issues and never writes to Jira. Put credentials in environment variables, and reference only the variable names in the workflow:
 
 ```yaml
 tracker:
   kind: jira
   required_labels: [symphony]
-  base_url: https://your-site.atlassian.net # or https://api.atlassian.com/ex/jira/<cloudId>
+  base_url: https://your-site.atlassian.net
   project: ENG
-  # Optional additional JQL filter (at least one of `project` or `jql` is required):
-  # jql: "project = ENG AND issuetype = Task"
+  # jql: "project = ENG AND issuetype = Task"   # project, jql, or both
   email_env: SYMPHONY_JIRA_EMAIL
   api_token_env: SYMPHONY_JIRA_API_TOKEN
-  canceled_statuses:
-    - Canceled
-    - "Won't Do"
+  canceled_statuses: [Canceled, "Won't Do"]
 ```
-
-When `tracker.kind: jira` is active, Symphony discovers issues via `POST /rest/api/3/search/jql` and refreshes active issues via `POST /rest/api/3/issue/bulkfetch`. Local-only mutating commands (`run`, `task add`, `task edit`, `task start`, `task priority`, `task done`, `task decompose`) refuse cleanly because Jira is read-only; `status`, `task list`, `task show`, and `logs` keep working from the journal. See [docs/SPEC.md](docs/SPEC.md#jira-cloud-read-only-tracker-phase-6b) for normalization and reconciliation details.
-
-## Verification recipe
-
-[`fixtures/verify_cli_recipe.sh`](fixtures/verify_cli_recipe.sh) is the single executable CLI check. It builds a disposable Git repo and workflow, runs the real binary against the scripted Codex fixture (`crates/symphony-cli/tests/e_codex_stdio.py`) through `preflight`, `start`, `status --json`, `task add`, `task show --json`, `logs --json`, `task verify`, `task done`, and `stop`, then asserts no leaked processes. It uses no live provider.
 
 ```bash
-cargo build --workspace && fixtures/verify_cli_recipe.sh   # prints RECIPE OK, exit 0
+export SYMPHONY_JIRA_EMAIL=you@example.com
+export SYMPHONY_JIRA_API_TOKEN=...   # an Atlassian API token
+symphony start
 ```
 
-Phase 2 policy and recovery fixtures: `cargo test -p symphony-core --test phase2_lifecycle` and `cargo test -p symphony-cli --test phase2_exit_check`.
+- `base_url` must use `https://`. An Atlassian gateway URL such as `https://api.atlassian.com/ex/jira/<cloudId>` also works.
+- Symphony reads the credentials once, when the service starts. To switch to another Jira account, change the environment values and restart the service. To use different variable names, edit `email_env` and `api_token_env`.
+- A missing variable fails startup and names the variable, not its value.
+- Jira status category `done` maps to `Done`, or to `Canceled` when the status name is in `canceled_statuses`. Inward "Blocks" links become dependencies. Jira priorities map to 1 to 4.
+- Under `kind: jira`, commands that change tasks (`run`, `task add`, `task edit`, `task start`, `task priority`, `task done`, `task decompose`) refuse. Read commands keep working.
 
-Phase 3 policy and interaction fixtures: `cargo test -p symphony-core --test phase3_interaction`. These use scripted providers and deterministic clocks; they are fixture-verified behavior, not a live provider check.
+Normalization and reconciliation details are in [docs/SPEC.md](docs/SPEC.md).
 
-Phase 5 ordered fallback, shared-quota, and accounting fixtures: `cargo test -p symphony-cli --test phase5_fallback_exit_check` and `cargo test -p symphony-cli --test phase5c_accounting_cli`. These use scripted providers and deterministic fixtures, not live providers.
+## CLI reference
 
-Phase 6D quick-run (`run`, `run --plan`, `--review`), `task start`, `task edit`, and `tasks`/`task resume` aliases are **implemented and fixture-verified** via `cargo test -p symphony-trackers` and `cargo test -p symphony-cli --test phase6d_run_and_task_cli` (using fixture workers, not live providers).
+Global option: `--state-dir DIR` (or `SYMPHONY_STATE_DIR`). Run commands from inside the project repository. `ID` accepts a task ID, an identifier such as `SYM-1`, or an `--id` key. Most commands accept `--json`. `tasks` is an alias for `task`.
 
-Full gate: `cargo fmt --all -- --check`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo build --workspace`.
+### Service
 
-## Scope and deviations from upstream §18.1
+| Command | Purpose |
+| --- | --- |
+| `symphony preflight [--workflow FILE] [--json]` | Validate the workflow, show provider controls, and render example prompts. Launches no provider. |
+| `symphony start [--workflow FILE]` | Run the scheduler in the foreground. Reloads the workflow on change. |
+| `symphony stop [--reason TEXT] [--json]` | Stop the service and report teardown status. |
+| `symphony status [--json]` | Live status, or the last committed snapshot when offline. Includes routing decisions, fallback, cooldowns, usage, limits, reload errors, and cleanup. |
+| `symphony logs ID [--limit N] [--json]` | Structured, redacted task events. |
+| `symphony tui` | Terminal task monitor. |
 
-In scope: local tracker, native Codex App Server adapter, one worker by default, persistent claims/retries/usage, verification, review handoff, Phase 2 workspace lifecycle hooks, reload, recovery, and Phase 3 human-interaction modes on the same engine. Remaining differences are documented in [`docs/SPEC.md`](docs/SPEC.md); unsupported configuration is rejected with its field name:
+### Creating and editing tasks
 
-- **Workflow reload**: a background watcher publishes complete valid candidates. Active attempts stay pinned to their authorized snapshot, and permission-expanding reloads require re-authorization before dispatch.
-- **Hooks**: `after_create`, `before_run`, `after_run`, and `before_remove` run under `symphony __worker-supervisor`; `timeout_ms` defaults to `60000`. `after_create`/`before_run` failures are fatal; `after_run`/`before_remove` failures are logged and ignored. Interrupted hooks are recorded and never replayed automatically.
-- **`codex.command`**: a pinned argv executable, not a shell command string.
-- **`$VAR` resolution**: dollar-variable environment resolution is not supported.
-- **Workspace cleanup**: only positively owned, reviewed `Done` worktrees whose contents still match the accepted revision and whose workers have stopped are removed. Unreviewed, dirty, human-owned, interrupted, or ambiguous worktrees and independent evidence are retained.
-- **Interaction modes (Phase 3)**: `auto`, `supervised`, `collaborate`, and `learn` share one scheduler, worktree model, cancellation path, budget, and verifier. Effective mode is `task > project > global > Auto`; a live task applies a mode change at its next safe checkpoint.
-- **Supervised approvals**: a pending approval binds to the exact `(request_id, journal revision)`. The worker pauses in `AwaitingHuman` before applying edits when `edit` is a configured consequential action; a replayed obsolete request cannot authorize an edit.
-- **Live session messaging**: `task message` works only when the active adapter supports it. The Codex App Server session does not, so the command is refused rather than faked.
-- **Operator blocks** persist across restarts (upstream keeps them in memory).
-- **No** web dashboard/HTTP status server, and no additional providers or trackers.
+| Command | Purpose |
+| --- | --- |
+| `symphony run "TEXT" \| --plan FILE [--id KEY] [--priority 1..4] [--mode MODE] [--provider ID] [--category NAME] [--label L]... [--dep REF]... [--review] [--no-split] [--json]` | Queue a task from text or a Markdown file. The title is the first line or first `# ` heading. A plan with two or more `## ` sections (outside code fences and HTML comments) becomes one subtask per section, in order, each depending on the previous; each gets the plan's preamble plus its section. With `--id KEY`, subtasks get `KEY-1`, `KEY-2`, ..., and replaying the same plan creates nothing new; replaying an edited plan is refused. `--no-split` forces one task. `--review` creates drafts. |
+| `symphony task add --title T [--id KEY] [--description D] [--priority 1..4] [--label L]... [--depends-on REF]... [--provider ID] [--category NAME] [--mode MODE] [--owner agent\|human] [--parent ID] [--workspace-key KEY] [--json]` | Create a task with full options. |
+| `symphony task start ID [--expected-revision N] [--json]` | Release a draft for dispatch. |
+| `symphony task edit ID [--title T] [--description D \| --description-file FILE] [--priority 1..4] [--label L]... [--provider ID] [--category NAME] [--expected-revision N] [--json]` | Edit an `Open` task that is not claimed, running, or in review. |
+| `symphony task priority ID 1..4 [--expected-revision N]` | Reprioritize an `Open` task. |
+| `symphony task list [--state Open\|Done\|Canceled]` | List tasks with eligibility and journal state. |
+| `symphony task show ID` | Show one task, including route, usage, pending requests, and change inventory. |
 
-## Adding an adapter
+### Controlling tasks
 
-Core stays independent of concrete adapters; `symphony-cli` composes them by static construction. Do not add placeholder integrations.
+| Command | Purpose |
+| --- | --- |
+| `symphony task cancel ID [--reason TEXT]` | Cancel safely. Needs the live service. |
+| `symphony task retry ID [--changes TEXT] [--add-turns N] [--add-seconds N] [--add-tokens N] [--expected-revision N]` | Retry a `Blocked`, `BudgetExhausted`, or `HumanReview` task, or clear a waiting task's route pin. `task resume` is an alias. Needs the live service. |
+| `symphony task verify ID` | Re-run verification on a `HumanReview` task without starting an agent. Needs the live service. |
+| `symphony task done ID [--expected-revision N]` | Accept a verified `HumanReview` task. Works offline. |
 
-**Tracker** — implement `symphony_core::tracker::Tracker` (`tracker_id`, `by_states`, `by_ids`, optional `local_tx_hook`) in `symphony-trackers`, returning normalized `Task`s. `by_states` must return complete results (empty is valid); success omitting an ID means missing, while an error says nothing about membership. Keep provider eligibility rules in the adapter, then register it where `symphony-cli` builds the tracker for `tracker.kind`. Required tests: model them on `crates/symphony-trackers/tests/local_tracker_contract.rs`, `crates/symphony-core/tests/unit_a_contract.rs`, and `unit_b_scheduling.rs`.
+### Modes and human interaction
 
-**Agent.** Implement `AgentFactory`, `Agent`, and `Session` in `symphony-agents`. Set the native permission configuration and declare its controls in `AgentFactory::native_security`. Discovery reports account, model, effort, and capability evidence. Session open revalidates the registered workspace and pinned authorization. Forward native permission and input requests to the worker as typed events.
+| Command | Purpose |
+| --- | --- |
+| `symphony mode show` | Show the global, project, and effective mode. |
+| `symphony mode set auto\|supervised\|collaborate\|learn [--global\|--project]` | Set a default mode. |
+| `symphony task mode ID MODE` | Change a task's mode. A running task applies it at its next safe checkpoint. |
+| `symphony task owner ID agent\|human` | Transfer edit ownership. |
+| `symphony task approve ID --request-id R --revision N [--note TEXT]` | Approve a pending request. |
+| `symphony task reject ID --request-id R --revision N [--reason TEXT]` | Reject a pending request. The task enters `Blocked`. |
+| `symphony task respond ID --request-id R --revision N --answer TEXT` | Answer an input request. |
+| `symphony task decompose ID --subtask "TITLE[:agent\|human[:KEY]]"...` | Split a task into linked subtasks, each with its own worktree. |
+| `symphony task message ID --text TEXT` | Send a message to a live session, when the adapter supports it. Codex does not. |
+| `symphony task learn hint ID` | Show the next hint in `learn` mode. |
+| `symphony task learn submit ID [--notes TEXT]` | Submit your attempt for review and verification. |
 
-Register the factory in `production_registry` in [adapters.rs](crates/symphony-cli/src/adapters.rs). Use the scripted [contract suite](crates/symphony-agents/tests/support/contract.rs) to exercise supported capabilities, including approval forwarding and teardown. Run `cargo test -p symphony-agents` for the four adapter contracts and `cargo test -p symphony-cli --test phase4_routing_exit_check` for routing. Live provider checks require separate authorization.
+The modes:
 
-On Darwin, the supervisor treats `EPERM` from a process-group check as unconfirmed. It requires `ESRCH` to confirm group absence. Restart fences a generation without a complete teardown receipt.
+- `auto`: the agent works without stopping. This is the default.
+- `supervised`: the agent plans in a read-only sandbox, then waits for your approval before it edits.
+- `collaborate`: tasks have an explicit `agent` or `human` owner and can be split into subtasks.
+- `learn`: the agent explains the code and gives hints. You write the change, and Symphony reviews and verifies it.
 
-## License
+The effective mode resolves as task, then project, then global, then `auto`.
 
-Apache License 2.0; see [`docs/upstream/LICENSE`](docs/upstream/LICENSE) and [`docs/upstream/NOTICE`](docs/upstream/NOTICE).
+### TUI keys
+
+| Key | Action |
+| --- | --- |
+| Up, Down | Select a task. |
+| Page Up, Page Down | Scroll the detail pane. |
+| `a` | Add a task. Tab switches fields, F2 saves, Esc closes. |
+| `1` to `4` | Set priority. |
+| `s` | Start the selected draft. |
+| `c` | Cancel the selected task. Confirm with `y`. |
+| `r` | Retry the selected task. |
+| `q`, Ctrl-C | Quit. The scheduler keeps running. |
+
+## Testing and verification
+
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+The test suite uses scripted provider executables, local HTTP fixtures, real disposable Git repositories, and deterministic clocks. It starts no live provider and contacts no Jira site.
+
+[fixtures/verify_cli_recipe.sh](fixtures/verify_cli_recipe.sh) checks the real binary end to end. It builds a disposable repository and workflow, runs `preflight`, `start`, `task add`, `task show`, `logs`, `task verify`, `task done`, and `stop` against a scripted Codex server, and checks that no processes leak.
+
+```bash
+cargo build --workspace && fixtures/verify_cli_recipe.sh   # prints RECIPE OK
+```
+
+Run the adapter contract suite with `cargo test -p symphony-agents`. Live provider runs need a real login and are run by hand. The [Features](#features) table shows which paths have been tested live.
+
+## License and attribution
+
+Symphony implements the behavior described by [openai/symphony](https://github.com/openai/symphony) at revision `be10a1b79df723d6d7612b5651c8522704dafb2e`, licensed under the Apache License 2.0.
+
+- Upstream specification: [SPEC.md](SPEC.md), archived as [docs/UPSTREAM-SPEC.md](docs/UPSTREAM-SPEC.md).
+- Upstream Elixir README: [docs/upstream/README-ELIXIR.md](docs/upstream/README-ELIXIR.md).
+- Rust design and deviations from upstream: [docs/SPEC.md](docs/SPEC.md).
+- License: [docs/upstream/LICENSE](docs/upstream/LICENSE). Notice: [docs/upstream/NOTICE](docs/upstream/NOTICE).
