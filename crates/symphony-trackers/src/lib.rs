@@ -12,7 +12,8 @@ pub use jira::{
     JIRA_TRACKER_ID, JiraTracker, JiraTrackerConfig, SleepFn, compute_jira_dispatchability,
 };
 pub use local::{
-    CreateTaskInput, CreateTaskOutcome, LOCAL_TRACKER_ID, LocalTracker, LocalTrackerHook,
+    CreateTaskInput, CreateTaskOutcome, DRAFT_INELIGIBLE_REASON, EditTaskInput, LOCAL_TRACKER_ID,
+    LocalTracker, LocalTrackerHook, SETUP_PENDING_INELIGIBLE_REASON, TaskInteractionOptions,
     compute_local_dispatchability,
 };
 pub use symphony_core::domain::{Issue, IssueBlocker, TaskId, TrackerId};

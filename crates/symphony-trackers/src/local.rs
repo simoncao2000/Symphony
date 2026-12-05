@@ -6,14 +6,90 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use symphony_core::{
-    BoxFuture, DbError, DependencyRef, Dispatchability, LocalTrackerTxHook, ProjectDb, ProviderId,
-    Task, TaskCategory, TaskId, Tracker, TrackerError, TrackerId, TrackerState,
+    BoxFuture, DbError, DependencyRef, Dispatchability, ExecutionMode, LocalTrackerTxHook,
+    ProjectDb, ProviderId, Task, TaskCategory, TaskId, TaskOwner, Tracker, TrackerError, TrackerId,
+    TrackerState,
 };
 use uuid::Uuid;
 
 pub const LOCAL_TRACKER_ID: &str = "local";
+/// Adapter-owned ineligibility reason for tasks awaiting review before dispatch.
+pub const DRAFT_INELIGIBLE_REASON: &str = "draft: awaiting review";
+/// Adapter-owned ineligibility reason for tasks awaiting interaction setup completion.
+pub const SETUP_PENDING_INELIGIBLE_REASON: &str =
+    "setup pending: awaiting interaction initialization";
 const LOCAL_TRACKER_SCHEMA_COMPONENT: &str = "local_tracker";
-const LOCAL_TRACKER_SCHEMA_VERSION: i64 = 2;
+const LOCAL_TRACKER_SCHEMA_VERSION: i64 = 3;
+
+/// Interaction setup options captured at task creation for idempotent keyed replays
+/// and setup-hold recovery.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskInteractionOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ExecutionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<TaskOwner>,
+    /// Canonical resolved parent task ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_task_id: Option<TaskId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_key: Option<String>,
+}
+
+impl TaskInteractionOptions {
+    pub fn is_empty(&self) -> bool {
+        self.mode.is_none()
+            && self.owner.is_none()
+            && self.parent_task_id.is_none()
+            && self.workspace_key.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DraftState {
+    #[default]
+    None,
+    Draft,
+    Started,
+}
+
+impl DraftState {
+    fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    fn originated_as_draft(self) -> bool {
+        matches!(self, Self::Draft | Self::Started)
+    }
+}
+
+/// Tracker-owned control state persisted in `local_tasks.control_json` rather than
+/// `labels_json`, keeping user labels opaque and preserving creation-time options for replays.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct LocalTaskControl {
+    #[serde(default, skip_serializing_if = "DraftState::is_none")]
+    draft_state: DraftState,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    setup_pending: bool,
+    #[serde(default, skip_serializing_if = "TaskInteractionOptions::is_empty")]
+    interaction: TaskInteractionOptions,
+}
+
+fn parse_control_json(raw: Option<&str>) -> Result<LocalTaskControl, TrackerError> {
+    match raw {
+        Some(text) if !text.trim().is_empty() => {
+            serde_json::from_str(text).map_err(|e| TrackerError::Db(e.to_string()))
+        }
+        _ => Ok(LocalTaskControl::default()),
+    }
+}
+
+/// Serializes explicit `control_json` (including `"{}"` when empty) so V3 rows are always
+/// distinguishable from pre-V3 rows where `control_json` is `NULL`.
+fn encode_control_json(control: &LocalTaskControl) -> Result<String, TrackerError> {
+    serde_json::to_string(control).map_err(|e| TrackerError::Db(e.to_string()))
+}
 
 /// Input payload for creating a task in `LocalTracker`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +119,34 @@ pub struct CreateTaskOutcome {
     pub task: Task,
     /// `true` when an identical replay of an existing `idempotency_key` returned the original task.
     pub replayed: bool,
+    /// `true` when the stored task currently holds a setup-pending hold awaiting interaction setup.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub setup_pending: bool,
+    /// Persisted creation-time interaction options for completing setup with the original settings.
+    #[serde(default, skip_serializing_if = "TaskInteractionOptions::is_empty")]
+    pub interaction: TaskInteractionOptions,
+}
+
+/// Partial update payload for editing an `Open`, unclaimed local task (`symphony task edit`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditTaskInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Priority 1 (highest) through 4 (lowest).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<u8>,
+    /// Replaces user-supplied labels while preserving internal tracker labels (e.g. draft state).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<TaskCategory>,
+    /// Optional optimistic concurrency revision check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
 }
 
 /// SQLite-backed Phase 1 local tracker adapter sharing `ProjectDb` with the runtime journal
@@ -68,7 +172,11 @@ impl LocalTracker {
                     tx.execute_batch(LOCAL_TRACKER_SCHEMA_V1)?;
                 }
                 if current < 2 {
-                    tx.execute_batch(LOCAL_TRACKER_SCHEMA_V2)?;
+                    add_column_if_missing(tx, "local_tasks", "provider", "TEXT")?;
+                    add_column_if_missing(tx, "local_tasks", "category", "TEXT")?;
+                }
+                if current < 3 {
+                    add_column_if_missing(tx, "local_tasks", "control_json", "TEXT")?;
                 }
                 Ok(())
             },
@@ -97,9 +205,53 @@ impl LocalTracker {
         &self,
         input: CreateTaskInput,
     ) -> Result<CreateTaskOutcome, TrackerError> {
+        self.add_task_with_draft(input, false).await
+    }
+
+    /// Creates a new task (optionally held as a draft awaiting review) or replays an identical keyed add.
+    pub async fn add_task_with_draft(
+        &self,
+        input: CreateTaskInput,
+        draft: bool,
+    ) -> Result<CreateTaskOutcome, TrackerError> {
+        self.add_task_with_holds(input, draft, false).await
+    }
+
+    /// Creates a new task with optional draft and setup-pending holds, or replays an identical keyed add.
+    ///
+    /// When `hold_for_setup` is `true`, a newly created task records a setup-pending hold in
+    /// `local_tasks.control_json` so neither polling nor in-transaction claim preconditions will
+    /// dispatch it until setup commits and releases the hold.
+    pub async fn add_task_with_holds(
+        &self,
+        input: CreateTaskInput,
+        draft: bool,
+        hold_for_setup: bool,
+    ) -> Result<CreateTaskOutcome, TrackerError> {
+        self.add_task_with_options(
+            input,
+            draft,
+            hold_for_setup,
+            TaskInteractionOptions::default(),
+        )
+        .await
+    }
+
+    /// Creates a new task with optional draft/setup holds and persisted creation-time interaction
+    /// options, or replays an identical keyed add (returning `IdempotencyConflict` if any field
+    /// or interaction option differs).
+    pub async fn add_task_with_options(
+        &self,
+        input: CreateTaskInput,
+        draft: bool,
+        hold_for_setup: bool,
+        interaction: TaskInteractionOptions,
+    ) -> Result<CreateTaskOutcome, TrackerError> {
         let tracker_id = self.tracker_id.clone();
         self.db
-            .interact(move |conn| add_task_conn(conn, &tracker_id, input))
+            .interact(move |conn| {
+                add_task_conn(conn, &tracker_id, input, draft, hold_for_setup, interaction)
+            })
             .await
             .map_err(flatten_err)
     }
@@ -109,9 +261,127 @@ impl LocalTracker {
         &self,
         input: CreateTaskInput,
     ) -> Result<CreateTaskOutcome, TrackerError> {
+        self.add_task_with_draft_blocking(input, false)
+    }
+
+    /// Synchronous variant of `add_task_with_draft` for offline CLI mutations.
+    pub fn add_task_with_draft_blocking(
+        &self,
+        input: CreateTaskInput,
+        draft: bool,
+    ) -> Result<CreateTaskOutcome, TrackerError> {
+        self.add_task_with_holds_blocking(input, draft, false)
+    }
+
+    /// Synchronous variant of `add_task_with_holds` for offline CLI mutations.
+    pub fn add_task_with_holds_blocking(
+        &self,
+        input: CreateTaskInput,
+        draft: bool,
+        hold_for_setup: bool,
+    ) -> Result<CreateTaskOutcome, TrackerError> {
+        self.add_task_with_options_blocking(
+            input,
+            draft,
+            hold_for_setup,
+            TaskInteractionOptions::default(),
+        )
+    }
+
+    /// Synchronous variant of `add_task_with_options` for offline CLI mutations.
+    pub fn add_task_with_options_blocking(
+        &self,
+        input: CreateTaskInput,
+        draft: bool,
+        hold_for_setup: bool,
+        interaction: TaskInteractionOptions,
+    ) -> Result<CreateTaskOutcome, TrackerError> {
         let tracker_id = self.tracker_id.clone();
         self.db
-            .interact_blocking(move |conn| add_task_conn(conn, &tracker_id, input))
+            .interact_blocking(move |conn| {
+                add_task_conn(conn, &tracker_id, input, draft, hold_for_setup, interaction)
+            })
+            .map_err(flatten_err)
+    }
+
+    /// Atomically removes the setup-pending hold from a task once interaction setup completes,
+    /// preserving any user labels, persisted interaction options, and independent draft hold.
+    /// Idempotent if the setup hold was already released.
+    pub async fn release_setup_hold(&self, task_id: &TaskId) -> Result<Task, TrackerError> {
+        let tracker_id = self.tracker_id.clone();
+        let task_id = task_id.clone();
+        self.db
+            .interact(move |conn| release_setup_hold_conn(conn, &tracker_id, &task_id))
+            .await
+            .map_err(flatten_err)
+    }
+
+    /// Synchronous variant of `release_setup_hold` for offline CLI mutations.
+    pub fn release_setup_hold_blocking(&self, task_id: &TaskId) -> Result<Task, TrackerError> {
+        let tracker_id = self.tracker_id.clone();
+        let task_id = task_id.clone();
+        self.db
+            .interact_blocking(move |conn| release_setup_hold_conn(conn, &tracker_id, &task_id))
+            .map_err(flatten_err)
+    }
+
+    /// Releases a draft task for dispatch. Idempotent if the draft was already started;
+    /// refuses non-draft and terminal tasks.
+    pub async fn start_draft_task(
+        &self,
+        task_ref: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<Task, TrackerError> {
+        let tracker_id = self.tracker_id.clone();
+        let task_ref = task_ref.to_owned();
+        self.db
+            .interact(move |conn| {
+                start_draft_task_conn(conn, &tracker_id, &task_ref, expected_revision)
+            })
+            .await
+            .map_err(flatten_err)
+    }
+
+    /// Synchronous variant of `start_draft_task` for offline CLI mutations.
+    pub fn start_draft_task_blocking(
+        &self,
+        task_ref: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<Task, TrackerError> {
+        let tracker_id = self.tracker_id.clone();
+        let task_ref = task_ref.to_owned();
+        self.db
+            .interact_blocking(move |conn| {
+                start_draft_task_conn(conn, &tracker_id, &task_ref, expected_revision)
+            })
+            .map_err(flatten_err)
+    }
+
+    /// Edits fields of an `Open` task that is not currently claimed or running, honoring
+    /// optional `expected_revision` optimistic concurrency checks.
+    pub async fn edit_task(
+        &self,
+        task_ref: &str,
+        input: EditTaskInput,
+    ) -> Result<Task, TrackerError> {
+        let tracker_id = self.tracker_id.clone();
+        let task_ref = task_ref.to_owned();
+        self.db
+            .interact(move |conn| edit_task_conn(conn, &tracker_id, &task_ref, input))
+            .await
+            .map_err(flatten_err)
+    }
+
+    /// Synchronous variant of `edit_task` for offline CLI mutations.
+    pub fn edit_task_blocking(
+        &self,
+        task_ref: &str,
+        input: EditTaskInput,
+    ) -> Result<Task, TrackerError> {
+        let tracker_id = self.tracker_id.clone();
+        let task_ref = task_ref.to_owned();
+        self.db
+            .interact_blocking(move |conn| edit_task_conn(conn, &tracker_id, &task_ref, input))
             .map_err(flatten_err)
     }
 
@@ -466,6 +736,15 @@ impl LocalTrackerTxHook for LocalTrackerHook {
     ) -> Result<u64, TrackerError> {
         mark_done_tx(tx, task_id, expected_revision, now).map_err(flatten_err)
     }
+
+    fn release_setup_hold_in_tx(
+        &self,
+        tx: &Transaction<'_>,
+        task_id: &TaskId,
+        now: DateTime<Utc>,
+    ) -> Result<bool, TrackerError> {
+        release_setup_hold_tx(tx, task_id, now).map_err(flatten_err)
+    }
 }
 
 /// Computes adapter-authoritative dispatchability for a local task.
@@ -477,6 +756,15 @@ pub fn compute_local_dispatchability(
     state: TrackerState,
     dependencies: &[DependencyRef],
 ) -> Dispatchability {
+    compute_local_dispatchability_with_holds(state, dependencies, false, false)
+}
+
+fn compute_local_dispatchability_with_holds(
+    state: TrackerState,
+    dependencies: &[DependencyRef],
+    is_draft: bool,
+    is_setup_pending: bool,
+) -> Dispatchability {
     match state {
         TrackerState::Done => Dispatchability::Ineligible {
             reason: "task is already Done".to_owned(),
@@ -485,6 +773,16 @@ pub fn compute_local_dispatchability(
             reason: "task is Canceled".to_owned(),
         },
         TrackerState::Open => {
+            if is_setup_pending {
+                return Dispatchability::Ineligible {
+                    reason: SETUP_PENDING_INELIGIBLE_REASON.to_owned(),
+                };
+            }
+            if is_draft {
+                return Dispatchability::Ineligible {
+                    reason: DRAFT_INELIGIBLE_REASON.to_owned(),
+                };
+            }
             let canceled: Vec<String> = dependencies
                 .iter()
                 .filter(|d| d.state == TrackerState::Canceled)
@@ -559,7 +857,7 @@ fn validate_priority(priority: Option<u8>) -> Result<(), TrackerError> {
     Ok(())
 }
 
-fn normalize_labels(labels: Vec<String>) -> Result<Vec<String>, TrackerError> {
+fn normalize_user_labels(labels: Vec<String>) -> Result<Vec<String>, TrackerError> {
     let mut set = BTreeSet::new();
     for raw in labels {
         let trimmed = raw.trim();
@@ -593,6 +891,9 @@ fn add_task_conn(
     conn: &mut Connection,
     tracker_id: &TrackerId,
     input: CreateTaskInput,
+    draft: bool,
+    hold_for_setup: bool,
+    interaction: TaskInteractionOptions,
 ) -> Result<CreateTaskOutcome, InternalError> {
     let title = input.title.trim().to_owned();
     if title.is_empty() {
@@ -602,11 +903,10 @@ fn add_task_conn(
         .into());
     }
     validate_priority(input.priority)?;
-    let labels = normalize_labels(input.labels)?;
-    let description = input
-        .description
-        .map(|d| d.trim().to_owned())
-        .filter(|d| !d.is_empty());
+    let user_labels = normalize_user_labels(input.labels)?;
+    let requested_labels_set: BTreeSet<String> = user_labels.iter().cloned().collect();
+    // Preserve verbatim text (newlines, indentation, trailing newline) for non-blank descriptions.
+    let description = input.description.filter(|d| !d.trim().is_empty());
     let idempotency_key = match input.idempotency_key {
         Some(raw) => Some(validate_idempotency_key(&raw)?),
         None => None,
@@ -624,13 +924,13 @@ fn add_task_conn(
         resolved_deps.insert(dep_id.as_str().to_owned());
     }
 
-    // Handle caller-supplied idempotency key (`add --id KEY`).
+    // Handle caller-supplied idempotency key (`add --id KEY` / `run --id KEY`).
     if let Some(ref key) = idempotency_key
-        && let Some(existing_id) = tx
+        && let Some((existing_id, existing_control_json)) = tx
             .query_row(
-                "SELECT id FROM local_tasks WHERE idempotency_key = ?1",
+                "SELECT id, control_json FROM local_tasks WHERE idempotency_key = ?1",
                 params![key],
-                |row| row.get::<_, String>(0),
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
             )
             .optional()?
     {
@@ -642,21 +942,31 @@ fn add_task_conn(
             .iter()
             .map(|d| d.id.as_str().to_owned())
             .collect();
-        let mut existing_labels = existing_task.labels.clone();
-        existing_labels.sort();
+        let existing_labels_set: BTreeSet<String> = existing_task.labels.iter().cloned().collect();
+        // `control_json` is NULL only on pre-V3 rows whose original interaction options were not
+        // persisted; skip the interaction-option comparison for those legacy rows while keeping
+        // full mismatch checks on all V3 rows (which always store explicit `control_json`).
+        let has_recorded_control = existing_control_json
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty());
+        let existing_control = parse_control_json(existing_control_json.as_deref())?;
 
         if existing_task.title == title
             && existing_task.description == description
             && existing_task.priority == input.priority
-            && existing_labels == labels
+            && existing_labels_set == requested_labels_set
+            && existing_control.draft_state.originated_as_draft() == draft
             && existing_task.provider == input.provider
             && existing_task.category == input.category
             && existing_dep_ids == resolved_deps
+            && (!has_recorded_control || existing_control.interaction == interaction)
         {
             tx.commit()?;
             return Ok(CreateTaskOutcome {
                 task: existing_task,
                 replayed: true,
+                setup_pending: existing_control.setup_pending,
+                interaction: existing_control.interaction,
             });
         }
         return Err(TrackerError::IdempotencyConflict { key: key.clone() }.into());
@@ -682,13 +992,23 @@ fn add_task_conn(
     let created_at = input.created_at.unwrap_or_else(Utc::now);
     let created_str = created_at.to_rfc3339();
     let labels_json =
-        serde_json::to_string(&labels).map_err(|e| TrackerError::Db(e.to_string()))?;
+        serde_json::to_string(&user_labels).map_err(|e| TrackerError::Db(e.to_string()))?;
+    let control = LocalTaskControl {
+        draft_state: if draft {
+            DraftState::Draft
+        } else {
+            DraftState::None
+        },
+        setup_pending: hold_for_setup,
+        interaction,
+    };
+    let control_json = encode_control_json(&control)?;
 
     tx.execute(
         "INSERT INTO local_tasks (
             id, identifier, idempotency_key, title, description, state, revision,
-            priority, labels_json, provider, category, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, 'Open', 1, ?6, ?7, ?8, ?9, ?10, ?10)",
+            priority, labels_json, provider, category, control_json, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, 'Open', 1, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
         params![
             task_id_str,
             identifier,
@@ -699,6 +1019,7 @@ fn add_task_conn(
             labels_json,
             input.provider.as_ref().map(ProviderId::as_str),
             input.category.as_ref().map(TaskCategory::as_str),
+            control_json,
             created_str,
         ],
     )?;
@@ -716,7 +1037,65 @@ fn add_task_conn(
     Ok(CreateTaskOutcome {
         task,
         replayed: false,
+        setup_pending: control.setup_pending,
+        interaction: control.interaction,
     })
+}
+
+/// Atomically clears `control.setup_pending` in `local_tasks.control_json` inside an active
+/// SQLite transaction. Preserves `draft_state`, persisted `interaction` options, and all labels.
+///
+/// Returns `Ok(true)` when the task was `Open` with `setup_pending` set and was updated in `tx`,
+/// or `Ok(false)` when no pending hold remained (or the task is no longer `Open`).
+fn release_setup_hold_tx(
+    tx: &Transaction<'_>,
+    task_id: &TaskId,
+    now: DateTime<Utc>,
+) -> Result<bool, InternalError> {
+    let row: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT state, control_json FROM local_tasks WHERE id = ?1",
+            params![task_id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((state_s, control_json)) = row else {
+        return Err(TrackerError::NotFound {
+            task_id: task_id.as_str().to_owned(),
+        }
+        .into());
+    };
+    let state = TrackerState::from_str(&state_s)?;
+    let mut control = parse_control_json(control_json.as_deref())?;
+    if state != TrackerState::Open || !control.setup_pending {
+        return Ok(false);
+    }
+    control.setup_pending = false;
+    let updated_control_json = encode_control_json(&control)?;
+    tx.execute(
+        "UPDATE local_tasks
+         SET control_json = ?2, revision = revision + 1, updated_at = ?3
+         WHERE id = ?1",
+        params![task_id.as_str(), updated_control_json, now.to_rfc3339()],
+    )?;
+    Ok(true)
+}
+
+/// Standalone transaction wrapper around `release_setup_hold_tx`.
+fn release_setup_hold_conn(
+    conn: &mut Connection,
+    tracker_id: &TrackerId,
+    task_id: &TaskId,
+) -> Result<Task, InternalError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    release_setup_hold_tx(&tx, task_id, Utc::now())?;
+    let task = load_task_by_id(&tx, tracker_id, task_id.as_str())?.ok_or_else(|| {
+        TrackerError::NotFound {
+            task_id: task_id.as_str().to_owned(),
+        }
+    })?;
+    tx.commit()?;
+    Ok(task)
 }
 
 fn add_dependency_conn(
@@ -868,6 +1247,383 @@ fn set_priority_conn(
             task_id.as_str(),
             priority.map(i64::from),
             Utc::now().to_rfc3339()
+        ],
+    )?;
+
+    let task = load_task_by_id(&tx, tracker_id, task_id.as_str())?.ok_or_else(|| {
+        TrackerError::NotFound {
+            task_id: task_id.as_str().to_owned(),
+        }
+    })?;
+    tx.commit()?;
+    Ok(task)
+}
+
+/// Releases an `Open` draft task so the scheduler may dispatch it.
+///
+/// State invariant:
+/// - Draft tasks record `DraftState::Draft` in `local_tasks.control_json`.
+/// - Starting a draft atomically transitions `Draft` -> `Started` (preserving persisted
+///   interaction options) and bumps `revision`.
+/// - Repeating `start` on an already-started `Open` draft is an idempotent no-op.
+/// - Tasks awaiting interaction setup, non-draft `Open` tasks, and terminal tasks are refused.
+fn start_draft_task_conn(
+    conn: &mut Connection,
+    tracker_id: &TrackerId,
+    task_ref: &str,
+    expected_revision: Option<u64>,
+) -> Result<Task, InternalError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task_id = resolve_task_id_tx(&tx, task_ref)?;
+
+    let (state_s, rev, control_json): (String, i64, Option<String>) = tx.query_row(
+        "SELECT state, revision, control_json FROM local_tasks WHERE id = ?1",
+        params![task_id.as_str()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let state = TrackerState::from_str(&state_s)?;
+    if state != TrackerState::Open {
+        return Err(TrackerError::InvalidTransition {
+            task_id: task_id.as_str().to_owned(),
+            from: state.to_string(),
+            to: "Open".to_owned(),
+            reason: "cannot start a terminal task".to_owned(),
+        }
+        .into());
+    }
+    if let Some(exp) = expected_revision
+        && rev as u64 != exp
+    {
+        return Err(TrackerError::StaleRevision {
+            task_id: task_id.as_str().to_owned(),
+            expected: exp,
+            actual: rev as u64,
+        }
+        .into());
+    }
+
+    let mut control = parse_control_json(control_json.as_deref())?;
+    if control.setup_pending {
+        return Err(TrackerError::InvalidTransition {
+            task_id: task_id.as_str().to_owned(),
+            from: "Open".to_owned(),
+            to: "Open".to_owned(),
+            reason: "cannot start task while interaction setup is pending".to_owned(),
+        }
+        .into());
+    }
+
+    match control.draft_state {
+        DraftState::Started => {
+            let task = load_task_by_id(&tx, tracker_id, task_id.as_str())?.ok_or_else(|| {
+                TrackerError::NotFound {
+                    task_id: task_id.as_str().to_owned(),
+                }
+            })?;
+            tx.commit()?;
+            return Ok(task);
+        }
+        DraftState::None => {
+            return Err(TrackerError::InvalidTransition {
+                task_id: task_id.as_str().to_owned(),
+                from: "Open".to_owned(),
+                to: "Open".to_owned(),
+                reason: "task is not a draft".to_owned(),
+            }
+            .into());
+        }
+        DraftState::Draft => {
+            control.draft_state = DraftState::Started;
+        }
+    }
+
+    let updated_control_json = encode_control_json(&control)?;
+
+    tx.execute(
+        "UPDATE local_tasks
+         SET control_json = ?2, revision = revision + 1, updated_at = ?3
+         WHERE id = ?1",
+        params![
+            task_id.as_str(),
+            updated_control_json,
+            Utc::now().to_rfc3339()
+        ],
+    )?;
+
+    let task = load_task_by_id(&tx, tracker_id, task_id.as_str())?.ok_or_else(|| {
+        TrackerError::NotFound {
+            task_id: task_id.as_str().to_owned(),
+        }
+    })?;
+    tx.commit()?;
+    Ok(task)
+}
+
+struct JournalEditGuard {
+    state: String,
+    claimed_generation: Option<i64>,
+    verified_content_digest: Option<String>,
+    pinned_route_json: Option<String>,
+}
+
+/// Checks journal claim/running/review/route-pin state inside the active SQLite write transaction
+/// when the shared `journal_tasks` table is present, preventing TOCTOU races with scheduler claims,
+/// blocking silent task edits once a task enters `HumanReview` or holds a verification record,
+/// and blocking routing-field edits while a route pin is active.
+fn query_journal_edit_guard(
+    tx: &Transaction<'_>,
+    tracker_id: &TrackerId,
+    task_id: &TaskId,
+) -> Result<Option<JournalEditGuard>, rusqlite::Error> {
+    let mut stmt = tx.prepare("PRAGMA table_info(journal_tasks)")?;
+    let mut rows = stmt.query([])?;
+    let mut has_journal_table = false;
+    let mut has_pinned_route = false;
+    while let Some(row) = rows.next()? {
+        has_journal_table = true;
+        let name: String = row.get(1)?;
+        if name == "pinned_route_json" {
+            has_pinned_route = true;
+        }
+    }
+    drop(rows);
+    drop(stmt);
+    if !has_journal_table {
+        return Ok(None);
+    }
+    if has_pinned_route {
+        tx.query_row(
+            "SELECT state, claimed_generation, verified_content_digest, pinned_route_json
+             FROM journal_tasks
+             WHERE tracker_id = ?1 AND task_id = ?2",
+            params![tracker_id.as_str(), task_id.as_str()],
+            |row| {
+                Ok(JournalEditGuard {
+                    state: row.get(0)?,
+                    claimed_generation: row.get(1)?,
+                    verified_content_digest: row.get(2)?,
+                    pinned_route_json: row.get(3)?,
+                })
+            },
+        )
+        .optional()
+    } else {
+        tx.query_row(
+            "SELECT state, claimed_generation, verified_content_digest
+             FROM journal_tasks
+             WHERE tracker_id = ?1 AND task_id = ?2",
+            params![tracker_id.as_str(), task_id.as_str()],
+            |row| {
+                Ok(JournalEditGuard {
+                    state: row.get(0)?,
+                    claimed_generation: row.get(1)?,
+                    verified_content_digest: row.get(2)?,
+                    pinned_route_json: None,
+                })
+            },
+        )
+        .optional()
+    }
+}
+
+/// Edits an `Open` task that is not currently claimed or running, leaving tracker control
+/// state (`control_json`) intact and refusing routing-field changes while a route pin is active.
+fn edit_task_conn(
+    conn: &mut Connection,
+    tracker_id: &TrackerId,
+    task_ref: &str,
+    input: EditTaskInput,
+) -> Result<Task, InternalError> {
+    if input.title.is_none()
+        && input.description.is_none()
+        && input.priority.is_none()
+        && input.labels.is_none()
+        && input.provider.is_none()
+        && input.category.is_none()
+    {
+        return Err(TrackerError::InvalidInput {
+            reason: "at least one field must be specified to edit a task".to_owned(),
+        }
+        .into());
+    }
+    let validated_title = match input.title {
+        Some(raw) => {
+            let trimmed = raw.trim().to_owned();
+            if trimmed.is_empty() {
+                return Err(TrackerError::InvalidInput {
+                    reason: "task title must not be empty".to_owned(),
+                }
+                .into());
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+    validate_priority(input.priority)?;
+    let validated_user_labels = match input.labels {
+        Some(raw_labels) => Some(normalize_user_labels(raw_labels)?),
+        None => None,
+    };
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let task_id = resolve_task_id_tx(&tx, task_ref)?;
+
+    struct ExistingTaskRow {
+        identifier: String,
+        state_s: String,
+        rev: i64,
+        title: String,
+        description: Option<String>,
+        priority: Option<i64>,
+        labels_json: String,
+        provider: Option<String>,
+        category: Option<String>,
+    }
+
+    let cur = tx.query_row(
+        "SELECT identifier, state, revision, title, description, priority, labels_json, provider, category
+         FROM local_tasks
+         WHERE id = ?1",
+        params![task_id.as_str()],
+        |row| {
+            Ok(ExistingTaskRow {
+                identifier: row.get(0)?,
+                state_s: row.get(1)?,
+                rev: row.get(2)?,
+                title: row.get(3)?,
+                description: row.get(4)?,
+                priority: row.get(5)?,
+                labels_json: row.get(6)?,
+                provider: row.get(7)?,
+                category: row.get(8)?,
+            })
+        },
+    )?;
+
+    let state = TrackerState::from_str(&cur.state_s)?;
+    if state != TrackerState::Open {
+        return Err(TrackerError::InvalidTransition {
+            task_id: task_id.as_str().to_owned(),
+            from: state.to_string(),
+            to: state.to_string(),
+            reason: "cannot edit a terminal task".to_owned(),
+        }
+        .into());
+    }
+
+    if let Some(guard) = query_journal_edit_guard(&tx, tracker_id, &task_id)? {
+        // Note: `RetryWait` retains `claimed_generation` as its retry reservation token
+        // after the previous generation closed; it is not an actively running claim.
+        let claimed_or_running = matches!(
+            guard.state.as_str(),
+            "Preparing"
+                | "Running"
+                | "Verifying"
+                | "Canceling"
+                | "Recovering"
+                | "Done"
+                | "Canceled"
+        ) || (guard.state != "RetryWait"
+            && guard.claimed_generation.is_some());
+        if claimed_or_running {
+            return Err(TrackerError::InvalidTransition {
+                task_id: task_id.as_str().to_owned(),
+                from: guard.state.clone(),
+                to: "Open".to_owned(),
+                reason: format!(
+                    "cannot edit task while it is currently claimed or running (journal state: {})",
+                    guard.state
+                ),
+            }
+            .into());
+        }
+        if guard.state == "HumanReview" || guard.verified_content_digest.is_some() {
+            return Err(TrackerError::InvalidTransition {
+                task_id: task_id.as_str().to_owned(),
+                from: guard.state.clone(),
+                to: "Open".to_owned(),
+                reason: format!(
+                    "cannot edit task while in `{}` or holding a verification record; use `symphony task retry {} --changes <TEXT>` to request changes",
+                    guard.state, cur.identifier
+                ),
+            }
+            .into());
+        }
+        let edits_routing = input.provider.is_some() || input.category.is_some();
+        if edits_routing
+            && guard
+                .pinned_route_json
+                .as_deref()
+                .is_some_and(|raw| !raw.trim().is_empty())
+        {
+            return Err(TrackerError::InvalidTransition {
+                task_id: task_id.as_str().to_owned(),
+                from: guard.state.clone(),
+                to: "Open".to_owned(),
+                reason: format!(
+                    "cannot edit routing fields (`--provider`/`--category`) while task has a pinned route (journal state: {}); clear the route pin first with `symphony task retry {}` (or `symphony task resume {}`)",
+                    guard.state, cur.identifier, cur.identifier
+                ),
+            }
+            .into());
+        }
+    }
+
+    if let Some(exp) = input.expected_revision
+        && cur.rev as u64 != exp
+    {
+        return Err(TrackerError::StaleRevision {
+            task_id: task_id.as_str().to_owned(),
+            expected: exp,
+            actual: cur.rev as u64,
+        }
+        .into());
+    }
+
+    let next_title = validated_title.unwrap_or(cur.title);
+    let next_description = match input.description {
+        Some(raw) => Some(raw).filter(|d| !d.trim().is_empty()),
+        None => cur.description,
+    };
+    let next_priority = match input.priority {
+        Some(p) => Some(i64::from(p)),
+        None => cur.priority,
+    };
+    let next_labels_json = match validated_user_labels {
+        Some(user_labels) => {
+            serde_json::to_string(&user_labels).map_err(|e| TrackerError::Db(e.to_string()))?
+        }
+        None => cur.labels_json,
+    };
+    let next_provider = match input.provider {
+        Some(p) => Some(p.as_str().to_owned()),
+        None => cur.provider,
+    };
+    let next_category = match input.category {
+        Some(c) => Some(c.as_str().to_owned()),
+        None => cur.category,
+    };
+
+    tx.execute(
+        "UPDATE local_tasks
+         SET title = ?2,
+             description = ?3,
+             priority = ?4,
+             labels_json = ?5,
+             provider = ?6,
+             category = ?7,
+             revision = revision + 1,
+             updated_at = ?8
+         WHERE id = ?1",
+        params![
+            task_id.as_str(),
+            next_title,
+            next_description,
+            next_priority,
+            next_labels_json,
+            next_provider,
+            next_category,
+            Utc::now().to_rfc3339(),
         ],
     )?;
 
@@ -1048,16 +1804,26 @@ fn list_by_ids_conn(
     Ok(tasks)
 }
 
-fn local_tasks_has_routing_columns(conn: &Connection) -> bool {
-    conn.query_row(
-        "SELECT version FROM schema_versions WHERE component = ?1",
-        params![LOCAL_TRACKER_SCHEMA_COMPONENT],
-        |row| row.get::<_, i64>(0),
-    )
-    .optional()
-    .ok()
-    .flatten()
-    .is_some_and(|v| v >= 2)
+fn local_tasks_columns(conn: &Connection) -> (bool, bool) {
+    let Ok(mut stmt) = conn.prepare("PRAGMA table_info(local_tasks)") else {
+        return (false, false);
+    };
+    let mut has_provider = false;
+    let mut has_category = false;
+    let mut has_control = false;
+    if let Ok(mut rows) = stmt.query([]) {
+        while let Ok(Some(row)) = rows.next() {
+            if let Ok(name) = row.get::<_, String>(1) {
+                match name.as_str() {
+                    "provider" => has_provider = true,
+                    "category" => has_category = true,
+                    "control_json" => has_control = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    (has_provider && has_category, has_control)
 }
 
 fn load_task_by_id(
@@ -1065,58 +1831,52 @@ fn load_task_by_id(
     tracker_id: &TrackerId,
     task_id: &str,
 ) -> Result<Option<Task>, InternalError> {
-    let has_routing = local_tasks_has_routing_columns(conn);
-    let row = if has_routing {
-        conn.query_row(
+    let (has_routing, has_control) = local_tasks_columns(conn);
+    let sql = match (has_routing, has_control) {
+        (true, true) => {
             "SELECT id, identifier, title, description, state, revision, priority,
-                    labels_json, created_at, updated_at, provider, category
+                    labels_json, created_at, updated_at, provider, category, control_json
              FROM local_tasks
-             WHERE id = ?1",
-            params![task_id],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, Option<i64>>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, String>(8)?,
-                    r.get::<_, String>(9)?,
-                    r.get::<_, Option<String>>(10)?,
-                    r.get::<_, Option<String>>(11)?,
-                ))
-            },
-        )
-        .optional()?
-    } else {
-        conn.query_row(
+             WHERE id = ?1"
+        }
+        (true, false) => {
             "SELECT id, identifier, title, description, state, revision, priority,
-                    labels_json, created_at, updated_at
+                    labels_json, created_at, updated_at, provider, category, NULL
              FROM local_tasks
-             WHERE id = ?1",
-            params![task_id],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, Option<i64>>(6)?,
-                    r.get::<_, String>(7)?,
-                    r.get::<_, String>(8)?,
-                    r.get::<_, String>(9)?,
-                    None,
-                    None,
-                ))
-            },
-        )
-        .optional()?
+             WHERE id = ?1"
+        }
+        (false, true) => {
+            "SELECT id, identifier, title, description, state, revision, priority,
+                    labels_json, created_at, updated_at, NULL, NULL, control_json
+             FROM local_tasks
+             WHERE id = ?1"
+        }
+        (false, false) => {
+            "SELECT id, identifier, title, description, state, revision, priority,
+                    labels_json, created_at, updated_at, NULL, NULL, NULL
+             FROM local_tasks
+             WHERE id = ?1"
+        }
     };
+    let row = conn
+        .query_row(sql, params![task_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, Option<i64>>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, String>(9)?,
+                r.get::<_, Option<String>>(10)?,
+                r.get::<_, Option<String>>(11)?,
+                r.get::<_, Option<String>>(12)?,
+            ))
+        })
+        .optional()?;
 
     let Some((
         id_s,
@@ -1131,6 +1891,7 @@ fn load_task_by_id(
         updated_s,
         provider_s,
         category_s,
+        control_json,
     )) = row
     else {
         return Ok(None);
@@ -1139,6 +1900,9 @@ fn load_task_by_id(
     let state = TrackerState::from_str(&state_s)?;
     let labels: Vec<String> =
         serde_json::from_str(&labels_json).map_err(|e| TrackerError::Db(e.to_string()))?;
+    let control = parse_control_json(control_json.as_deref())?;
+    let is_setup_pending = control.setup_pending;
+    let is_draft = control.draft_state == DraftState::Draft;
     let provider = provider_s
         .map(ProviderId::try_from)
         .transpose()
@@ -1174,7 +1938,8 @@ fn load_task_by_id(
         });
     }
 
-    let dispatchability = compute_local_dispatchability(state, &dependencies);
+    let dispatchability =
+        compute_local_dispatchability_with_holds(state, &dependencies, is_draft, is_setup_pending);
     let created_at = DateTime::parse_from_rfc3339(&created_s)
         .ok()
         .map(|dt| dt.with_timezone(&Utc));
@@ -1233,7 +1998,25 @@ CREATE INDEX IF NOT EXISTS idx_local_tasks_state ON local_tasks(state);
 CREATE INDEX IF NOT EXISTS idx_local_tasks_deps_dep ON local_task_dependencies(depends_on_id);
 "#;
 
-const LOCAL_TRACKER_SCHEMA_V2: &str = r#"
-ALTER TABLE local_tasks ADD COLUMN provider TEXT;
-ALTER TABLE local_tasks ADD COLUMN category TEXT;
-"#;
+fn add_column_if_missing(
+    tx: &Transaction<'_>,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> Result<bool, rusqlite::Error> {
+    let mut stmt = tx.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(false);
+        }
+    }
+    drop(rows);
+    drop(stmt);
+    tx.execute(
+        &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+        [],
+    )?;
+    Ok(true)
+}

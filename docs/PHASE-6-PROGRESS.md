@@ -3,7 +3,7 @@
 ## Baseline
 - **Branch**: `phase-6` (from `main` at `85069ac`)
 - **Plan**: [PHASE-6-PLAN.md](PHASE-6-PLAN.md)
-- **Status**: **IN PROGRESS**. 6A decided; 6B committed (`15e97bb`, fixture-verified). Jira live check PAUSED by operator. Scope redirected to tracker-agnostic direct task submission (6D CLI, 6E opt-in LLM refine, 6F TUI).
+- **Status**: **IN PROGRESS**. 6A decided; 6B committed (`15e97bb`, fixture-verified); 6D committed. Jira live check PAUSED by operator. Scope redirected to tracker-agnostic direct task submission (6D CLI, 6E opt-in LLM refine, 6F TUI).
 
 ## Operator decisions
 - **6A tracker (2026-12-04):** Jira (Jira Cloud). One tracker only; no other tracker stubs.
@@ -15,7 +15,12 @@
 - **Review:** `run` queues immediately. `--review` holds the ticket as a draft until started.
 - **Modes:** No new mode. `--mode` takes the existing auto, supervised, collaborate, and learn. `rush` is not added.
 - **TUI:** Approved (Ratatui), built in parallel with the CLI over the same IPC and status paths.
-- **6C:** Superseded by the TUI decision. Evaluate a terminal dashboard after 6B passes. Ask the operator before adding Ratatui.
+- **Autonomy (2026-12-04):** `symphony run "<idea>"` runs unattended to the end. Subtasks that pass verification auto-complete, and each dependent subtask's worktree branches from its predecessor's `symphony/<task-id>` branch (stacked). Only the final branch stops at `HumanReview` for one human review and merge. Symphony still never merges or pushes.
+- **Auto-split (2026-12-04, supersedes opt-in `--refine`):** A plain-prose idea gets one planning call through the configured provider, producing ordered subtasks. Structured Markdown plans are used as-is with no model call. `--no-refine` disables it.
+- **Token efficiency (2026-12-04, supersedes auto-split):** Minimize total tokens per successfully completed task. Deterministic code owns scheduling, dependencies, monitoring, retries, and routine routing. Plain ideas take a single-agent fast path (one session, no separate planning call). A Markdown plan with several sections or checklists becomes stacked subtasks, split by code with no model call. `--split` forces one planning call. Auto-split becomes the default only if the benchmark shows lower tokens per success. Transfer only relevant context between agents; reuse checkpoints and verification evidence.
+- **Benchmark (2026-12-04):** Compare Symphony with manual single-agent CLI and T3 delegation on identical requirements, acceptance tests, and model `codex/gpt-6.2-sol`. Operator authorized Codex quota for it. Metric: tokens per successful task, plus success rate and wall time.
+- **Init:** Add `symphony init` (git repo, default `WORKFLOW.md`, first commit) so an idea needs no manual project setup.
+- **6C:** Superseded. The operator approved the TUI directly as 6F.
 - **Security model:** Phase 4E native provider security unchanged. No Symphony-owned sandboxing, strict mode, or canary.
 
 ## Milestone status
@@ -25,9 +30,11 @@
 | 6A Select tracker (Jira, read-only) | — | Done (operator decision) | Operator |
 | 6B Jira adapter: discovery, pagination, identity, priority, dependencies, refresh, retries, missing vs failed fetch | `15e97bb` | Done; review CHANGES_REQUESTED (bulkfetch 2xx without `issues` read as all-missing, plus 7 minor), fixed, re-review APPROVE | `antigravity/gemini-4-neon` high; fixes `antigravity/gemini-4-neon` medium; API fact-check `opencode/deepseek-v4.1-flash-free` high; review `claudeAgent/claude-sonnet-5-5` high, re-review medium |
 | Jira live read probe (opt-in, no dispatch) | pending | Written; not run (operator paused Jira) | `antigravity/gemini-4-neon` medium |
-| 6D Direct submission CLI: `run`, `--plan`, `tasks`, edit, draft review | — | Planned | — |
-| 6E Opt-in `--refine` ticket structuring via configured provider | — | Planned | — |
-| 6F Ratatui TUI over existing IPC/status | — | Planned | — |
+| 6D Direct submission CLI: `run`, `--plan`, `--review` draft hold, `task start`, `task edit`, `tasks` / `task resume` aliases | this commit | Done. Review CHANGES_REQUESTED x4 (old service queued drafts; edits in HumanReview; dispatch before interaction setup; replays ignored settings; routing edits under a route pin; legacy replay after upgrade; concurrent replay race), all fixed; final narrow check FIXED/FIXED. Operator chose one last narrow round, then commit | `antigravity/gemini-4-neon` high (build and 4 fix rounds); reviews `codex/gpt-6.2-sol` medium |
+| 6E Deterministic fast path and plan splitting; opt-in `--split` planning call | — | Planned (after 6D) | — |
+| 6G Stacked autonomous runs: verified subtasks auto-complete, dependents branch from predecessor branch, one final HumanReview; `symphony init` | — | Planned (after 6D) | — |
+| 6H Token accounting by role and stage, verification-evidence reuse, benchmark harness (Symphony vs manual vs T3) | — | Planned | — |
+| 6F Ratatui TUI over existing IPC/status | `f69532f` (branch `t3/add-symphony-terminal-ui`, not merged) | Implemented; review CHANGES_REQUESTED (TUI actions lack IPC timeout and can freeze input; `task add` extraction conflicts with 6D). Fix after 6D lands | `codex/gpt-6.2-sol` medium; review `claudeAgent/claude-sonnet-5-5` high |
 
 ## Acceptance checks
 
@@ -39,6 +46,11 @@
 | Authorized live discovery, dispatch, and reconciliation in a Jira test project | OPEN (paused by operator). Status category keys `new`/`indeterminate`/`done` and link stubs with `statusCategory` confirmed read-only on the operator's assigned tickets | Live (connector, structural fields only) |
 | Odoo / database isolation | N/A (Jira selected) | — |
 | Dashboard status agrees with CLI JSON; closing it leaves the scheduler running | OPEN (pending 6C decision) | — |
+
+## Gate runs (6D, integration owner)
+- `cargo fmt --all --check`: exit 0
+- `cargo clippy --workspace --all-targets -- -D warnings`: exit 0
+- `cargo test --workspace`: exit 0, 186 passed, 0 failed
 
 ## Gate runs (6B, integration owner)
 - `cargo fmt --all --check`: exit 0
@@ -52,3 +64,7 @@
 - Renamed "Blocks" link types are not recognized.
 - The display cache assumes one sequential caller (the scheduler). Documented in `jira/mod.rs`.
 - One failing tracker call can hold the scheduler loop up to `call_timeout_ms` (max 60 s).
+- 6D: local tracker schema V3 adds nullable `local_tasks.control_json` (draft and setup-hold state, original interaction options). Rows from before V3 keep legacy replay semantics; a pre-V3 keyed add that failed before journal setup is not completed on replay.
+- 6D: `task decompose` still creates and initializes subtasks in two steps (pre-existing window before setup).
+- 6D: `task edit --label` replaces user labels and cannot clear them to empty; `--plan` and `--description-file` cap at 256 KiB to stay under the IPC line cap.
+- 6D grew to about 3,200 lines, mostly tests and replay/upgrade safety.
