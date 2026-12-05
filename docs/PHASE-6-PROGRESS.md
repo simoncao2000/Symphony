@@ -3,7 +3,7 @@
 ## Baseline
 - **Branch**: `phase-6` (from `main` at `85069ac`)
 - **Plan**: [PHASE-6-PLAN.md](PHASE-6-PLAN.md)
-- **Status**: **IN PROGRESS**. 6A decided; 6B committed (`15e97bb`, fixture-verified); 6D committed. Jira live check PAUSED by operator. Scope redirected to tracker-agnostic direct task submission (6D CLI, 6E opt-in LLM refine, 6F TUI).
+- **Status**: **IN PROGRESS**. 6A decided; 6B committed (`15e97bb`, fixture-verified); 6D committed (`3963da7`); 6F merged (`21208ea`). Jira live check PAUSED by operator. Scope redirected to tracker-agnostic direct task submission (6D CLI, 6E opt-in LLM refine, 6F TUI).
 
 ## Operator decisions
 - **6A tracker (2026-12-04):** Jira (Jira Cloud). One tracker only; no other tracker stubs.
@@ -30,11 +30,11 @@
 | 6A Select tracker (Jira, read-only) | — | Done (operator decision) | Operator |
 | 6B Jira adapter: discovery, pagination, identity, priority, dependencies, refresh, retries, missing vs failed fetch | `15e97bb` | Done; review CHANGES_REQUESTED (bulkfetch 2xx without `issues` read as all-missing, plus 7 minor), fixed, re-review APPROVE | `antigravity/gemini-4-neon` high; fixes `antigravity/gemini-4-neon` medium; API fact-check `opencode/deepseek-v4.1-flash-free` high; review `claudeAgent/claude-sonnet-5-5` high, re-review medium |
 | Jira live read probe (opt-in, no dispatch) | pending | Written; not run (operator paused Jira) | `antigravity/gemini-4-neon` medium |
-| 6D Direct submission CLI: `run`, `--plan`, `--review` draft hold, `task start`, `task edit`, `tasks` / `task resume` aliases | this commit | Done. Review CHANGES_REQUESTED x4 (old service queued drafts; edits in HumanReview; dispatch before interaction setup; replays ignored settings; routing edits under a route pin; legacy replay after upgrade; concurrent replay race), all fixed; final narrow check FIXED/FIXED. Operator chose one last narrow round, then commit | `antigravity/gemini-4-neon` high (build and 4 fix rounds); reviews `codex/gpt-6.2-sol` medium |
+| 6D Direct submission CLI: `run`, `--plan`, `--review` draft hold, `task start`, `task edit`, `tasks` / `task resume` aliases | `3963da7` | Done. Review CHANGES_REQUESTED x4 (old service queued drafts; edits in HumanReview; dispatch before interaction setup; replays ignored settings; routing edits under a route pin; legacy replay after upgrade; concurrent replay race), all fixed; final narrow check FIXED/FIXED. Operator chose one last narrow round, then commit | `antigravity/gemini-4-neon` high (build and 4 fix rounds); reviews `codex/gpt-6.2-sol` medium |
 | 6E Deterministic fast path and plan splitting; opt-in `--split` planning call | — | Planned (after 6D) | — |
 | 6G Stacked autonomous runs: verified subtasks auto-complete, dependents branch from predecessor branch, one final HumanReview; `symphony init` | — | Planned (after 6D) | — |
 | 6H Token accounting by role and stage, verification-evidence reuse, benchmark harness (Symphony vs manual vs T3) | — | Planned | — |
-| 6F Ratatui TUI over existing IPC/status | `f69532f` (branch `t3/add-symphony-terminal-ui`, not merged) | Implemented; review CHANGES_REQUESTED (TUI actions lack IPC timeout and can freeze input; `task add` extraction conflicts with 6D). Fix after 6D lands | `codex/gpt-6.2-sol` medium; review `claudeAgent/claude-sonnet-5-5` high |
+| 6F Ratatui TUI over existing IPC/status | `f69532f`, fixes `f00952a`, merged `21208ea` | Done. Review CHANGES_REQUESTED (actions lacked IPC deadline and could freeze input; `task add` extraction conflicted with 6D; 4 minor), fixed; re-review APPROVE. TUI create reuses 6D `submit_local_task_add`; `s` starts drafts. TUI editing deferred (`task edit` covers it) | `codex/gpt-6.2-sol` medium (build, fixes); review `claudeAgent/claude-sonnet-5-5` high, re-review medium; merge conflict resolved by integration owner |
 
 ## Acceptance checks
 
@@ -45,7 +45,12 @@
 | Terminal transition stops work under the retention policy | PASS: same test; Done and Canceled stop workers and retain worktrees | Fixture |
 | Authorized live discovery, dispatch, and reconciliation in a Jira test project | OPEN (paused by operator). Status category keys `new`/`indeterminate`/`done` and link stubs with `statusCategory` confirmed read-only on the operator's assigned tickets | Live (connector, structural fields only) |
 | Odoo / database isolation | N/A (Jira selected) | — |
-| Dashboard status agrees with CLI JSON; closing it leaves the scheduler running | OPEN (pending 6C decision) | — |
+| Dashboard status agrees with CLI JSON; closing it leaves the scheduler running | PASS: `cargo test -p symphony-cli --bin symphony tui::tests` 5 passed (shared readers, IPC request parity, q/Ctrl-C leave a Running fixture service active, silent-service timeout) | Fixture |
+
+## Gate runs (6F merge, integration owner)
+- `cargo fmt --all --check`: exit 0
+- `cargo clippy --workspace --all-targets -- -D warnings`: exit 0
+- `cargo test --workspace`: exit 0, 191 passed, 0 failed
 
 ## Gate runs (6D, integration owner)
 - `cargo fmt --all --check`: exit 0
