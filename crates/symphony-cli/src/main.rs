@@ -11,7 +11,9 @@ mod views;
 mod worker;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -25,9 +27,12 @@ use symphony_core::{
     TrackerState, Workflow, resolve_effective_mode,
 };
 use symphony_trackers::{
-    CreateTaskInput, JIRA_TRACKER_ID, LOCAL_TRACKER_ID, LocalTracker, LocalTrackerHook,
-    validate_tracker_config,
+    CreateTaskInput, DRAFT_INELIGIBLE_REASON, EditTaskInput, JIRA_TRACKER_ID, LOCAL_TRACKER_ID,
+    LocalTracker, LocalTrackerHook, TaskInteractionOptions, validate_tracker_config,
 };
+
+const MAX_DERIVED_TITLE_BYTES: usize = 120;
+const MAX_PLAN_FILE_BYTES: u64 = 256 * 1024;
 
 use crate::ipc::{IpcClientError, IpcRequest, IpcResponse, send_request};
 use crate::project::{ProjectLock, ProjectPaths};
@@ -91,6 +96,62 @@ enum Command {
         json: bool,
     },
 
+    /// Queue a local task from requirement text or a Markdown plan file without invoking a model.
+    Run {
+        /// Requirement text (mutually exclusive with `--plan`).
+        #[arg(
+            value_name = "REQUIREMENT",
+            required_unless_present = "plan",
+            conflicts_with = "plan"
+        )]
+        requirement: Option<String>,
+
+        /// Path to a Markdown plan file (mutually exclusive with requirement text).
+        #[arg(
+            long,
+            value_name = "FILE",
+            required_unless_present = "requirement",
+            conflicts_with = "requirement"
+        )]
+        plan: Option<PathBuf>,
+
+        /// Optional caller-supplied idempotency key (replays return the existing task).
+        #[arg(long = "id")]
+        idempotency_key: Option<String>,
+
+        /// Optional priority (1 = highest .. 4 = lowest).
+        #[arg(long)]
+        priority: Option<u8>,
+
+        /// Optional per-task execution mode override (`auto`, `supervised`, `collaborate`, `learn`).
+        #[arg(long)]
+        mode: Option<ExecutionMode>,
+
+        /// Route this task to a configured provider.
+        #[arg(long)]
+        provider: Option<ProviderId>,
+
+        /// Match a configured category route.
+        #[arg(long)]
+        category: Option<TaskCategory>,
+
+        /// Repeatable label tag.
+        #[arg(long = "label")]
+        labels: Vec<String>,
+
+        /// Repeatable dependency task ID, identifier, or idempotency key.
+        #[arg(long = "dep", alias = "depends-on")]
+        deps: Vec<String>,
+
+        /// Hold the created task as a draft awaiting review until `symphony task start <ID>`.
+        #[arg(long)]
+        review: bool,
+
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Manage global and project execution mode defaults (Phase 3A).
     Mode {
         #[command(subcommand)]
@@ -98,6 +159,7 @@ enum Command {
     },
 
     /// Manage local queue tasks and task lifecycle transitions.
+    #[command(visible_alias = "tasks")]
     Task {
         #[command(subcommand)]
         action: TaskAction,
@@ -263,6 +325,62 @@ enum TaskAction {
         json: bool,
     },
 
+    /// Release a draft task created with `symphony run --review` for dispatch (idempotent).
+    Start {
+        /// Task ID, identifier, or idempotency key.
+        id: String,
+
+        /// Optional optimistic concurrency revision check.
+        #[arg(long)]
+        expected_revision: Option<u64>,
+
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Edit an Open task that is not currently claimed or running.
+    Edit {
+        /// Task ID, identifier, or idempotency key.
+        id: String,
+
+        /// Replace task title.
+        #[arg(long)]
+        title: Option<String>,
+
+        /// Replace task description text (mutually exclusive with `--description-file`).
+        #[arg(long, conflicts_with = "description_file")]
+        description: Option<String>,
+
+        /// Read replacement description verbatim from a UTF-8 file (mutually exclusive with `--description`).
+        #[arg(long, value_name = "FILE", conflicts_with = "description")]
+        description_file: Option<PathBuf>,
+
+        /// Replace priority (1 = highest .. 4 = lowest).
+        #[arg(long)]
+        priority: Option<u8>,
+
+        /// Replace user labels (repeatable; preserves internal tracker labels).
+        #[arg(long = "label")]
+        labels: Vec<String>,
+
+        /// Replace explicit provider route.
+        #[arg(long)]
+        provider: Option<ProviderId>,
+
+        /// Replace category route.
+        #[arg(long)]
+        category: Option<TaskCategory>,
+
+        /// Optional optimistic concurrency revision check.
+        #[arg(long)]
+        expected_revision: Option<u64>,
+
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Update priority (1..=4) of an Open task.
     Priority {
         /// Task ID, identifier, or idempotency key.
@@ -295,6 +413,7 @@ enum TaskAction {
     },
 
     /// Retry a halted task or clear a waiting task's pinned route (requires a live service).
+    #[command(visible_alias = "resume")]
     Retry {
         /// Task ID, identifier, or idempotency key.
         id: String,
@@ -559,6 +678,38 @@ async fn run_async_cli(cli: Cli) -> Result<()> {
             let paths = ProjectPaths::resolve(cli.state_dir)?;
             run_stop(&paths, reason, json).await
         }
+        Command::Run {
+            requirement,
+            plan,
+            idempotency_key,
+            priority,
+            mode,
+            provider,
+            category,
+            labels,
+            deps,
+            review,
+            json,
+        } => {
+            let paths = ProjectPaths::resolve(cli.state_dir)?;
+            run_quick_task(
+                &paths,
+                QuickRunArgs {
+                    requirement,
+                    plan,
+                    idempotency_key,
+                    priority,
+                    mode,
+                    provider,
+                    category,
+                    labels,
+                    deps,
+                    review,
+                    json,
+                },
+            )
+            .await
+        }
         Command::Mode { action } => {
             let paths = ProjectPaths::resolve(cli.state_dir)?;
             run_mode_action(&paths, action).await
@@ -750,6 +901,363 @@ async fn run_stop(paths: &ProjectPaths, reason: String, json: bool) -> Result<()
     Ok(())
 }
 
+struct QuickRunArgs {
+    requirement: Option<String>,
+    plan: Option<PathBuf>,
+    idempotency_key: Option<String>,
+    priority: Option<u8>,
+    mode: Option<ExecutionMode>,
+    provider: Option<ProviderId>,
+    category: Option<TaskCategory>,
+    labels: Vec<String>,
+    deps: Vec<String>,
+    review: bool,
+    json: bool,
+}
+
+struct LocalTaskAddArgs {
+    command_name: &'static str,
+    input: CreateTaskInput,
+    mode: Option<ExecutionMode>,
+    owner: Option<TaskOwner>,
+    parent: Option<String>,
+    workspace_key: Option<String>,
+    draft: bool,
+}
+
+fn truncate_at_char_boundary(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].trim_end()
+}
+
+fn title_from_requirement(requirement: &str) -> Result<String> {
+    for line in requirement.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cleaned = trimmed.trim_start_matches('#').trim();
+        if !cleaned.is_empty() {
+            let truncated = truncate_at_char_boundary(cleaned, MAX_DERIVED_TITLE_BYTES);
+            if !truncated.is_empty() {
+                return Ok(truncated.to_owned());
+            }
+        }
+    }
+    bail!("requirement text must contain a non-empty title line");
+}
+
+fn read_bounded_utf8_file(path: &Path, kind: &str) -> Result<String> {
+    let file =
+        File::open(path).with_context(|| format!("failed to open {kind} `{}`", path.display()))?;
+    if let Ok(meta) = file.metadata()
+        && meta.len() > MAX_PLAN_FILE_BYTES
+    {
+        bail!(
+            "{kind} `{}` is too large ({} bytes; maximum is {} bytes)",
+            path.display(),
+            meta.len(),
+            MAX_PLAN_FILE_BYTES
+        );
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_PLAN_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("failed to read {kind} `{}`", path.display()))?;
+    if bytes.len() as u64 > MAX_PLAN_FILE_BYTES {
+        bail!(
+            "{kind} `{}` exceeds maximum size of {} bytes",
+            path.display(),
+            MAX_PLAN_FILE_BYTES
+        );
+    }
+    let content = String::from_utf8(bytes)
+        .map_err(|_| anyhow::anyhow!("{kind} `{}` is not valid UTF-8", path.display()))?;
+    if content.trim().is_empty() {
+        bail!("{kind} `{}` is empty", path.display());
+    }
+    Ok(content)
+}
+
+/// Strips 0..=3 leading ASCII spaces per CommonMark's non-indented block rule.
+/// Lines indented 4+ spaces or starting with a tab are indented code blocks, not fences/headings.
+fn strip_up_to_3_spaces(line: &str) -> Option<&str> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i] == b' ' {
+        i += 1;
+        if i > 3 {
+            return None;
+        }
+    }
+    if i < bytes.len() && bytes[i] == b'\t' {
+        return None;
+    }
+    Some(&line[i..])
+}
+
+fn fence_run(unindented: &str) -> Option<(char, usize, &str)> {
+    let first = unindented.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let len = unindented.bytes().take_while(|&b| b == first as u8).count();
+    if len < 3 {
+        return None;
+    }
+    Some((first, len, &unindented[len..]))
+}
+
+fn title_from_plan(path: &Path, content: &str) -> Result<String> {
+    let mut open_fence: Option<(char, usize)> = None;
+    for line in content.lines() {
+        let unindented = strip_up_to_3_spaces(line);
+        if let Some((fence_char, fence_len)) = open_fence {
+            if let Some(candidate) = unindented
+                && let Some((ch, len, rest)) = fence_run(candidate)
+                && ch == fence_char
+                && len >= fence_len
+                && rest.trim().is_empty()
+            {
+                open_fence = None;
+            }
+            continue;
+        }
+        let Some(candidate) = unindented else {
+            continue;
+        };
+        if let Some((ch, len, rest)) = fence_run(candidate)
+            && (ch != '`' || !rest.contains('`'))
+        {
+            open_fence = Some((ch, len));
+            continue;
+        }
+        if let Some(rest) = candidate.strip_prefix("# ") {
+            let heading = rest.trim();
+            if !heading.is_empty() {
+                let truncated = truncate_at_char_boundary(heading, MAX_DERIVED_TITLE_BYTES);
+                if !truncated.is_empty() {
+                    return Ok(truncated.to_owned());
+                }
+            }
+        }
+    }
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "plan file `{}` has no `# ` heading and no valid file stem",
+                path.display()
+            )
+        })?;
+    let truncated = truncate_at_char_boundary(stem, MAX_DERIVED_TITLE_BYTES);
+    if truncated.is_empty() {
+        bail!(
+            "plan file `{}` has no `# ` heading and no usable file stem",
+            path.display()
+        );
+    }
+    Ok(truncated.to_owned())
+}
+
+async fn submit_local_task_add(
+    paths: &ProjectPaths,
+    args: LocalTaskAddArgs,
+) -> Result<TaskAddView> {
+    let req = if args.draft {
+        IpcRequest::TaskAddDraft {
+            input: args.input.clone(),
+            mode: args.mode,
+            owner: args.owner,
+            parent: args.parent.clone(),
+            workspace_key: args.workspace_key.clone(),
+            command_name: Some(args.command_name.to_owned()),
+        }
+    } else {
+        IpcRequest::TaskAdd {
+            input: args.input.clone(),
+            mode: args.mode,
+            owner: args.owner,
+            parent: args.parent.clone(),
+            workspace_key: args.workspace_key.clone(),
+            command_name: Some(args.command_name.to_owned()),
+        }
+    };
+    match send_request(&paths.socket_path, &req).await {
+        Ok(IpcResponse::Err {
+            code,
+            retryable: false,
+            message,
+        }) if args.draft && code == "invalid_request" && message.contains("task_add_draft") => {
+            bail!(
+                "{code}: running service does not support draft tasks (`task_add_draft`); restart `symphony start` with the updated binary ({message})"
+            );
+        }
+        Ok(resp) => parse_ipc_data(resp),
+        Err(IpcClientError::Unavailable) => {
+            ensure_local_tracker_offline(paths, args.command_name)?;
+            // Offline mutation: acquire the project lock and run the exact same SQLite transaction.
+            let _lock = acquire_offline_mutation_lock(paths)?;
+            paths.ensure_dirs()?;
+            let db = ProjectDb::open(&paths.db_path)?;
+            let journal = Journal::new(db.clone())?;
+            let tracker = LocalTracker::new(db)?;
+            let parent_id = match args.parent {
+                Some(ref pref) => Some(tracker.resolve_task_id_blocking(pref)?),
+                None => None,
+            };
+            let interaction = TaskInteractionOptions {
+                mode: args.mode,
+                owner: args.owner,
+                parent_task_id: parent_id,
+                workspace_key: args.workspace_key,
+            };
+            let hold_for_setup = !interaction.is_empty();
+            let outcome = tracker.add_task_with_options_blocking(
+                args.input,
+                args.draft,
+                hold_for_setup,
+                interaction,
+            )?;
+            // Hold `setup_pending` in `local_tasks.control_json` across interaction setup so a
+            // service starting concurrently or after an init failure cannot claim the task
+            // before metadata commits. Init + setup-hold release commit in ONE SQLite transaction
+            // via `LocalTrackerTxHook`, using the persisted original interaction options.
+            let task = if outcome.task.state != TrackerState::Open {
+                outcome.task
+            } else if outcome.setup_pending {
+                let persisted = outcome.interaction;
+                let meta = journal.get_service_meta_blocking().unwrap_or_default();
+                let resolved =
+                    resolve_effective_mode(persisted.mode, meta.project_mode, meta.global_mode);
+                journal.initialize_task_interaction_atomic_blocking(
+                    tracker.tracker_id(),
+                    &outcome.task.id,
+                    persisted.mode,
+                    resolved.mode,
+                    persisted.owner.unwrap_or_default(),
+                    persisted.parent_task_id,
+                    persisted.workspace_key,
+                    Utc::now(),
+                    tracker.local_tx_hook(),
+                )?;
+                tracker.get_task_blocking(outcome.task.id.as_str())?
+            } else {
+                outcome.task
+            };
+            Ok(TaskAddView {
+                service_running: false,
+                replayed: outcome.replayed,
+                task,
+            })
+        }
+        Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
+    }
+}
+
+async fn run_quick_task(paths: &ProjectPaths, args: QuickRunArgs) -> Result<()> {
+    let (title, description) = match (args.requirement, args.plan) {
+        (Some(req_text), None) => {
+            let title = title_from_requirement(&req_text)?;
+            (title, Some(req_text))
+        }
+        (None, Some(plan_path)) => {
+            let content = read_bounded_utf8_file(&plan_path, "plan file")?;
+            let title = title_from_plan(&plan_path, &content)?;
+            (title, Some(content))
+        }
+        (Some(_), Some(_)) => {
+            bail!("provide either a requirement string or `--plan <FILE>`, not both")
+        }
+        (None, None) => {
+            bail!("provide either a requirement string or `--plan <FILE>`")
+        }
+    };
+
+    let input = CreateTaskInput {
+        idempotency_key: args.idempotency_key,
+        title,
+        description,
+        priority: args.priority,
+        labels: args.labels,
+        dependencies: args.deps,
+        provider: args.provider,
+        category: args.category,
+        created_at: None,
+    };
+
+    let view = submit_local_task_add(
+        paths,
+        LocalTaskAddArgs {
+            command_name: "run",
+            input,
+            mode: args.mode,
+            owner: None,
+            parent: None,
+            workspace_key: None,
+            draft: args.review,
+        },
+    )
+    .await?;
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&view)?);
+    } else {
+        let mode = if view.service_running {
+            "online"
+        } else {
+            "offline"
+        };
+        let replay_note = if view.replayed { " (replayed)" } else { "" };
+        let is_draft = matches!(
+            &view.task.dispatchability,
+            symphony_core::Dispatchability::Ineligible { reason }
+                if reason == DRAFT_INELIGIBLE_REASON
+        );
+        let draft_note = if is_draft { " [draft]" } else { "" };
+        println!(
+            "{} ({}) [{} rev {}]{draft_note}{replay_note}: {} [mode: {mode}]",
+            view.task.identifier,
+            view.task.id,
+            view.task.state,
+            view.task.revision,
+            view.task.title
+        );
+        if !view.service_running {
+            if is_draft {
+                println!(
+                    "Task {} is queued as a draft awaiting review (no service is running). Review with `symphony task show {}`, release with `symphony task start {}`, and run `symphony start` to begin execution.",
+                    view.task.identifier, view.task.identifier, view.task.identifier
+                );
+            } else {
+                println!(
+                    "Task {} is queued (no service is running). Run `symphony start` to begin execution.",
+                    view.task.identifier
+                );
+            }
+        } else if is_draft {
+            println!(
+                "Task {} is held as a draft awaiting review. Review with `symphony task show {}`, edit with `symphony task edit {}`, and release with `symphony task start {}`.",
+                view.task.identifier,
+                view.task.identifier,
+                view.task.identifier,
+                view.task.identifier
+            );
+        }
+    }
+
+    Ok(())
+}
+
 async fn run_mode_action(paths: &ProjectPaths, action: ModeAction) -> Result<()> {
     match action {
         ModeAction::Show { json } => {
@@ -824,7 +1332,19 @@ async fn run_task_action(paths: &ProjectPaths, action: TaskAction) -> Result<()>
                 category,
                 created_at: None,
             };
-            let view = add_task(paths, input, mode, owner, parent, workspace_key).await?;
+            let view = submit_local_task_add(
+                paths,
+                LocalTaskAddArgs {
+                    command_name: "task add",
+                    input,
+                    mode,
+                    owner,
+                    parent,
+                    workspace_key,
+                    draft: false,
+                },
+            )
+            .await?;
 
             if json {
                 println!("{}", serde_json::to_string_pretty(&view)?);
@@ -845,6 +1365,97 @@ async fn run_task_action(paths: &ProjectPaths, action: TaskAction) -> Result<()>
                 );
             }
             Ok(())
+        }
+
+        TaskAction::Start {
+            id,
+            expected_revision,
+            json,
+        } => {
+            let req = IpcRequest::TaskStart {
+                reference: id.clone(),
+                expected_revision,
+            };
+            let view: TaskView = match send_request(&paths.socket_path, &req).await {
+                Ok(resp) => parse_ipc_data(resp)?,
+                Err(IpcClientError::Unavailable) => {
+                    ensure_local_tracker_offline(paths, "task start")?;
+                    let _lock = acquire_offline_mutation_lock(paths)?;
+                    paths.ensure_dirs()?;
+                    let db = ProjectDb::open(&paths.db_path)?;
+                    let journal = Journal::new(db.clone())?;
+                    let tracker = LocalTracker::new(db)?;
+                    let task = tracker.start_draft_task_blocking(&id, expected_revision)?;
+                    let jrec = journal.get_task_blocking(tracker.tracker_id(), &task.id)?;
+                    TaskView::from_parts(false, task, jrec)
+                }
+                Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
+            };
+
+            print_task_view(&view, json)
+        }
+
+        TaskAction::Edit {
+            id,
+            title,
+            description,
+            description_file,
+            priority,
+            labels,
+            provider,
+            category,
+            expected_revision,
+            json,
+        } => {
+            let resolved_description = match (description, description_file) {
+                (Some(text), None) => Some(text),
+                (None, Some(path)) => Some(read_bounded_utf8_file(&path, "description file")?),
+                (None, None) => None,
+                (Some(_), Some(_)) => {
+                    bail!("`--description` and `--description-file` are mutually exclusive")
+                }
+            };
+            let input = EditTaskInput {
+                title,
+                description: resolved_description,
+                priority,
+                labels: (!labels.is_empty()).then_some(labels),
+                provider,
+                category,
+                expected_revision,
+            };
+            if input.title.is_none()
+                && input.description.is_none()
+                && input.priority.is_none()
+                && input.labels.is_none()
+                && input.provider.is_none()
+                && input.category.is_none()
+            {
+                bail!(
+                    "task edit requires at least one field to update (--title, --description, --description-file, --priority, --label, --provider, or --category)"
+                );
+            }
+            let req = IpcRequest::TaskEdit {
+                reference: id.clone(),
+                input: input.clone(),
+            };
+            let view: TaskView = match send_request(&paths.socket_path, &req).await {
+                Ok(resp) => parse_ipc_data(resp)?,
+                Err(IpcClientError::Unavailable) => {
+                    ensure_local_tracker_offline(paths, "task edit")?;
+                    let _lock = acquire_offline_mutation_lock(paths)?;
+                    paths.ensure_dirs()?;
+                    let db = ProjectDb::open(&paths.db_path)?;
+                    let journal = Journal::new(db.clone())?;
+                    let tracker = LocalTracker::new(db)?;
+                    let task = tracker.edit_task_blocking(&id, input)?;
+                    let jrec = journal.get_task_blocking(tracker.tracker_id(), &task.id)?;
+                    TaskView::from_parts(false, task, jrec)
+                }
+                Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
+            };
+
+            print_task_view(&view, json)
         }
 
         TaskAction::List { state, json } => {
@@ -1226,61 +1837,6 @@ async fn run_task_action(paths: &ProjectPaths, action: TaskAction) -> Result<()>
             }
         },
     }
-}
-
-async fn add_task(
-    paths: &ProjectPaths,
-    input: CreateTaskInput,
-    mode: Option<ExecutionMode>,
-    owner: Option<TaskOwner>,
-    parent: Option<String>,
-    workspace_key: Option<String>,
-) -> Result<TaskAddView> {
-    let req = IpcRequest::TaskAdd {
-        input: input.clone(),
-        mode,
-        owner,
-        parent: parent.clone(),
-        workspace_key: workspace_key.clone(),
-    };
-    let view: TaskAddView = match send_request(&paths.socket_path, &req).await {
-        Ok(resp) => parse_ipc_data(resp)?,
-        Err(IpcClientError::Unavailable) => {
-            ensure_local_tracker_offline(paths, "task add")?;
-            // Offline mutation: acquire the project lock and run the exact same SQLite transaction.
-            let _lock = acquire_offline_mutation_lock(paths)?;
-            paths.ensure_dirs()?;
-            let db = ProjectDb::open(&paths.db_path)?;
-            let journal = Journal::new(db.clone())?;
-            let tracker = LocalTracker::new(db)?;
-            let parent_id = match parent {
-                Some(ref pref) => Some(tracker.resolve_task_id_blocking(pref)?),
-                None => None,
-            };
-            let outcome = tracker.add_task_blocking(input)?;
-            if mode.is_some() || owner.is_some() || parent_id.is_some() || workspace_key.is_some() {
-                let meta = journal.get_service_meta_blocking().unwrap_or_default();
-                let resolved = resolve_effective_mode(mode, meta.project_mode, meta.global_mode);
-                journal.initialize_task_interaction_blocking(
-                    tracker.tracker_id(),
-                    &outcome.task.id,
-                    mode,
-                    resolved.mode,
-                    owner.unwrap_or_default(),
-                    parent_id,
-                    workspace_key,
-                    Utc::now(),
-                )?;
-            }
-            TaskAddView {
-                service_running: false,
-                replayed: outcome.replayed,
-                task: outcome.task,
-            }
-        }
-        Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
-    };
-    Ok(view)
 }
 
 async fn list_tasks(paths: &ProjectPaths, state: Option<TrackerState>) -> Result<TaskListView> {

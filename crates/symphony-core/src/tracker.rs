@@ -240,6 +240,21 @@ pub trait LocalTrackerTxHook: Send + Sync {
         expected_revision: Option<u64>,
         now: DateTime<Utc>,
     ) -> Result<u64, TrackerError>;
+
+    /// Atomically clears a pending interaction-setup hold on the local tracker task inside
+    /// the same SQLite transaction as `initialize_task_interaction`.
+    ///
+    /// Returns `Ok(true)` when the task was `Open` with `setup_pending` active and the hold
+    /// was cleared in `tx`, or `Ok(false)` when the hold was already released (or the task is
+    /// no longer `Open`).
+    fn release_setup_hold_in_tx(
+        &self,
+        _tx: &rusqlite::Transaction<'_>,
+        _task_id: &TaskId,
+        _now: DateTime<Utc>,
+    ) -> Result<bool, TrackerError> {
+        Ok(true)
+    }
 }
 
 /// Core read contract implemented by all Symphony tracker adapters.

@@ -34,11 +34,14 @@ Global option: `--state-dir <DIR>` (or `SYMPHONY_STATE_DIR`) overrides the per-u
 | `symphony preflight [--workflow WORKFLOW.md] [--json]` | Validate the workflow, including configured hooks and their timeout, and render deterministic example prompts. Launches no provider and mutates nothing. |
 | `symphony start [--workflow WORKFLOW.md]` | Run the foreground scheduler. Watches the workflow for validated reloads. Holds an exclusive project lock; a second `start` fails before dispatch. |
 | `symphony stop [--reason TEXT] [--json]` | Gracefully stop the service and report teardown status. |
-| `symphony task add --title T [--id KEY] [--description D] [--priority 1..4] [--label L]... [--depends-on REF]... [--provider ID] [--category NAME] [--mode MODE] [--owner agent\|human] [--parent ID] [--workspace-key KEY] [--json]` | Create a task. `--id` makes replays idempotent. Use `--provider` to select a provider or `--category` to match a configured route. |
-| `symphony task list` / `task show <ID>` | Tracker eligibility and journal state. |
+| `symphony run "<REQUIREMENT>" \| --plan <FILE> [--id KEY] [--priority 1..4] [--mode MODE] [--provider ID] [--category NAME] [--label L]... [--dep REF]... [--review] [--json]` | Queue a local task directly from requirement text or a UTF-8 Markdown plan file (bounded size, deterministic title extraction, verbatim description, no model call). `--id` deduplicates replays; `--review` holds the task as a draft (`draft: awaiting review`) until `task start`. Works live via IPC or offline under the project lock (printing `symphony start` guidance when offline). |
+| `symphony task add --title T [--id KEY] [--description D] [--priority 1..4] [--label L]... [--depends-on REF]... [--provider ID] [--category NAME] [--mode MODE] [--owner agent\|human] [--parent ID] [--workspace-key KEY] [--json]` | Create a task (`tasks` is a visible alias for `task`, e.g. `symphony tasks list`). `--id` makes replays idempotent. Use `--provider` to select a provider or `--category` to match a configured route. |
+| `symphony task start <ID> [--expected-revision N] [--json]` | Release a draft task created with `run --review` for dispatch (idempotent; refuses non-draft or terminal tasks; online or offline under the project lock). |
+| `symphony task edit <ID> [--title T] [--description D \| --description-file FILE] [--priority 1..4] [--label L]... [--provider ID] [--category NAME] [--expected-revision N] [--json]` | Edit an `Open` task that is not claimed, running, in `HumanReview`, or holding a verification record (use `task retry <ID> --changes <TEXT>` for review changes), honoring optimistic `expected_revision` checks (online or offline under the project lock). |
+| `symphony task list` / `tasks list` / `task show <ID>` | Tracker eligibility and journal state (`tasks` is a visible alias for `task`). |
 | `symphony task priority <ID> <1..4>` | Reprioritize an Open task. |
 | `symphony task cancel <ID>` | Cancel safely (needs a live service). |
-| `symphony task retry <ID>` | Retry a Blocked, BudgetExhausted, or HumanReview task, or clear the route pin of a waiting task (live service). |
+| `symphony task retry <ID>` / `task resume <ID>` | Retry a Blocked, BudgetExhausted, or HumanReview task, or clear the route pin of a waiting task (`resume` is an alias for `retry`; live service). |
 | `symphony task verify <ID>` | Re-run verification on a HumanReview task without starting Codex (live service). |
 | `symphony task done <ID>` | Mark a verified HumanReview task Done (online, or offline under the project lock). Unblocks dependents. |
 | `symphony status [--json]` | Live status, or the last committed offline snapshot (`snapshot_mode: offline_last_committed_snapshot`). Includes workflow digest, reload errors and pending reload authorization, and the last cleanup report. Unknown usage is reported as unknown. |
@@ -151,7 +154,7 @@ tracker:
     - "Won't Do"
 ```
 
-When `tracker.kind: jira` is active, Symphony discovers issues via `POST /rest/api/3/search/jql` and refreshes active issues via `POST /rest/api/3/issue/bulkfetch`. Local-only mutating commands (`task add`, `task priority`, `task done`, `task decompose`) refuse cleanly because Jira is read-only; `status`, `task list`, `task show`, and `logs` keep working from the journal. See [docs/SPEC.md](docs/SPEC.md#jira-cloud-read-only-tracker-phase-6b) for normalization and reconciliation details.
+When `tracker.kind: jira` is active, Symphony discovers issues via `POST /rest/api/3/search/jql` and refreshes active issues via `POST /rest/api/3/issue/bulkfetch`. Local-only mutating commands (`run`, `task add`, `task edit`, `task start`, `task priority`, `task done`, `task decompose`) refuse cleanly because Jira is read-only; `status`, `task list`, `task show`, and `logs` keep working from the journal. See [docs/SPEC.md](docs/SPEC.md#jira-cloud-read-only-tracker-phase-6b) for normalization and reconciliation details.
 
 ## Verification recipe
 
@@ -166,6 +169,8 @@ Phase 2 policy and recovery fixtures: `cargo test -p symphony-core --test phase2
 Phase 3 policy and interaction fixtures: `cargo test -p symphony-core --test phase3_interaction`. These use scripted providers and deterministic clocks; they are fixture-verified behavior, not a live provider check.
 
 Phase 5 ordered fallback, shared-quota, and accounting fixtures: `cargo test -p symphony-cli --test phase5_fallback_exit_check` and `cargo test -p symphony-cli --test phase5c_accounting_cli`. These use scripted providers and deterministic fixtures, not live providers.
+
+Phase 6D quick-run (`run`, `run --plan`, `--review`), `task start`, `task edit`, and `tasks`/`task resume` aliases are **implemented and fixture-verified** via `cargo test -p symphony-trackers` and `cargo test -p symphony-cli --test phase6d_run_and_task_cli` (using fixture workers, not live providers).
 
 Full gate: `cargo fmt --all -- --check`, `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo build --workspace`.
 

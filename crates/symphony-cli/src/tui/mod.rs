@@ -10,7 +10,8 @@ use symphony_trackers::CreateTaskInput;
 use crate::project::ProjectPaths;
 use crate::views::{StatusView, TaskView};
 use crate::{
-    add_task, cancel_task, list_tasks, read_status, retry_task, set_task_priority, show_task,
+    LocalTaskAddArgs, cancel_task, list_tasks, read_status, retry_task, set_task_priority,
+    show_task, submit_local_task_add,
 };
 
 mod render;
@@ -199,10 +200,16 @@ async fn create(paths: &ProjectPaths, title: String, description: String) -> Res
         category: None,
         created_at: None,
     };
-    Ok(add_task(paths, input, None, None, None, None)
-        .await?
-        .task
-        .id)
+    let args = LocalTaskAddArgs {
+        command_name: "task add",
+        input,
+        mode: None,
+        owner: None,
+        parent: None,
+        workspace_key: None,
+        draft: false,
+    };
+    Ok(submit_local_task_add(paths, args).await?.task.id)
 }
 
 async fn prioritize(paths: &ProjectPaths, task: &TaskView, priority: u8) -> Result<TaskId> {
