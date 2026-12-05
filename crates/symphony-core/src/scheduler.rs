@@ -24,7 +24,7 @@ use crate::interaction::{
 use crate::journal::{
     CancelOutcome, Journal, JournalError, JournalState, JournalTaskRecord, OperatorRetryRequest,
     ProviderHealth, ProviderStatus, QuotaCooldown, ReconciliationReport, RoutingProviderStatus,
-    ServiceMetaRecord, compute_failure_backoff_seconds,
+    ServiceMetaRecord, UsageStage, compute_failure_backoff_seconds,
 };
 use crate::policy::{
     AuthorizedExecution, FailureClass, ProviderId, ProviderLimitSnapshot, QuotaGroupId,
@@ -602,6 +602,7 @@ struct ActiveWorker {
     tracker_state: TrackerState,
     category: Option<TaskCategory>,
     generation: u64,
+    stage: UsageStage,
     route: ResolvedRoute,
     quota_group: Option<QuotaGroupId>,
     mode: ExecutionMode,
@@ -2097,6 +2098,7 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                     tracker_state: task.state,
                     category: task.category.clone(),
                     generation: receipt.generation,
+                    stage: receipt.stage,
                     route: route.clone(),
                     quota_group: self
                         .config
@@ -2368,20 +2370,24 @@ impl<T: Tracker + 'static, W: WorkerSpawner + 'static, C: Clock + 'static> Sched
                 thread_id,
                 snapshot,
             } => {
-                let attribution = self
-                    .active_workers
-                    .get(&envelope.task_id)
-                    .map(|worker| (worker.route.provider.clone(), worker.quota_group.clone()));
+                let active_meta = self.active_workers.get(&envelope.task_id).map(|worker| {
+                    (
+                        worker.route.provider.clone(),
+                        worker.quota_group.clone(),
+                        worker.stage,
+                    )
+                });
                 let _ = self
                     .journal
-                    .record_routed_thread_usage(
+                    .record_routed_thread_usage_with_stage(
                         &envelope.tracker_id,
                         &envelope.task_id,
                         &thread_id,
                         snapshot,
-                        attribution
+                        active_meta
                             .as_ref()
-                            .map(|(provider, group)| (provider, group.as_ref())),
+                            .map(|(provider, group, _)| (provider, group.as_ref())),
+                        active_meta.as_ref().map(|(_, _, stage)| *stage),
                         now_utc,
                     )
                     .await;

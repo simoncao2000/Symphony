@@ -1,0 +1,29 @@
+#!/bin/sh
+set -eu
+
+TODO_FILE="${TODO_FILE:-.todo.txt}"
+cmd="${1:-}"
+if [ -z "$cmd" ]; then
+    echo "usage: todo <add|list> [args...]" >&2
+    exit 1
+fi
+shift
+
+case "$cmd" in
+    add)
+        if [ "$#" -eq 0 ]; then
+            echo "todo add requires item text" >&2
+            exit 1
+        fi
+        printf '[ ] %s\n' "$*" >> "$TODO_FILE"
+        ;;
+    list)
+        if [ -f "$TODO_FILE" ]; then
+            cat "$TODO_FILE"
+        fi
+        ;;
+    *)
+        echo "unknown command: $cmd" >&2
+        exit 1
+        ;;
+esac

@@ -256,6 +256,20 @@ pub struct VerificationConfig {
     pub timeout_seconds: u64,
 }
 
+impl VerificationConfig {
+    /// Deterministic SHA-256 hex digest of the ordered verification command argv list.
+    pub fn commands_digest(&self) -> String {
+        let argvs: Vec<&[String]> = self
+            .commands
+            .iter()
+            .map(|cmd| cmd.argv.as_slice())
+            .collect();
+        let bytes =
+            serde_json::to_vec(&argvs).expect("Vec<&[String]> serialization to JSON is infallible");
+        WorkflowDigest::from_bytes(&bytes).as_str().to_owned()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HooksConfig {
     pub after_create: Option<String>,

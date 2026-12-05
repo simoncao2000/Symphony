@@ -2438,6 +2438,7 @@ async fn run_status(paths: &ProjectPaths, json: bool) -> Result<()> {
             }
         }
         if view.total_usage.is_some()
+            || !view.usage_by_stage.is_empty()
             || !view.usage_by_provider.is_empty()
             || !view.usage_by_quota_group.is_empty()
         {
@@ -2446,6 +2447,12 @@ async fn run_status(paths: &ProjectPaths, json: bool) -> Result<()> {
                 println!(
                     "    total: {} (coverage={} reset_anomaly={})",
                     total.display, total.coverage, total.reset_anomaly_detected
+                );
+            }
+            for st in &view.usage_by_stage {
+                println!(
+                    "    stage {}: {} (coverage={} tasks={})",
+                    st.stage, st.usage.display, st.usage.coverage, st.task_count
                 );
             }
             for prov in &view.usage_by_provider {
@@ -2769,7 +2776,7 @@ fn read_task_show_offline(paths: &ProjectPaths, reference: &str) -> Result<TaskV
     }
     let db = ProjectDb::open_read_only(&paths.db_path)?;
     let journal = Journal::from_read_only(db.clone());
-    let (tracker_id, task, jrec) = match offline_tracker_kind(paths) {
+    let (tracker_id, task, jrec, chain_task_ids) = match offline_tracker_kind(paths) {
         TrackerKind::Local => {
             let tracker = LocalTracker::from_read_only(db);
             let task = tracker.get_task_blocking(reference)?;
@@ -2777,7 +2784,14 @@ fn read_task_show_offline(paths: &ProjectPaths, reference: &str) -> Result<TaskV
                 .get_task_blocking(tracker.tracker_id(), &task.id)
                 .ok()
                 .flatten();
-            (tracker.tracker_id().clone(), task, jrec)
+            let chain_task_ids = if task.chain.is_some() {
+                tracker
+                    .plan_chain_task_ids_blocking(&task.id)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            (tracker.tracker_id().clone(), task, jrec, chain_task_ids)
         }
         TrackerKind::Jira => {
             let tracker_id = offline_tracker_id(paths);
@@ -2789,7 +2803,7 @@ fn read_task_show_offline(paths: &ProjectPaths, reference: &str) -> Result<TaskV
                     anyhow::anyhow!("task `{reference}` not found in runtime journal")
                 })?;
             let task = service::synthesize_task_from_journal(&jrec);
-            (tracker_id, task, Some(jrec))
+            (tracker_id, task, Some(jrec), Vec::new())
         }
     };
     let route = if jrec.is_none() {
@@ -2803,6 +2817,16 @@ fn read_task_show_offline(paths: &ProjectPaths, reference: &str) -> Result<TaskV
     let provider_usage = journal
         .task_provider_usage_blocking(&tracker_id, &task.id)
         .unwrap_or_default();
+    let stage_usage = journal
+        .task_stage_usage_blocking(&tracker_id, &task.id)
+        .unwrap_or_default();
+    let chain_usage = if chain_task_ids.is_empty() {
+        None
+    } else {
+        journal
+            .chain_usage_summary_blocking(&tracker_id, &chain_task_ids)
+            .ok()
+    };
     let fallback_decisions = journal
         .list_fallback_decisions_for_task_blocking(&task.id)
         .unwrap_or_default();
@@ -2823,7 +2847,8 @@ fn read_task_show_offline(paths: &ProjectPaths, reference: &str) -> Result<TaskV
             failed_providers,
             workflow.as_ref().map(|wf| &wf.config),
             views::env_advisory_token_budget(),
-        ))
+        )
+        .with_stage_and_chain_usage(stage_usage, chain_usage))
 }
 
 fn read_status_offline(paths: &ProjectPaths) -> Result<StatusView> {
@@ -3292,13 +3317,22 @@ fn print_task_view(view: &TaskView, json: bool) -> Result<()> {
                 println!("{line}");
             }
             if let Some(review) = &view.review {
+                let reused_suffix = if review.reused_evidence {
+                    match review.reused_from_generation {
+                        Some(origin_gen) => format!(" reused=true (from_gen={origin_gen})"),
+                        None => " reused=true".to_owned(),
+                    }
+                } else {
+                    String::new()
+                };
                 println!(
-                    "  review: passed={} trigger={} digest={} files={} untracked={}",
+                    "  review: passed={} trigger={} digest={} files={} untracked={}{}",
                     review.passed,
                     review.trigger,
                     review.worktree_content_digest,
                     review.change_inventory.len(),
-                    review.untracked_files.len()
+                    review.untracked_files.len(),
+                    reused_suffix
                 );
             }
         }
@@ -3338,6 +3372,25 @@ fn task_usage_lines(view: &TaskView) -> Vec<String> {
             j.usage.coverage_kind(),
             j.usage.reset_anomaly_detected
         ));
+        if !view.stage_usage.is_empty() {
+            lines.push("  usage_by_stage:".to_owned());
+            for entry in &view.stage_usage {
+                let providers = if entry.by_provider.is_empty() {
+                    String::new()
+                } else {
+                    let parts: Vec<String> = entry
+                        .by_provider
+                        .iter()
+                        .map(|p| format!("{}: {}", p.provider, p.usage.display))
+                        .collect();
+                    format!(" [{}]", parts.join(", "))
+                };
+                lines.push(format!(
+                    "    - {}: {} (coverage={}){}",
+                    entry.stage, entry.usage.display, entry.usage.coverage, providers
+                ));
+            }
+        }
         if !view.provider_usage.is_empty() {
             lines.push("  usage_by_provider:".to_owned());
             for entry in &view.provider_usage {
@@ -3349,6 +3402,23 @@ fn task_usage_lines(view: &TaskView) -> Vec<String> {
                     "    - {} (quota_group={}): {} (coverage={})",
                     entry.provider, group, entry.usage.display, entry.usage.coverage
                 ));
+            }
+        }
+        if let Some(chain) = &view.chain_usage {
+            lines.push(format!(
+                "  chain_usage ({} tasks): {} (coverage={} reset_anomaly={})",
+                chain.task_count,
+                chain.usage.display,
+                chain.usage.coverage,
+                chain.usage.reset_anomaly_detected
+            ));
+            if !chain.stage_usage.is_empty() {
+                for entry in &chain.stage_usage {
+                    lines.push(format!(
+                        "    - stage {}: {} (coverage={})",
+                        entry.stage, entry.usage.display, entry.usage.coverage
+                    ));
+                }
             }
         }
         if !view.budgets.is_empty() {

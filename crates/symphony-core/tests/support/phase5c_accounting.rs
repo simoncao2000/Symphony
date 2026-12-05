@@ -8,8 +8,8 @@ use symphony_core::{
     ProviderId, ProviderLimitSnapshot, ProviderLimitWindow, QuotaCooldown, QuotaGroupId,
     ResolvedRoute, RouteCheckOutcome, RouteMatchRule, RoutePrecheck, Scheduler, TaskId,
     TeardownReceipt, TokioAnchoredClock, TrackerId, TrackerState, TurnOutcome, UsageCoverageKind,
-    UsageSnapshot, WorkerCommand, WorkerEvent, WorkerEventEnvelope, WorkerLaunch, WorkerSpawner,
-    Workflow, WorkflowConfig, WorkflowDigest,
+    UsageSnapshot, UsageStage, WorkerCommand, WorkerEvent, WorkerEventEnvelope, WorkerLaunch,
+    WorkerSpawner, Workflow, WorkflowConfig, WorkflowDigest,
 };
 use tempfile::tempdir;
 use tokio::sync::{Notify, mpsc};
@@ -525,7 +525,28 @@ async fn usage_aggregates_per_task_provider_and_quota_group_across_fallback_and_
     assert!(rec.usage.has_unknown_usage);
     assert_eq!(rec.usage.coverage_kind(), UsageCoverageKind::Partial);
 
+    // Phase 6H: the alternate route after handoff is attributed to the fallback stage.
+    let stages = journal
+        .task_stage_usage(&tracker_id, &task_id)
+        .await
+        .unwrap();
+    assert_eq!(stages.len(), 2);
+    assert_eq!(stages[0].stage, UsageStage::Initial);
+    assert_eq!(stages[0].usage.known_total_tokens, 250);
+    assert_eq!(stages[0].by_provider[0].provider.as_str(), "alpha");
+    assert_eq!(stages[1].stage, UsageStage::Fallback);
+    assert_eq!(stages[1].usage.coverage_kind(), UsageCoverageKind::Unknown);
+    assert_eq!(stages[1].by_provider[0].provider.as_str(), "beta");
+    let gens = journal
+        .list_generations(&tracker_id, &task_id)
+        .await
+        .unwrap();
+    assert_eq!(gens.last().unwrap().stage, Some(UsageStage::Fallback));
+
     let report = journal.usage_report(&tracker_id, now).await.unwrap();
+    assert_eq!(report.stages.len(), 2);
+    assert_eq!(report.stages[1].stage, UsageStage::Fallback);
+    assert!(report.stages[1].usage.has_unknown_usage);
     assert_eq!(report.providers.len(), 2);
     let alpha_prov = report
         .providers

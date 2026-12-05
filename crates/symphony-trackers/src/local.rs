@@ -407,6 +407,27 @@ impl LocalTracker {
             .map_err(flatten_err)
     }
 
+    /// Returns all task IDs belonging to the same 6G plan chain as `task_id`, ordered by chain
+    /// index. Returns an empty vector if `task_id` is not part of a plan chain.
+    pub async fn plan_chain_task_ids(&self, task_id: &TaskId) -> Result<Vec<TaskId>, TrackerError> {
+        let task_id = task_id.as_str().to_owned();
+        self.db
+            .interact(move |conn| plan_chain_task_ids_conn(conn, &task_id))
+            .await
+            .map_err(flatten_err)
+    }
+
+    /// Synchronous variant of `plan_chain_task_ids` for offline CLI reads.
+    pub fn plan_chain_task_ids_blocking(
+        &self,
+        task_id: &TaskId,
+    ) -> Result<Vec<TaskId>, TrackerError> {
+        let task_id = task_id.as_str().to_owned();
+        self.db
+            .interact_blocking(move |conn| plan_chain_task_ids_conn(conn, &task_id))
+            .map_err(flatten_err)
+    }
+
     /// Atomically removes the setup-pending hold from a task once interaction setup completes,
     /// preserving any user labels, persisted interaction options, and independent draft hold.
     /// Idempotent if the setup hold was already released.
@@ -1136,6 +1157,52 @@ fn parse_derived_split_index(base_key: &str, key: &str) -> Option<usize> {
     } else {
         None
     }
+}
+
+fn plan_chain_task_ids_conn(
+    conn: &rusqlite::Connection,
+    task_id: &str,
+) -> Result<Vec<TaskId>, InternalError> {
+    let raw_control: Option<Option<String>> = conn
+        .query_row(
+            "SELECT control_json FROM local_tasks WHERE id = ?1",
+            params![task_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(control_opt) = raw_control else {
+        return Ok(Vec::new());
+    };
+    let control = parse_control_json(control_opt.as_deref()).map_err(InternalError::Tracker)?;
+    let Some(owner) = control.plan_split else {
+        return Ok(Vec::new());
+    };
+    let mut stmt = conn.prepare(
+        "SELECT id, control_json
+         FROM local_tasks
+         WHERE json_extract(control_json, '$.plan_split.base_key') = ?1",
+    )?;
+    let rows = stmt.query_map(params![owner.base_key], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+    })?;
+    let mut members: Vec<(usize, TaskId)> = Vec::new();
+    for row in rows {
+        let (candidate_id, candidate_control_raw) = row?;
+        let candidate_control =
+            parse_control_json(candidate_control_raw.as_deref()).map_err(InternalError::Tracker)?;
+        if let Some(p) = candidate_control.plan_split
+            && p.base_key == owner.base_key
+            && p.count == owner.count
+            && p.plan_digest == owner.plan_digest
+        {
+            let id = TaskId::new(candidate_id).ok_or_else(|| {
+                InternalError::Tracker(TrackerError::Db("empty plan task id".to_owned()))
+            })?;
+            members.push((p.index, id));
+        }
+    }
+    members.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(members.into_iter().map(|(_, id)| id).collect())
 }
 
 fn find_plan_split_conflict_conn(
