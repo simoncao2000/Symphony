@@ -9,6 +9,14 @@ fi
 ARM="$1"
 SPEC="$2"
 MODEL="${3:-${BENCH_MODEL:-gpt-6.2-sol}}"
+case "$MODEL" in
+    *[,\"]*|*"
+"*)
+        # summarize.sh splits rows on commas, so CSV fields must not contain them.
+        echo "model name must not contain commas, quotes, or newlines: $MODEL" >&2
+        exit 2
+        ;;
+esac
 
 case "$ARM" in
     symphony|manual) ;;
@@ -229,10 +237,14 @@ PY
 
         HALTED=0
         for tid in $TASK_IDS; do
-            (cd "$REPO_DIR" && "$SYMPHONY_BIN_RESOLVED" task show "$tid" --state-dir "$STATE_DIR" --json >"$WORK_DIR/task-$tid.json")
+            # A transient read failure skips this poll instead of aborting the run under `set -e`.
+            (cd "$REPO_DIR" && "$SYMPHONY_BIN_RESOLVED" task show "$tid" --state-dir "$STATE_DIR" --json >"$WORK_DIR/task-$tid.json") || continue
             st="$(python3 - "$WORK_DIR/task-$tid.json" <<'PY'
 import json, sys
-print(json.load(open(sys.argv[1])).get("journal_state", ""))
+try:
+    print(json.load(open(sys.argv[1])).get("journal_state", ""))
+except (OSError, ValueError):
+    print("")
 PY
 )"
             if [ "$tid" = "$FINAL_TASK_ID" ]; then
@@ -321,7 +333,18 @@ else
         BENCH_SPEC="$SPEC" BENCH_MODEL="$MODEL" \
             python3 "$SCRIPT_DIR/stubs/codex_exec_stub.py" --cd "$REPO_DIR" <"$SPEC_DIR/prompt.md" >"$EVENTS_FILE"
     else
-        codex exec --json --model "$MODEL" --sandbox workspace-write --cd "$REPO_DIR" --ephemeral - <"$SPEC_DIR/prompt.md" >"$EVENTS_FILE" || true
+        # macOS has no `timeout`; python3 enforces BENCH_TIMEOUT_SECONDS and kills the session on expiry.
+        python3 - "$TIMEOUT_SECONDS" "$SPEC_DIR/prompt.md" "$EVENTS_FILE" codex exec --json --model "$MODEL" \
+            --sandbox workspace-write --cd "$REPO_DIR" --ephemeral - <<'PY' || true
+import subprocess, sys
+timeout, prompt, events, cmd = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4:]
+with open(prompt, "rb") as stdin, open(events, "wb") as out:
+    try:
+        sys.exit(subprocess.run(cmd, stdin=stdin, stdout=out, timeout=timeout).returncode)
+    except subprocess.TimeoutExpired:
+        print(f"codex exec timed out after {timeout}s", file=sys.stderr)
+        sys.exit(124)
+PY
     fi
 
     TOKEN_LINE="$(python3 - "$EVENTS_FILE" <<'PY'
