@@ -383,6 +383,8 @@ pub enum WorkerEvent {
         teardown_receipt: Option<TeardownReceipt>,
     },
     /// All required verification commands passed.
+    /// For an intermediate plan step, the worker revalidates the checkpoint digest
+    /// against durable verification evidence before publishing success.
     VerificationPassed {
         worktree_content_digest: String,
         evidence_path: Option<PathBuf>,

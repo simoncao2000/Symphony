@@ -911,6 +911,65 @@ fn phase3_exit_supervised_restart_obsolete_replay_and_input() {
 }
 
 #[test]
+fn supervised_plan_keeps_approval_and_review_for_intermediate_step() {
+    let tmp = short_tempdir();
+    let (repo, _) = init_disposable_repo(tmp.path());
+    let state = tmp.path().join("state");
+    let control = tmp.path().join("ctl");
+    fs::create_dir_all(&control).unwrap();
+    let workflow = repo.join("WORKFLOW.md");
+    fs::write(
+        &workflow,
+        build_workflow_doc(
+            &tmp.path().join("wt"),
+            &write_scripted_server(tmp.path()),
+            "supervised",
+            &control,
+            1,
+            "    - - /bin/sh\n      - -c\n      - test -f approved_edit.txt",
+        ),
+    )
+    .unwrap();
+    let mut service = ServiceGuard::spawn(&repo, &state, &workflow);
+    let plan = repo.join("plan.md");
+    fs::write(&plan, "## First\nA\n## Second\nB\n").unwrap();
+    let submitted = run_cli_json(
+        &state,
+        &[
+            "run",
+            "--plan",
+            plan.to_str().unwrap(),
+            "--mode",
+            "supervised",
+            "--json",
+        ],
+    );
+    let first = submitted["subtasks"][0]["id"].as_str().unwrap();
+    let second = submitted["subtasks"][1]["id"].as_str().unwrap();
+    let timeout = Duration::from_secs(20);
+    let waiting = wait_for_journal_state(&state, first, "AwaitingHuman", timeout);
+    let request = &waiting["journal"]["pending_request"];
+    run_cli_json(
+        &state,
+        &[
+            "task",
+            "approve",
+            first,
+            "--request-id",
+            request["request_id"].as_str().unwrap(),
+            "--revision",
+            &request["bound_journal_revision"].to_string(),
+            "--json",
+        ],
+    );
+    let verified = wait_for_journal_state(&state, first, "HumanReview", timeout);
+    assert_eq!(verified["review"]["passed"], true);
+    let next = run_cli_json(&state, &["task", "show", second, "--json"]);
+    assert_eq!(next["task"]["dispatchability"]["status"], "ineligible");
+    service.stop_cleanly();
+}
+
+#[test]
 fn phase3_exit_mode_switch_running_task_to_more_restrictive() {
     let tmp = short_tempdir();
     let (repo, _head_sha) = init_disposable_repo(tmp.path());

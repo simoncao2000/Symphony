@@ -99,6 +99,19 @@ impl Dispatchability {
     }
 }
 
+/// One-based position within an ordered plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainPosition {
+    pub index: usize,
+    pub count: usize,
+}
+
+impl ChainPosition {
+    pub fn has_successor(self) -> bool {
+        self.index < self.count
+    }
+}
+
 /// Normalized task record crossing the tracker boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Task {
@@ -118,6 +131,8 @@ pub struct Task {
     pub provider: Option<ProviderId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<TaskCategory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain: Option<ChainPosition>,
     pub dependencies: Vec<DependencyRef>,
     pub dispatchability: Dispatchability,
 }
@@ -271,6 +286,13 @@ pub trait Tracker: Send + Sync {
     /// Refresh a bounded batch of tasks by immutable `TaskId`.
     /// Omission on success means the task is missing; an error makes no statement about membership.
     fn by_ids<'a>(&'a self, ids: &'a [TaskId]) -> BoxFuture<'a, Result<Vec<Task>, TrackerError>>;
+
+    /// Done worktrees still needed by an unfinished plan.
+    fn retained_plan_worktrees(
+        &self,
+    ) -> BoxFuture<'_, Result<std::collections::HashSet<TaskId>, TrackerError>> {
+        Box::pin(async { Ok(Default::default()) })
+    }
 
     /// Optional local SQLite transaction hook when the tracker shares `ProjectDb`.
     fn local_tx_hook(&self) -> Option<Arc<dyn LocalTrackerTxHook>> {

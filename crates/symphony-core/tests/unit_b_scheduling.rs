@@ -234,6 +234,7 @@ fn make_task(
         priority,
         labels: labels.iter().map(|s| (*s).to_owned()).collect(),
         dependencies,
+        chain: None,
         dispatchability,
     }
 }

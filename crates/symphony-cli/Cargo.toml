@@ -24,10 +24,11 @@ symphony-agents.workspace = true
 symphony-core.workspace = true
 symphony-trackers.workspace = true
 tokio.workspace = true
+tempfile.workspace = true
+uuid.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
 nix.workspace = true
-tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

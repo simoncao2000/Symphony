@@ -1167,6 +1167,7 @@ fn open_task(id: &str) -> Task {
         priority: Some(1),
         labels: Vec::new(),
         dependencies: Vec::new(),
+        chain: None,
         dispatchability: Dispatchability::Eligible,
     }
 }

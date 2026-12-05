@@ -78,6 +78,7 @@ pub async fn reconcile_terminal_worktrees(
     journal: &Journal,
     tracker_id: &TrackerId,
     active_task_ids: &HashSet<TaskId>,
+    retained_plan_ids: &HashSet<TaskId>,
     ctx: &CleanupContext,
     mut shutdown_rx: Option<&mut mpsc::Receiver<WorkerCommand>>,
     now: DateTime<Utc>,
@@ -142,6 +143,17 @@ pub async fn reconcile_terminal_worktrees(
             let reason = format!(
                 "interrupted hook `{hook_name}` left uncertain side effects; retaining worktree"
             );
+            record_retained_if_changed(journal, tracker_id, &rec, &reason, now).await;
+            report.retained.push(CleanupAction::Retained {
+                task_id: Some(rec.task_id),
+                path: wt_path,
+                reason,
+            });
+            continue;
+        }
+
+        if retained_plan_ids.contains(&rec.task_id) {
+            let reason = "unfinished plan still needs its predecessor worktree".to_owned();
             record_retained_if_changed(journal, tracker_id, &rec, &reason, now).await;
             report.retained.push(CleanupAction::Retained {
                 task_id: Some(rec.task_id),

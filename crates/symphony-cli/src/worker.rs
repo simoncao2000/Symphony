@@ -195,10 +195,27 @@ impl AutonomousWorker {
             }
         };
 
+        let mut base_ref = workflow.config.workspace.base_ref.clone();
+        if existing_record.is_none() && launch.task.chain.is_some_and(|chain| chain.index > 1) {
+            match self.accepted_predecessor_base(&launch).await {
+                Ok(base) => base_ref = base,
+                Err(err) => {
+                    self.emit_blocked(
+                        &event_tx,
+                        &launch,
+                        format!("plan predecessor: {err:#}"),
+                        false,
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
         let prepared = match manager.prepare_worktree_with_status(
             &task_id,
-            &workflow.config.workspace.base_ref,
+            &base_ref,
             existing_record.as_ref(),
+            launch.task.chain.is_some(),
         ) {
             Ok(p) => p,
             Err(err) => {
@@ -1535,7 +1552,7 @@ impl AutonomousWorker {
                                                         let all_passed =
                                                             results.iter().all(|r| r.passed);
                                                         let inspection = match manager
-                                                            .inspect_worktree(&record)
+                                                            .inspect_for_review(&record, all_passed && launch.task.chain.is_some())
                                                         {
                                                             Ok(ins) => ins,
                                                             Err(err) => {
@@ -2004,7 +2021,9 @@ impl AutonomousWorker {
             }
             VerificationRunOutcome::Completed { results } => {
                 let all_passed = results.iter().all(|r| r.passed);
-                let inspection = match manager.inspect_worktree(&record) {
+                let inspection = match manager
+                    .inspect_for_review(&record, all_passed && launch.task.chain.is_some())
+                {
                     Ok(ins) => ins,
                     Err(err) => {
                         self.emit_blocked(
@@ -2031,6 +2050,25 @@ impl AutonomousWorker {
                 );
                 let evidence_path = review_record.write_durable(&self.evidence_dir).ok();
 
+                if all_passed && launch.task.chain.is_some() {
+                    if evidence_path.is_none() {
+                        self.emit_blocked(
+                            &event_tx,
+                            &launch,
+                            "could not persist plan verification evidence".to_owned(),
+                            false,
+                        )
+                        .await;
+                        return;
+                    }
+                    if launch.task.chain.is_some_and(|p| p.has_successor())
+                        && let Err(err) = record.verify_digest(&inspection.content_digest)
+                    {
+                        self.emit_blocked(&event_tx, &launch, err.to_string(), false)
+                            .await;
+                        return;
+                    }
+                }
                 if all_passed {
                     self.logger.write_event(
                         Some(task_id.as_str()),
@@ -2093,6 +2131,42 @@ impl AutonomousWorker {
                 self.emit_blocked(&event_tx, &launch, reason, true).await;
             }
         }
+    }
+
+    async fn accepted_predecessor_base(
+        &self,
+        launch: &WorkerLaunch,
+    ) -> Result<symphony_core::BaseRef> {
+        let [pred] = launch.task.dependencies.as_slice() else {
+            anyhow::bail!("expected one predecessor");
+        };
+        let rec = self
+            .journal
+            .get_task(&launch.tracker_id, &pred.id)
+            .await?
+            .context("missing predecessor journal record")?;
+        let evidence = ReviewRecord::load(
+            rec.evidence_path
+                .as_deref()
+                .context("missing verification evidence")?,
+        )?;
+        anyhow::ensure!(
+            rec.state == symphony_core::JournalState::Done
+                && evidence.passed
+                && evidence.task_id == pred.id.as_str()
+                && evidence.generation == rec.current_generation
+                && Some(evidence.worktree_content_digest.as_str())
+                    == rec.verified_content_digest.as_deref()
+                && evidence.change_inventory.is_empty(),
+            "predecessor lacks an accepted clean checkpoint"
+        );
+        // Pin the accepted SHA, even if someone later advances the predecessor branch.
+        let base = symphony_core::BaseRef::parse(&evidence.head_commit)?;
+        anyhow::ensure!(
+            matches!(base, symphony_core::BaseRef::CommitSha(_)),
+            "invalid checkpoint commit"
+        );
+        Ok(base)
     }
 
     async fn run_after_run_best_effort(
@@ -2536,29 +2610,6 @@ pub async fn run_verification_suite(
     }
 
     VerificationRunOutcome::Completed { results }
-}
-
-/// Validates that the worktree's current `content_digest` still matches `expected_digest`.
-/// Returns `Ok(())` when unchanged, or an error refusing completion when modified.
-pub fn revalidate_worktree_digest(worktree_identity: &str, expected_digest: &str) -> Result<()> {
-    let record = WorktreeRecord::from_identity_string(worktree_identity)
-        .context("failed to parse registered worktree identity")?;
-    let manager = WorktreeManager::new(&record.git_common_dir, &record.workspace_root)
-        .context("failed to initialize worktree manager for digest revalidation")?;
-    manager
-        .revalidate_worktree(&record)
-        .context("worktree revalidation failed before completion")?;
-    let inspection = manager
-        .inspect_worktree(&record)
-        .context("worktree inspection failed before completion")?;
-    if inspection.content_digest != expected_digest {
-        anyhow::bail!(
-            "refusing completion: worktree contents changed since last passing verification (verified={}, current={}); run `symphony task verify <ID>` first",
-            expected_digest,
-            inspection.content_digest
-        );
-    }
-    Ok(())
 }
 
 pub fn format_verification_feedback(failed: &VerificationCommandResult) -> String {
