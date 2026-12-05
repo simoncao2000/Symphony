@@ -745,6 +745,77 @@ impl Tracker for LocalTracker {
         })
     }
 
+    fn plan_predecessor<'a>(
+        &'a self,
+        task_id: &'a TaskId,
+    ) -> BoxFuture<'a, Result<Option<TaskId>, TrackerError>> {
+        let task_id_str = task_id.as_str().to_owned();
+        let db = self.db.clone();
+        Box::pin(async move {
+            db.interact(move |conn| -> Result<Option<TaskId>, InternalError> {
+                let raw_control: Option<Option<String>> = conn
+                    .query_row(
+                        "SELECT control_json FROM local_tasks WHERE id = ?1",
+                        params![task_id_str],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let Some(control_opt) = raw_control else {
+                    return Ok(None);
+                };
+                let control = parse_control_json(control_opt.as_deref())
+                    .map_err(InternalError::Tracker)?;
+                let Some(owner) = control.plan_split else {
+                    return Ok(None);
+                };
+                if owner.index <= 1 {
+                    return Ok(None);
+                }
+                let pred_index = owner.index - 1;
+                let mut stmt = conn.prepare(
+                    "SELECT id, control_json
+                     FROM local_tasks
+                     WHERE id != ?1
+                       AND json_extract(control_json, '$.plan_split.base_key') = ?2
+                       AND json_extract(control_json, '$.plan_split.index') = ?3",
+                )?;
+                let rows = stmt.query_map(
+                    params![task_id_str, owner.base_key, pred_index as i64],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                )?;
+                let mut matches = Vec::new();
+                for row in rows {
+                    let (candidate_id, candidate_control_raw) = row?;
+                    let candidate_control = parse_control_json(candidate_control_raw.as_deref())
+                        .map_err(InternalError::Tracker)?;
+                    if candidate_control.plan_split.as_ref().is_some_and(|p| {
+                        p.base_key == owner.base_key
+                            && p.index == pred_index
+                            && p.count == owner.count
+                            && p.plan_digest == owner.plan_digest
+                    }) {
+                        let id = TaskId::new(candidate_id).ok_or_else(|| {
+                            InternalError::Tracker(TrackerError::Db(
+                                "empty plan predecessor task id".to_owned(),
+                            ))
+                        })?;
+                        matches.push(id);
+                    }
+                }
+                match matches.as_slice() {
+                    [] => Ok(None),
+                    [id] => Ok(Some(id.clone())),
+                    _ => Err(InternalError::Tracker(TrackerError::Db(format!(
+                        "ambiguous plan predecessor for `{task_id_str}` (base_key `{}`, index {pred_index})",
+                        owner.base_key
+                    )))),
+                }
+            })
+            .await
+            .map_err(flatten_err)
+        })
+    }
+
     fn local_tx_hook(&self) -> Option<Arc<dyn LocalTrackerTxHook>> {
         Some(Arc::new(LocalTrackerHook {
             tracker_id: self.tracker_id.clone(),

@@ -2137,12 +2137,32 @@ impl AutonomousWorker {
         &self,
         launch: &WorkerLaunch,
     ) -> Result<symphony_core::BaseRef> {
-        let [pred] = launch.task.dependencies.as_slice() else {
-            anyhow::bail!("expected one predecessor");
-        };
+        let chain = launch
+            .task
+            .chain
+            .filter(|c| c.index > 1)
+            .context("task is not a chained plan successor")?;
+        let pred_id = self
+            .tracker
+            .plan_predecessor(&launch.task_id)
+            .await
+            .context("failed to resolve plan_split predecessor")?
+            .with_context(|| {
+                format!(
+                    "no matching plan_split predecessor (index {}) for step {}/{}",
+                    chain.index - 1,
+                    chain.index,
+                    chain.count
+                )
+            })?;
+        anyhow::ensure!(
+            launch.task.dependencies.iter().any(|dep| dep.id == pred_id),
+            "plan_split predecessor `{pred_id}` (index {}) is not listed in task dependencies",
+            chain.index - 1
+        );
         let rec = self
             .journal
-            .get_task(&launch.tracker_id, &pred.id)
+            .get_task(&launch.tracker_id, &pred_id)
             .await?
             .context("missing predecessor journal record")?;
         let evidence = ReviewRecord::load(
@@ -2153,7 +2173,7 @@ impl AutonomousWorker {
         anyhow::ensure!(
             rec.state == symphony_core::JournalState::Done
                 && evidence.passed
-                && evidence.task_id == pred.id.as_str()
+                && evidence.task_id == pred_id.as_str()
                 && evidence.generation == rec.current_generation
                 && Some(evidence.worktree_content_digest.as_str())
                     == rec.verified_content_digest.as_deref()
@@ -2815,5 +2835,526 @@ fn redact_agent_error(error: AgentError) -> AgentError {
         AgentError::Permanent { message } => AgentError::Permanent {
             message: redact_and_bound(&message, 1024),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evidence::REVIEW_RECORD_SCHEMA_VERSION;
+    use symphony_core::{
+        AccountClass, Attempt, BaseRef, ClaimRequest, JournalState, ModelId, ProjectDb, ProviderId,
+        ResolvedRoute, RouteMatchRule, TaskId, TaskOwner,
+    };
+    use symphony_trackers::{CreateTaskInput, LocalTracker, PlanSplitOwnership};
+
+    fn test_workflow() -> Arc<Workflow> {
+        let doc = r#"---
+tracker:
+  kind: local
+  required_labels: []
+workspace:
+  root: /tmp/symphony-worker-test-worktrees
+  base_ref: refs/heads/main
+polling:
+  interval_seconds: 30
+agent:
+  max_concurrent_agents: 1
+providers:
+  claude:
+    command: [claude]
+    account_class: subscription
+    model: sonnet
+    authorized: true
+routing:
+  default_provider: claude
+verification:
+  commands:
+    - - /bin/sh
+      - -c
+      - "true"
+---
+Task {{ issue.identifier }}: {{ issue.title }}
+"#;
+        Arc::new(Workflow::parse_str(doc).expect("valid workflow"))
+    }
+
+    async fn mark_task_done_with_checkpoint(
+        tracker: &LocalTracker,
+        journal: &Journal,
+        evidence_dir: &Path,
+        task_id: &TaskId,
+        identifier: &str,
+        head_commit: &str,
+    ) {
+        let now = Utc::now();
+        let digest = format!("digest-{}", task_id.as_str());
+        let record = ReviewRecord {
+            schema_version: REVIEW_RECORD_SCHEMA_VERSION,
+            task_id: task_id.as_str().to_owned(),
+            identifier: identifier.to_owned(),
+            generation: 1,
+            verified_at: now,
+            passed: true,
+            trigger: "worker".to_owned(),
+            pinned_base_commit: "0".repeat(40),
+            head_commit: head_commit.to_owned(),
+            worktree_path: PathBuf::from(format!("/tmp/wt/{}", task_id.as_str())),
+            worktree_content_digest: digest.clone(),
+            change_inventory: Vec::new(),
+            untracked_files: Vec::new(),
+            diff_stat: String::new(),
+            diff_patch: String::new(),
+            verification_results: Vec::new(),
+            agent_summary: Some("ok".to_owned()),
+        };
+        let evidence_path = record.write_durable(evidence_dir).expect("write evidence");
+
+        journal
+            .claim_task_atomic(
+                ClaimRequest {
+                    resolved_route: None,
+                    tracker_id: tracker.tracker_id().clone(),
+                    task_id: task_id.clone(),
+                    expected_tracker_revision: 1,
+                    expected_retry_generation: None,
+                    required_labels: Vec::new(),
+                    workflow_digest: test_workflow().digest.clone(),
+                    max_task_turns: 20,
+                    task_timeout_seconds: 3600,
+                    now,
+                },
+                tracker.local_tx_hook(),
+            )
+            .await
+            .expect("claim task");
+        let done = journal
+            .finish_verification(
+                tracker.tracker_id(),
+                task_id,
+                1,
+                digest,
+                Some(evidence_path),
+                tracker.local_tx_hook(),
+                "verified".to_owned(),
+                10,
+                now,
+            )
+            .await
+            .expect("finish verification");
+        assert_eq!(done.state, JournalState::Done);
+    }
+
+    fn make_launch(task: Task, wf: &Arc<Workflow>) -> WorkerLaunch {
+        WorkerLaunch {
+            tracker_id: task.tracker_id.clone(),
+            task_id: task.id.clone(),
+            task,
+            generation: 1,
+            attempt: Attempt::First,
+            workflow_digest: wf.digest.clone(),
+            workflow: Some(wf.clone()),
+            base_commit: None,
+            worktree_path: None,
+            worktree_identity: None,
+            controller_feedback: None,
+            remaining_task_turns: 20,
+            session_max_turns: 20,
+            inactivity_timeout: Duration::from_secs(300),
+            remaining_task_timeout: Duration::from_secs(3600),
+            effective_mode: ExecutionMode::Auto,
+            owner: TaskOwner::Agent,
+            journal_revision: 1,
+            approval_grant: None,
+            learn_state: None,
+            resolved_route: ResolvedRoute {
+                provider: ProviderId::new("claude").unwrap(),
+                matched_rule: RouteMatchRule::ProjectDefault,
+                model: Some(ModelId::new("sonnet").unwrap()),
+                account_class: Some(AccountClass::Subscription),
+                effort: None,
+                profile: Some(ProfileName::required()),
+            },
+            prechecked_execution: None,
+            fallback_handoff: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn accepted_predecessor_base_matches_plan_split_ownership_only() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = ProjectDb::open_in_memory_inline().expect("db");
+        let tracker = Arc::new(LocalTracker::new(db.clone()).expect("tracker"));
+        let journal = Journal::new(db).expect("journal");
+        let wf = test_workflow();
+        let evidence_dir = tmp.path().join("evidence");
+        fs::create_dir_all(&evidence_dir).expect("evidence dir");
+        let logs_dir = tmp.path().join("logs");
+        fs::create_dir_all(&logs_dir).expect("logs dir");
+
+        let worker = AutonomousWorker::new(
+            wf.clone(),
+            tmp.path().to_path_buf(),
+            PathBuf::from("/bin/true"),
+            tmp.path().join("locks"),
+            tmp.path().join("receipts"),
+            evidence_dir.clone(),
+            tracker.clone(),
+            journal.clone(),
+            Arc::new(RotatingLogWriter::new("test".to_owned(), logs_dir)),
+            RegistryRoutePrecheck::new(crate::adapters::production_registry(), None),
+        );
+
+        let sha_standalone = "1".repeat(40);
+        let sha_other_plan = "2".repeat(40);
+        let sha_plan_c_1 = "3".repeat(40);
+        let sha_plan_a_1 = "4".repeat(40);
+        let sha_plan_d_1 = "5".repeat(40);
+
+        let standalone = tracker
+            .add_task(CreateTaskInput {
+                idempotency_key: None,
+                title: "Standalone".to_owned(),
+                description: None,
+                priority: None,
+                labels: Vec::new(),
+                dependencies: Vec::new(),
+                provider: None,
+                category: None,
+                created_at: None,
+            })
+            .await
+            .unwrap()
+            .task;
+        mark_task_done_with_checkpoint(
+            &tracker,
+            &journal,
+            &evidence_dir,
+            &standalone.id,
+            &standalone.identifier,
+            &sha_standalone,
+        )
+        .await;
+
+        let other_plan_1 = tracker
+            .add_task_with_split_options(
+                CreateTaskInput {
+                    idempotency_key: Some("plan-other-1".to_owned()),
+                    title: "Other plan step 1".to_owned(),
+                    description: None,
+                    priority: None,
+                    labels: Vec::new(),
+                    dependencies: Vec::new(),
+                    provider: None,
+                    category: None,
+                    created_at: None,
+                },
+                false,
+                false,
+                Default::default(),
+                Some(PlanSplitOwnership {
+                    base_key: "plan-other".to_owned(),
+                    index: 1,
+                    count: 2,
+                    plan_digest: "digest-other".to_owned(),
+                }),
+            )
+            .await
+            .unwrap()
+            .task;
+        mark_task_done_with_checkpoint(
+            &tracker,
+            &journal,
+            &evidence_dir,
+            &other_plan_1.id,
+            &other_plan_1.identifier,
+            &sha_other_plan,
+        )
+        .await;
+
+        // 1. Single dependency from a DIFFERENT plan must be refused.
+        let wrong_base_step_2 = tracker
+            .add_task_with_split_options(
+                CreateTaskInput {
+                    idempotency_key: Some("plan-wrong-base-2".to_owned()),
+                    title: "Wrong base step 2".to_owned(),
+                    description: None,
+                    priority: None,
+                    labels: Vec::new(),
+                    dependencies: vec![other_plan_1.id.as_str().to_owned()],
+                    provider: None,
+                    category: None,
+                    created_at: None,
+                },
+                false,
+                false,
+                Default::default(),
+                Some(PlanSplitOwnership {
+                    base_key: "plan-wrong-base".to_owned(),
+                    index: 2,
+                    count: 2,
+                    plan_digest: "digest-wrong-base".to_owned(),
+                }),
+            )
+            .await
+            .unwrap()
+            .task;
+        let err = worker
+            .accepted_predecessor_base(&make_launch(wrong_base_step_2, &wf))
+            .await
+            .expect_err("must refuse dependency from a different plan base_key");
+        assert!(
+            err.to_string().contains("plan_split predecessor"),
+            "unexpected error: {err:#}"
+        );
+
+        // 2. Single dependency with no plan_split ownership (standalone) must be refused.
+        let standalone_dep_step_2 = tracker
+            .add_task_with_split_options(
+                CreateTaskInput {
+                    idempotency_key: Some("plan-b-2".to_owned()),
+                    title: "Standalone dep step 2".to_owned(),
+                    description: None,
+                    priority: None,
+                    labels: Vec::new(),
+                    dependencies: vec![standalone.id.as_str().to_owned()],
+                    provider: None,
+                    category: None,
+                    created_at: None,
+                },
+                false,
+                false,
+                Default::default(),
+                Some(PlanSplitOwnership {
+                    base_key: "plan-b".to_owned(),
+                    index: 2,
+                    count: 2,
+                    plan_digest: "digest-b".to_owned(),
+                }),
+            )
+            .await
+            .unwrap()
+            .task;
+        let err = worker
+            .accepted_predecessor_base(&make_launch(standalone_dep_step_2, &wf))
+            .await
+            .expect_err("must refuse standalone dependency lacking matching plan_split ownership");
+        assert!(
+            err.to_string().contains("plan_split predecessor"),
+            "unexpected error: {err:#}"
+        );
+
+        // 3. Same base_key, WRONG index (step 3 depending on step 1 instead of step 2) must be refused.
+        let plan_a_1 = tracker
+            .add_task_with_split_options(
+                CreateTaskInput {
+                    idempotency_key: Some("plan-a-1".to_owned()),
+                    title: "Plan A step 1".to_owned(),
+                    description: None,
+                    priority: None,
+                    labels: Vec::new(),
+                    dependencies: Vec::new(),
+                    provider: None,
+                    category: None,
+                    created_at: None,
+                },
+                false,
+                false,
+                Default::default(),
+                Some(PlanSplitOwnership {
+                    base_key: "plan-a".to_owned(),
+                    index: 1,
+                    count: 3,
+                    plan_digest: "digest-a".to_owned(),
+                }),
+            )
+            .await
+            .unwrap()
+            .task;
+        mark_task_done_with_checkpoint(
+            &tracker,
+            &journal,
+            &evidence_dir,
+            &plan_a_1.id,
+            &plan_a_1.identifier,
+            &sha_plan_a_1,
+        )
+        .await;
+        let plan_a_3 = tracker
+            .add_task_with_split_options(
+                CreateTaskInput {
+                    idempotency_key: Some("plan-a-3".to_owned()),
+                    title: "Plan A step 3".to_owned(),
+                    description: None,
+                    priority: None,
+                    labels: Vec::new(),
+                    dependencies: vec![plan_a_1.id.as_str().to_owned()],
+                    provider: None,
+                    category: None,
+                    created_at: None,
+                },
+                false,
+                false,
+                Default::default(),
+                Some(PlanSplitOwnership {
+                    base_key: "plan-a".to_owned(),
+                    index: 3,
+                    count: 3,
+                    plan_digest: "digest-a".to_owned(),
+                }),
+            )
+            .await
+            .unwrap()
+            .task;
+        let err = worker
+            .accepted_predecessor_base(&make_launch(plan_a_3, &wf))
+            .await
+            .expect_err("must refuse step 1 when step 3 requires index 2");
+        assert!(
+            err.to_string().contains("plan_split predecessor"),
+            "unexpected error: {err:#}"
+        );
+
+        // 4. Matching plan_split predecessor (same base_key, index - 1) succeeds even alongside an extra dependency.
+        let plan_c_1 = tracker
+            .add_task_with_split_options(
+                CreateTaskInput {
+                    idempotency_key: Some("plan-c-1".to_owned()),
+                    title: "Plan C step 1".to_owned(),
+                    description: None,
+                    priority: None,
+                    labels: Vec::new(),
+                    dependencies: Vec::new(),
+                    provider: None,
+                    category: None,
+                    created_at: None,
+                },
+                false,
+                false,
+                Default::default(),
+                Some(PlanSplitOwnership {
+                    base_key: "plan-c".to_owned(),
+                    index: 1,
+                    count: 2,
+                    plan_digest: "digest-c".to_owned(),
+                }),
+            )
+            .await
+            .unwrap()
+            .task;
+        mark_task_done_with_checkpoint(
+            &tracker,
+            &journal,
+            &evidence_dir,
+            &plan_c_1.id,
+            &plan_c_1.identifier,
+            &sha_plan_c_1,
+        )
+        .await;
+        let plan_c_2 = tracker
+            .add_task_with_split_options(
+                CreateTaskInput {
+                    idempotency_key: Some("plan-c-2".to_owned()),
+                    title: "Plan C step 2".to_owned(),
+                    description: None,
+                    priority: None,
+                    labels: Vec::new(),
+                    dependencies: vec![
+                        standalone.id.as_str().to_owned(),
+                        plan_c_1.id.as_str().to_owned(),
+                    ],
+                    provider: None,
+                    category: None,
+                    created_at: None,
+                },
+                false,
+                false,
+                Default::default(),
+                Some(PlanSplitOwnership {
+                    base_key: "plan-c".to_owned(),
+                    index: 2,
+                    count: 2,
+                    plan_digest: "digest-c".to_owned(),
+                }),
+            )
+            .await
+            .unwrap()
+            .task;
+        let base = worker
+            .accepted_predecessor_base(&make_launch(plan_c_2, &wf))
+            .await
+            .expect("matching plan_split predecessor must succeed");
+        assert_eq!(base, BaseRef::CommitSha(sha_plan_c_1));
+
+        // 5. Matching plan_split predecessor exists in tracker, but task does not depend on it -> refuse.
+        let plan_d_1 = tracker
+            .add_task_with_split_options(
+                CreateTaskInput {
+                    idempotency_key: Some("plan-d-1".to_owned()),
+                    title: "Plan D step 1".to_owned(),
+                    description: None,
+                    priority: None,
+                    labels: Vec::new(),
+                    dependencies: Vec::new(),
+                    provider: None,
+                    category: None,
+                    created_at: None,
+                },
+                false,
+                false,
+                Default::default(),
+                Some(PlanSplitOwnership {
+                    base_key: "plan-d".to_owned(),
+                    index: 1,
+                    count: 2,
+                    plan_digest: "digest-d".to_owned(),
+                }),
+            )
+            .await
+            .unwrap()
+            .task;
+        mark_task_done_with_checkpoint(
+            &tracker,
+            &journal,
+            &evidence_dir,
+            &plan_d_1.id,
+            &plan_d_1.identifier,
+            &sha_plan_d_1,
+        )
+        .await;
+        let plan_d_2 = tracker
+            .add_task_with_split_options(
+                CreateTaskInput {
+                    idempotency_key: Some("plan-d-2".to_owned()),
+                    title: "Plan D step 2".to_owned(),
+                    description: None,
+                    priority: None,
+                    labels: Vec::new(),
+                    dependencies: vec![standalone.id.as_str().to_owned()],
+                    provider: None,
+                    category: None,
+                    created_at: None,
+                },
+                false,
+                false,
+                Default::default(),
+                Some(PlanSplitOwnership {
+                    base_key: "plan-d".to_owned(),
+                    index: 2,
+                    count: 2,
+                    plan_digest: "digest-d".to_owned(),
+                }),
+            )
+            .await
+            .unwrap()
+            .task;
+        let err = worker
+            .accepted_predecessor_base(&make_launch(plan_d_2, &wf))
+            .await
+            .expect_err("must refuse when task dependencies omit its plan_split predecessor");
+        assert!(
+            err.to_string().contains("not listed in task dependencies"),
+            "unexpected error: {err:#}"
+        );
     }
 }

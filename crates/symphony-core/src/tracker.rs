@@ -294,6 +294,15 @@ pub trait Tracker: Send + Sync {
         Box::pin(async { Ok(Default::default()) })
     }
 
+    /// Resolves the unique immediate plan predecessor (same `plan_split.base_key`, `index - 1`)
+    /// for a chained task with `index > 1`. Returns `Ok(None)` when no matching predecessor exists.
+    fn plan_predecessor<'a>(
+        &'a self,
+        _task_id: &'a TaskId,
+    ) -> BoxFuture<'a, Result<Option<TaskId>, TrackerError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Optional local SQLite transaction hook when the tracker shares `ProjectDb`.
     fn local_tx_hook(&self) -> Option<Arc<dyn LocalTrackerTxHook>> {
         None

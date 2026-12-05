@@ -66,6 +66,34 @@ impl ProjectPaths {
         })
     }
 
+    /// Resolves the default worktree root (`<state-dir>/worktrees`) for a repository at `repo_root`.
+    pub fn default_workspace_root_for_repo(
+        repo_root: &Path,
+        state_dir_override: Option<&Path>,
+    ) -> Result<PathBuf> {
+        let effective_override = state_dir_override.map(Path::to_path_buf).or_else(|| {
+            std::env::var_os("SYMPHONY_STATE_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        });
+        let state_dir = if let Some(dir) = effective_override {
+            dir
+        } else {
+            let common_dir = resolve_git_path_in(Some(repo_root), "--git-common-dir")?;
+            let canonical = fs::canonicalize(&common_dir).with_context(|| {
+                format!(
+                    "failed to canonicalize Git common directory `{}`",
+                    common_dir.display()
+                )
+            })?;
+            let project_id = short_sha256(canonical.to_string_lossy().as_bytes());
+            let base =
+                default_user_state_root().unwrap_or_else(|_| std::env::temp_dir().join("symphony"));
+            base.join(project_id)
+        };
+        Ok(state_dir.join("worktrees"))
+    }
+
     /// Ensures the private per-user project state directory (and subdirectories) exist
     /// with owner-only (`0o700`) permissions on Unix.
     pub fn ensure_dirs(&self) -> Result<()> {
@@ -136,7 +164,15 @@ impl ProjectLock {
 }
 
 fn resolve_git_path(query: &str) -> Result<PathBuf> {
-    let output = Command::new("git")
+    resolve_git_path_in(None, query)
+}
+
+fn resolve_git_path_in(dir: Option<&Path>, query: &str) -> Result<PathBuf> {
+    let mut cmd = Command::new("git");
+    if let Some(dir) = dir {
+        cmd.current_dir(dir);
+    }
+    let output = cmd
         .args([
             "-c",
             "core.hooksPath=/dev/null",

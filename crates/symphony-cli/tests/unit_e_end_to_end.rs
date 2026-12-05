@@ -1240,3 +1240,70 @@ fn init_creates_only_its_files_and_preserves_existing_state() {
         );
     }
 }
+
+#[test]
+fn init_installs_neutral_preflight_valid_workflow_template() {
+    let tmp = short_tempdir();
+    let repo = tmp.path().join("neutral");
+    let xdg_state = tmp.path().join("xdg-state");
+    let out = Command::new(symphony_bin())
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env_remove("SYMPHONY_STATE_DIR")
+        .arg("init")
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let workflow_path = repo.join("WORKFLOW.md");
+    let contents = fs::read_to_string(&workflow_path).unwrap();
+    assert!(
+        !contents.contains("cargo check"),
+        "init template must not embed Rust-specific cargo check verification:\n{contents}"
+    );
+    assert!(
+        !contents.contains("/Users/Shared/symphony-worktrees"),
+        "init template must not hardcode /Users/Shared/symphony-worktrees:\n{contents}"
+    );
+    assert!(
+        !contents.contains("symphony-worktree"),
+        "init template must not embed Symphony's codex profile:\n{contents}"
+    );
+
+    let preflight = Command::new(symphony_bin())
+        .arg("preflight")
+        .arg("--workflow")
+        .arg(&workflow_path)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        preflight.status.success(),
+        "preflight failed on init WORKFLOW.md: {}",
+        String::from_utf8_lossy(&preflight.stderr)
+    );
+    let report: Value = serde_json::from_slice(&preflight.stdout).unwrap();
+    assert_eq!(report["status"], "config_ok");
+    let ws_root = Path::new(report["workspace_root"].as_str().unwrap());
+    assert!(
+        ws_root.starts_with(xdg_state.join("symphony")),
+        "expected workspace.root under project state dir, got {}",
+        ws_root.display()
+    );
+
+    // Ensure the placeholder verification command fails loudly rather than silently passing.
+    let parsed = symphony_core::Workflow::load(&workflow_path).unwrap();
+    let cmd = &parsed.config.verification.commands[0];
+    let verify_out = Command::new(&cmd.argv[0])
+        .args(&cmd.argv[1..])
+        .output()
+        .unwrap();
+    assert!(
+        !verify_out.status.success(),
+        "init placeholder verification command must fail loudly rather than silently pass"
+    );
+}
