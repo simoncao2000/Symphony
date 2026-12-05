@@ -2,7 +2,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use symphony_core::{ExecutionMode, SubtaskSpec, TaskOwner, TrackerState};
-use symphony_trackers::CreateTaskInput;
+use symphony_trackers::{CreateTaskInput, EditTaskInput};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
@@ -25,6 +25,33 @@ pub enum IpcRequest {
         parent: Option<String>,
         #[serde(default)]
         workspace_key: Option<String>,
+        #[serde(default)]
+        command_name: Option<String>,
+    },
+    /// Distinct IPC op for `--review` draft creation so pre-6D services fail closed
+    /// with `invalid_request` (unknown variant) rather than silently ignoring a `draft`
+    /// field on `task_add` and queueing the draft for immediate dispatch.
+    TaskAddDraft {
+        input: CreateTaskInput,
+        #[serde(default)]
+        mode: Option<ExecutionMode>,
+        #[serde(default)]
+        owner: Option<TaskOwner>,
+        #[serde(default)]
+        parent: Option<String>,
+        #[serde(default)]
+        workspace_key: Option<String>,
+        #[serde(default)]
+        command_name: Option<String>,
+    },
+    TaskStart {
+        reference: String,
+        #[serde(default)]
+        expected_revision: Option<u64>,
+    },
+    TaskEdit {
+        reference: String,
+        input: EditTaskInput,
     },
     TaskList {
         state: Option<TrackerState>,

@@ -4611,6 +4611,35 @@ impl Journal {
         edit_workspace_key: Option<String>,
         now: DateTime<Utc>,
     ) -> Result<JournalTaskRecord, JournalError> {
+        self.initialize_task_interaction_atomic(
+            tracker_id,
+            task_id,
+            mode_override,
+            effective_mode,
+            owner,
+            parent_task_id,
+            edit_workspace_key,
+            now,
+            None,
+        )
+        .await
+    }
+
+    /// Atomically initializes durable interaction metadata and, when `tx_hook` is supplied,
+    /// releases the local tracker's setup-pending hold in the same SQLite transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn initialize_task_interaction_atomic(
+        &self,
+        tracker_id: &TrackerId,
+        task_id: &TaskId,
+        mode_override: Option<ExecutionMode>,
+        effective_mode: ExecutionMode,
+        owner: TaskOwner,
+        parent_task_id: Option<TaskId>,
+        edit_workspace_key: Option<String>,
+        now: DateTime<Utc>,
+        tx_hook: Option<Arc<dyn LocalTrackerTxHook>>,
+    ) -> Result<JournalTaskRecord, JournalError> {
         let tracker_str = tracker_id.as_str().to_owned();
         let task_str = task_id.as_str().to_owned();
         let parent_str = parent_task_id.map(|id| id.as_str().to_owned());
@@ -4626,6 +4655,7 @@ impl Journal {
                     parent_str.as_deref(),
                     edit_workspace_key.as_deref(),
                     now,
+                    tx_hook.as_deref(),
                 )
             })
             .await
@@ -4643,6 +4673,33 @@ impl Journal {
         edit_workspace_key: Option<String>,
         now: DateTime<Utc>,
     ) -> Result<JournalTaskRecord, JournalError> {
+        self.initialize_task_interaction_atomic_blocking(
+            tracker_id,
+            task_id,
+            mode_override,
+            effective_mode,
+            owner,
+            parent_task_id,
+            edit_workspace_key,
+            now,
+            None,
+        )
+    }
+
+    /// Synchronous variant of `initialize_task_interaction_atomic` for offline CLI mutations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn initialize_task_interaction_atomic_blocking(
+        &self,
+        tracker_id: &TrackerId,
+        task_id: &TaskId,
+        mode_override: Option<ExecutionMode>,
+        effective_mode: ExecutionMode,
+        owner: TaskOwner,
+        parent_task_id: Option<TaskId>,
+        edit_workspace_key: Option<String>,
+        now: DateTime<Utc>,
+        tx_hook: Option<Arc<dyn LocalTrackerTxHook>>,
+    ) -> Result<JournalTaskRecord, JournalError> {
         let tracker_str = tracker_id.as_str().to_owned();
         let task_str = task_id.as_str().to_owned();
         let parent_str = parent_task_id.map(|id| id.as_str().to_owned());
@@ -4657,6 +4714,7 @@ impl Journal {
                 parent_str.as_deref(),
                 edit_workspace_key.as_deref(),
                 now,
+                tx_hook.as_deref(),
             )
         })
     }
@@ -5551,8 +5609,35 @@ fn initialize_task_interaction_conn(
     parent_task_id: Option<&str>,
     edit_workspace_key: Option<&str>,
     now: DateTime<Utc>,
+    tx_hook: Option<&dyn LocalTrackerTxHook>,
 ) -> Result<JournalTaskRecord, JournalError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(hook) = tx_hook {
+        let task_id_owned =
+            TaskId::new(task_str.to_owned()).ok_or_else(|| JournalError::InvalidTransition {
+                task_id: task_str.to_owned(),
+                from: "none".to_owned(),
+                reason: "task id must not be empty".to_owned(),
+            })?;
+        // Re-check and release `setup_pending` inside this IMMEDIATE transaction before
+        // mutating `journal_tasks`. If a concurrent keyed replay already completed setup and
+        // released the hold (or the task is no longer Open), leave the existing journal record
+        // untouched so post-setup changes (such as human handoffs) are never overwritten.
+        // If any later check fails, rolling back `tx` preserves `setup_pending = true`.
+        let released = hook.release_setup_hold_in_tx(&tx, &task_id_owned, now)?;
+        if !released {
+            if let Some(existing) = load_task_record(&tx, tracker_str, task_str)? {
+                tx.commit()?;
+                return Ok(existing);
+            }
+            return Err(JournalError::InvalidTransition {
+                task_id: task_str.to_owned(),
+                from: "none".to_owned(),
+                reason: "setup hold was already released without an existing journal record"
+                    .to_owned(),
+            });
+        }
+    }
     check_workspace_edit_conflict_tx(&tx, tracker_str, task_str, edit_workspace_key)?;
     let now_str = now.to_rfc3339();
     let initial_state = if owner == TaskOwner::Human {
