@@ -7,7 +7,7 @@ use symphony_core::{
     WorkerLaunch, WorkerSpawner, Workflow, WorkflowDigest,
 };
 use symphony_trackers::{
-    CreateTaskInput, DRAFT_INELIGIBLE_REASON, EditTaskInput, LocalTracker,
+    CreateTaskInput, DRAFT_INELIGIBLE_REASON, EditTaskInput, LocalTracker, PlanSplitOwnership,
     SETUP_PENDING_INELIGIBLE_REASON, TaskInteractionOptions,
 };
 use tokio::sync::mpsc;
@@ -2374,4 +2374,157 @@ async fn concurrent_keyed_replay_does_not_overwrite_post_setup_ownership() {
     assert_eq!(off_second.owner, TaskOwner::Agent);
     assert_eq!(off_second.state, JournalState::Queued);
     assert_eq!(off_second.journal_revision, 2);
+}
+
+#[tokio::test]
+async fn plan_split_ownership_prevents_standalone_adoption_and_detects_edited_plan() {
+    let db = ProjectDb::open_in_memory().expect("open db");
+    let tracker = LocalTracker::new(db).expect("init tracker");
+
+    let standalone_input = CreateTaskInput {
+        idempotency_key: Some("collision-1".to_owned()),
+        title: "First Step".to_owned(),
+        description: Some("Exact body".to_owned()),
+        priority: Some(2),
+        labels: vec!["alpha".to_owned()],
+        provider: None,
+        category: None,
+        dependencies: vec![],
+        created_at: None,
+    };
+    tracker
+        .add_task(standalone_input.clone())
+        .await
+        .expect("create standalone task");
+
+    let owner_1 = PlanSplitOwnership {
+        base_key: "collision".to_owned(),
+        index: 1,
+        count: 2,
+        plan_digest: "digest-a".to_owned(),
+    };
+    let err = tracker
+        .add_task_with_split_options(
+            standalone_input,
+            false,
+            false,
+            TaskInteractionOptions::default(),
+            Some(owner_1),
+        )
+        .await
+        .expect_err("split replay must reject standalone task with matching fields");
+    assert_eq!(
+        err,
+        TrackerError::IdempotencyConflict {
+            key: "collision-1".to_owned()
+        }
+    );
+
+    let preflight = tracker
+        .find_plan_split_conflict("collision", 2, "digest-a")
+        .await
+        .expect("preflight check")
+        .expect("standalone collision-1 must report preflight conflict");
+    assert_eq!(preflight.key, "collision-1");
+
+    // Create a genuine 3-section split under base `plan`, plus an unrelated sibling `plan-1-1`.
+    let make_split_input = |key: &str, title: &str| CreateTaskInput {
+        idempotency_key: Some(key.to_owned()),
+        title: title.to_owned(),
+        description: Some(format!("Body for {title}")),
+        priority: None,
+        labels: vec![],
+        provider: None,
+        category: None,
+        dependencies: vec![],
+        created_at: None,
+    };
+    for idx in 1..=3 {
+        let key = format!("plan-{idx}");
+        let owner = PlanSplitOwnership {
+            base_key: "plan".to_owned(),
+            index: idx,
+            count: 3,
+            plan_digest: "digest-v1".to_owned(),
+        };
+        let created = tracker
+            .add_task_with_split_options(
+                make_split_input(&key, &format!("Step {idx}")),
+                false,
+                false,
+                TaskInteractionOptions::default(),
+                Some(owner.clone()),
+            )
+            .await
+            .expect("create split subtask");
+        assert!(!created.replayed);
+
+        // Identical split replay succeeds.
+        let replayed = tracker
+            .add_task_with_split_options(
+                make_split_input(&key, &format!("Step {idx}")),
+                false,
+                false,
+                TaskInteractionOptions::default(),
+                Some(owner),
+            )
+            .await
+            .expect("identical split replay succeeds");
+        assert!(replayed.replayed);
+        assert_eq!(replayed.task.id, created.task.id);
+    }
+
+    // Sibling split with base `plan-1` (`plan-1-1`) does not interfere with `plan` replay.
+    tracker
+        .add_task_with_split_options(
+            make_split_input("plan-1-1", "Sibling"),
+            false,
+            false,
+            TaskInteractionOptions::default(),
+            Some(PlanSplitOwnership {
+                base_key: "plan-1".to_owned(),
+                index: 1,
+                count: 2,
+                plan_digest: "digest-sibling".to_owned(),
+            }),
+        )
+        .await
+        .expect("create sibling split task");
+
+    // Standalone add with key `plan-1` cannot adopt split subtask 1.
+    let reverse_err = tracker
+        .add_task(make_split_input("plan-1", "Step 1"))
+        .await
+        .expect_err("standalone add must not adopt split subtask");
+    assert_eq!(
+        reverse_err,
+        TrackerError::IdempotencyConflict {
+            key: "plan-1".to_owned()
+        }
+    );
+
+    // Same plan preflight passes; changed count or changed digest fails cleanly.
+    assert!(
+        tracker
+            .find_plan_split_conflict("plan", 3, "digest-v1")
+            .await
+            .expect("same plan preflight")
+            .is_none()
+    );
+    let count_conflict = tracker
+        .find_plan_split_conflict("plan", 2, "digest-v2")
+        .await
+        .expect("count mismatch preflight")
+        .expect("must detect 3 -> 2 count mismatch");
+    assert_eq!(count_conflict.key, "plan-1");
+    assert!(count_conflict.message.contains("3-section"));
+    assert!(count_conflict.message.contains("2 sections"));
+
+    let digest_conflict = tracker
+        .find_plan_split_conflict("plan", 3, "digest-v2")
+        .await
+        .expect("digest mismatch preflight")
+        .expect("must detect digest mismatch");
+    assert_eq!(digest_conflict.key, "plan-1");
+    assert!(digest_conflict.message.contains("digest mismatch"));
 }

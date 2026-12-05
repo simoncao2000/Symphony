@@ -3,7 +3,7 @@
 ## Baseline
 - **Branch**: `phase-6` (from `main` at `85069ac`)
 - **Plan**: [PHASE-6-PLAN.md](PHASE-6-PLAN.md)
-- **Status**: **IN PROGRESS**. 6A decided; 6B committed (`15e97bb`, fixture-verified); 6D committed (`3963da7`); 6F merged (`21208ea`). Jira live check PAUSED by operator. Scope redirected to tracker-agnostic direct task submission (6D CLI, 6E opt-in LLM refine, 6F TUI).
+- **Status**: **IN PROGRESS**. 6A decided; 6B committed (`15e97bb`, fixture-verified); 6D committed (`3963da7`); 6F merged (`21208ea`). Jira live read-only probe PASSED (no dispatch). Scope redirected to tracker-agnostic direct task submission (6D CLI, 6E opt-in LLM refine, 6F TUI).
 
 ## Operator decisions
 - **6A tracker (2026-12-04):** Jira (Jira Cloud). One tracker only; no other tracker stubs.
@@ -29,9 +29,9 @@
 | --- | --- | --- | --- |
 | 6A Select tracker (Jira, read-only) | — | Done (operator decision) | Operator |
 | 6B Jira adapter: discovery, pagination, identity, priority, dependencies, refresh, retries, missing vs failed fetch | `15e97bb` | Done; review CHANGES_REQUESTED (bulkfetch 2xx without `issues` read as all-missing, plus 7 minor), fixed, re-review APPROVE | `antigravity/gemini-4-neon` high; fixes `antigravity/gemini-4-neon` medium; API fact-check `opencode/deepseek-v4.1-flash-free` high; review `claudeAgent/claude-sonnet-5-5` high, re-review medium |
-| Jira live read probe (opt-in, no dispatch) | pending | Written; not run (operator paused Jira) | `antigravity/gemini-4-neon` medium |
+| Jira live read probe (opt-in, no dispatch) | `444097b` | Run 2026-12-04 on the operator's assigned tickets (`assignee = currentUser()`), read-only: discovery 5 Open + 3 Done, `by_ids` 9 requested -> 8 returned (missing id omitted), states/priorities/eligibility normalized | `antigravity/gemini-4-neon` medium; run by integration owner |
 | 6D Direct submission CLI: `run`, `--plan`, `--review` draft hold, `task start`, `task edit`, `tasks` / `task resume` aliases | `3963da7` | Done. Review CHANGES_REQUESTED x4 (old service queued drafts; edits in HumanReview; dispatch before interaction setup; replays ignored settings; routing edits under a route pin; legacy replay after upgrade; concurrent replay race), all fixed; final narrow check FIXED/FIXED. Operator chose one last narrow round, then commit | `antigravity/gemini-4-neon` high (build and 4 fix rounds); reviews `codex/gpt-6.2-sol` medium |
-| 6E Deterministic fast path and plan splitting; opt-in `--split` planning call | — | Planned (after 6D) | — |
+| 6E Deterministic fast path and plan splitting | this commit | Done. Plain `run` is already the single-agent fast path (one task, no planning call). `run --plan` with 2+ `## ` sections creates an ordered dependency chain; `--no-split`; keyed `KEY-1..N` replay with plan ownership and digest; HTML comments and fences skipped, unclosed comment fails safe. Review CHANGES_REQUESTED (derived-key adoption, edited-plan replay, comment headings), fixed; check FIXED/FIXED, comment edge fixed by integration owner. `--split` planning call deferred: no one-shot provider path outside a worker session | `antigravity/gemini-4-neon` high; review `codex/gpt-6.2-sol` medium |
 | 6G Stacked autonomous runs: verified subtasks auto-complete, dependents branch from predecessor branch, one final HumanReview; `symphony init` | — | Planned (after 6D) | — |
 | 6H Token accounting by role and stage, verification-evidence reuse, benchmark harness (Symphony vs manual vs T3) | — | Planned | — |
 | 6F Ratatui TUI over existing IPC/status | `f69532f`, fixes `f00952a`, merged `21208ea` | Done. Review CHANGES_REQUESTED (actions lacked IPC deadline and could freeze input; `task add` extraction conflicted with 6D; 4 minor), fixed; re-review APPROVE. TUI create reuses 6D `submit_local_task_add`; `s` starts drafts. TUI editing deferred (`task edit` covers it) | `codex/gpt-6.2-sol` medium (build, fixes); review `claudeAgent/claude-sonnet-5-5` high, re-review medium; merge conflict resolved by integration owner |
@@ -43,9 +43,14 @@
 | Tracker contract tests (pagination, duplicates -> one identity, priority, dependencies, retry/rate limits, missing vs failed fetch) | PASS: `cargo test -p symphony-trackers --test jira_tracker_contract` 17 passed, 0 failed | Fixture |
 | Transient fetch failure preserves a running task | PASS: `cargo test -p symphony-cli --test phase6b_jira_service` 1 passed (bulkfetch 500s keep worker active, redacted `last_refresh_error`) | Fixture |
 | Terminal transition stops work under the retention policy | PASS: same test; Done and Canceled stop workers and retain worktrees | Fixture |
-| Authorized live discovery, dispatch, and reconciliation in a Jira test project | OPEN (paused by operator). Status category keys `new`/`indeterminate`/`done` and link stubs with `statusCategory` confirmed read-only on the operator's assigned tickets | Live (connector, structural fields only) |
+| Authorized live discovery, dispatch, and reconciliation in a Jira test project | PARTIAL. Live read-only discovery and refresh PASS (`cargo test -p symphony-trackers --test jira_live_probe -- --ignored`: Open 5, Done 3, by_ids 9 -> 8 with the missing id omitted). Live dispatch not run: the operator's real tickets are never dispatched without consent. Terminal transition stays fixture-verified | Live (read-only probe) + Fixture |
 | Odoo / database isolation | N/A (Jira selected) | — |
 | Dashboard status agrees with CLI JSON; closing it leaves the scheduler running | PASS: `cargo test -p symphony-cli --bin symphony tui::tests` 5 passed (shared readers, IPC request parity, q/Ctrl-C leave a Running fixture service active, silent-service timeout) | Fixture |
+
+## Gate runs (6E, integration owner)
+- `cargo fmt --all --check`: exit 0
+- `cargo clippy --workspace --all-targets -- -D warnings`: exit 0
+- `cargo test --workspace`: exit 0, 205 passed, 0 failed
 
 ## Gate runs (6F merge, integration owner)
 - `cargo fmt --all --check`: exit 0
@@ -72,4 +77,5 @@
 - 6D: local tracker schema V3 adds nullable `local_tasks.control_json` (draft and setup-hold state, original interaction options). Rows from before V3 keep legacy replay semantics; a pre-V3 keyed add that failed before journal setup is not completed on replay.
 - 6D: `task decompose` still creates and initializes subtasks in two steps (pre-existing window before setup).
 - 6D: `task edit --label` replaces user labels and cannot clear them to empty; `--plan` and `--description-file` cap at 256 KiB to stay under the IPC line cap.
+- 6E: unkeyed split runs that fail midway leave earlier subtasks; rerun without `--id` duplicates them. `--split` needs a worktree-free one-shot provider call, planning-usage accounting, and provider resolution outside a worker launch.
 - 6D grew to about 3,200 lines, mostly tests and replay/upgrade safety.

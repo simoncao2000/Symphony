@@ -13,8 +13,8 @@ pub use jira::{
 };
 pub use local::{
     CreateTaskInput, CreateTaskOutcome, DRAFT_INELIGIBLE_REASON, EditTaskInput, LOCAL_TRACKER_ID,
-    LocalTracker, LocalTrackerHook, SETUP_PENDING_INELIGIBLE_REASON, TaskInteractionOptions,
-    compute_local_dispatchability,
+    LocalTracker, LocalTrackerHook, PlanSplitConflict, PlanSplitOwnership,
+    SETUP_PENDING_INELIGIBLE_REASON, TaskInteractionOptions, compute_local_dispatchability,
 };
 pub use symphony_core::domain::{Issue, IssueBlocker, TaskId, TrackerId};
 pub use symphony_core::workflow::{TrackerConfig, TrackerKind};
