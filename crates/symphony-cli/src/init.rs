@@ -5,16 +5,13 @@ use std::process::{Command, Output};
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::project::ProjectPaths;
-
 const WORKFLOW_TEMPLATE: &str = r#"---
 tracker:
   kind: local
   required_labels: []
 
 workspace:
-  # Directory for per-task Git worktrees (defaults under this project's state directory).
-  root: __WORKSPACE_ROOT__
+  # Task worktrees go to `<state-dir>/worktrees` unless you set `root: /absolute/path`.
   base_ref: __BASE_REF__
 
 polling:
@@ -33,24 +30,12 @@ agent:
   task_timeout_seconds: 3600
 
 providers:
-  # Configure the provider(s) you use and set `authorized: true` before `symphony start`.
-  # See README.md for codex, claude, opencode, and antigravity-acp examples.
-  claude:
-    command:
-      - claude
-    account_class: subscription
-    model: sonnet
-    authorized: false
-
+__PROVIDERS__
 routing:
-  default_provider: claude
+  default_provider: __DEFAULT_PROVIDER__
 
 verification:
-  # Replace with your project's build/test command(s) before running tasks.
-  commands:
-    - - /bin/sh
-      - -c
-      - "echo 'Configure verification.commands in WORKFLOW.md before running tasks' >&2; exit 1"
+__VERIFICATION__
   timeout_seconds: 300
 ---
 You are an autonomous Symphony worker executing a local Symphony task.
@@ -77,6 +62,145 @@ This is the initial attempt for this task.
 {% endif %}
 Work inside the assigned worktree. Ask before destructive operations, outside-project modifications, or system changes. Leave pushes and merges to the operator. Report `ready_for_review` once verification checks pass.
 "#;
+
+/// Providers `init` can configure, in the order preferred when several are on `PATH`:
+/// (provider ID, executable, provider block written to WORKFLOW.md).
+const PROVIDERS: [(&str, &str, &str); 4] = [
+    (
+        "claude",
+        "claude",
+        "  claude:\n    command: [claude]\n    account_class: subscription\n    model: sonnet\n",
+    ),
+    (
+        "codex",
+        "codex",
+        "  codex:\n    command: [codex, app-server]\n    account_class: chatgpt\n    model: gpt-6.2-sol\n    effort: medium\n    profile: symphony-worktree\n",
+    ),
+    (
+        "antigravity-acp",
+        "agy",
+        "  antigravity-acp:\n    command: [agy, acp]\n    account_class: oauth\n    model: gemini-4-neon\n",
+    ),
+    (
+        "opencode",
+        "opencode",
+        "  opencode:\n    command: [opencode, acp]\n    account_class: free\n    model: opencode/deepseek-v4.1-flash-free\n",
+    ),
+];
+/// `--provider` values, derived from `PROVIDERS` so the two cannot drift.
+pub const PROVIDER_IDS: [&str; 4] = {
+    let mut ids = [""; 4];
+    let mut i = 0;
+    while i < ids.len() {
+        ids[i] = PROVIDERS[i].0;
+        i += 1;
+    }
+    ids
+};
+
+const PLACEHOLDER_VERIFICATION: &str =
+    "  # Replace with your project's build/test command(s) before running tasks.
+  commands:
+    - - /bin/sh
+      - -c
+      - \"echo 'Configure verification.commands in WORKFLOW.md before running tasks' >&2; exit 1\"";
+
+fn on_path(executable: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|dir| {
+            fs::metadata(dir.join(executable))
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
+    })
+}
+
+/// Chooses the provider block: the `--provider` flag, else the most preferred executable on
+/// `PATH`. Detection only proves the executable exists, not that its login works.
+fn provider_block(requested: Option<&str>) -> Result<(String, String)> {
+    let chosen = match requested {
+        Some(id) => Some(
+            PROVIDERS
+                .iter()
+                .find(|(pid, _, _)| *pid == id)
+                .with_context(|| format!("unknown provider `{id}`"))?,
+        ),
+        None => {
+            let found: Vec<_> = PROVIDERS
+                .iter()
+                .filter(|(_, exe, _)| on_path(exe))
+                .collect();
+            if found.len() > 1 {
+                let names: Vec<_> = found.iter().map(|(id, _, _)| *id).collect();
+                println!(
+                    "Found providers on PATH: {}. Using `{}`; choose another with `symphony init --provider <id>` (before WORKFLOW.md exists) or edit WORKFLOW.md.",
+                    names.join(", "),
+                    found[0].0
+                );
+            }
+            found.first().copied()
+        }
+    };
+    Ok(match chosen {
+        Some((id, _, block)) => {
+            println!(
+                "Configured provider `{id}` (authorized). Run `symphony preflight` to check it; the provider's own login is checked when a task starts."
+            );
+            (format!("{block}    authorized: true\n"), (*id).to_owned())
+        }
+        None => {
+            println!(
+                "No provider executable (claude, codex, agy, opencode) found on PATH. WORKFLOW.md keeps an unauthorized `claude` entry: install a provider, then rerun with `--provider <id>` or edit WORKFLOW.md and set `authorized: true`."
+            );
+            (
+                format!(
+                    "  # Set `authorized: true` once this provider is installed and logged in.\n  # See README.md for codex, claude, opencode, and antigravity-acp examples.\n{}    authorized: false\n",
+                    PROVIDERS[0].2
+                ),
+                "claude".to_owned(),
+            )
+        }
+    })
+}
+
+/// Picks the verification command from root marker files (first match wins).
+fn verification_block(root: &Path) -> String {
+    let has_npm_test = || {
+        fs::read(root.join("package.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_some_and(|pkg| pkg["scripts"]["test"].is_string())
+    };
+    let has_make_test = || {
+        fs::read_to_string(root.join("Makefile"))
+            .is_ok_and(|text| text.lines().any(|line| line.starts_with("test:")))
+    };
+    let command: Option<&[&str]> = if root.join("Cargo.toml").is_file() {
+        Some(&["cargo", "test"])
+    } else if has_npm_test() {
+        Some(&["npm", "test"])
+    } else if root.join("go.mod").is_file() {
+        Some(&["go", "test", "./..."])
+    } else if root.join("pyproject.toml").is_file() || root.join("pytest.ini").is_file() {
+        Some(&["pytest"])
+    } else if has_make_test() {
+        Some(&["make", "test"])
+    } else {
+        None
+    };
+    match command {
+        Some(argv) => {
+            println!("Verification command: `{}`.", argv.join(" "));
+            format!("  commands:\n    - [{}]", argv.join(", "))
+        }
+        None => {
+            println!(
+                "No test command detected. WORKFLOW.md has a failing placeholder: set verification.commands before running tasks."
+            );
+            PLACEHOLDER_VERIFICATION.to_owned()
+        }
+    }
+}
 
 fn git_command(dir: &Path) -> Command {
     let mut command = Command::new("git");
@@ -113,7 +237,7 @@ fn checked(output: Output) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?.trim_end().to_owned())
 }
 
-pub fn initialize(path: &Path, state_dir_override: Option<&Path>) -> Result<()> {
+pub fn initialize(path: &Path, provider: Option<&str>) -> Result<()> {
     fs::create_dir_all(path)?;
     let top = git(path, &["rev-parse", "--show-toplevel"])?;
     let root = if top.status.success() {
@@ -154,15 +278,12 @@ pub fn initialize(path: &Path, state_dir_override: Option<&Path>) -> Result<()> 
             } else {
                 checked(branch)?
             };
-            let workspace_root =
-                ProjectPaths::default_workspace_root_for_repo(&root, state_dir_override)?;
+            let (providers, default_provider) = provider_block(provider)?;
             let rendered = WORKFLOW_TEMPLATE
-                .replacen(
-                    "__WORKSPACE_ROOT__",
-                    &serde_json::to_string(&workspace_root.to_string_lossy())?,
-                    1,
-                )
-                .replacen("__BASE_REF__", &serde_json::to_string(&base)?, 1);
+                .replacen("__BASE_REF__", &serde_json::to_string(&base)?, 1)
+                .replacen("__PROVIDERS__", providers.trim_end_matches('\n'), 1)
+                .replacen("__DEFAULT_PROVIDER__", &default_provider, 1)
+                .replacen("__VERIFICATION__", &verification_block(&root), 1);
             let mut file = tempfile::NamedTempFile::new_in(&root)?;
             file.write_all(rendered.as_bytes())?;
             file.as_file().sync_all()?;
@@ -178,7 +299,7 @@ pub fn initialize(path: &Path, state_dir_override: Option<&Path>) -> Result<()> 
         println!("Created WORKFLOW.md.");
     } else {
         ensure!(workflow.is_file(), "WORKFLOW.md exists and is not a file");
-        println!("WORKFLOW.md already exists.");
+        println!("WORKFLOW.md already exists; left unchanged.");
     }
 
     if checked(git(&root, &["rev-list", "--all", "--max-count=1"])?)?.is_empty() {

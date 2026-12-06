@@ -71,6 +71,8 @@ Task {{{{ issue.identifier }}}}: {{{{ issue.title }}}}
 
 fn run_cli(state_dir: &Path, args: &[&str]) -> std::process::Output {
     Command::new(symphony_bin())
+        .env("SYMPHONY_NO_AUTOSTART", "1")
+        .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
         .arg("--state-dir")
         .arg(state_dir)
         .args(args)
@@ -80,6 +82,8 @@ fn run_cli(state_dir: &Path, args: &[&str]) -> std::process::Output {
 
 fn run_cli_in_dir(cwd: &Path, state_dir: &Path, args: &[&str]) -> std::process::Output {
     Command::new(symphony_bin())
+        .env("SYMPHONY_NO_AUTOSTART", "1")
+        .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
         .current_dir(cwd)
         .arg("--state-dir")
         .arg(state_dir)
@@ -114,6 +118,8 @@ struct ServiceGuard {
 impl ServiceGuard {
     fn spawn(state_dir: &Path, workflow_path: &Path, worker_mode: &str) -> Self {
         let child = Command::new(symphony_bin())
+            .env("SYMPHONY_NO_AUTOSTART", "1")
+            .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
             .arg("--state-dir")
             .arg(state_dir)
             .args([
@@ -137,6 +143,8 @@ impl ServiceGuard {
 
     fn spawn_jira(cwd: &Path, state_dir: &Path, workflow_path: &Path) -> Self {
         let child = Command::new(symphony_bin())
+            .env("SYMPHONY_NO_AUTOSTART", "1")
+            .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
             .current_dir(cwd)
             .env("TEST_JIRA_6E_EMAIL", "bot@example.invalid")
             .env("TEST_JIRA_6E_TOKEN", "fake-jira-token-6e")

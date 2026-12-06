@@ -31,7 +31,7 @@ use crate::adapters::{RegistryRoutePrecheck, production_registry};
 use crate::evidence::{ReviewRecord, find_reusable_passing_evidence};
 use crate::ipc::{IpcRequest, IpcResponse};
 use crate::logging::{MAX_FEEDBACK_BYTES, RotatingLogWriter, redact_and_bound, redact_secrets};
-use crate::project::{ProjectLock, ProjectPaths};
+use crate::project::{ProjectLock, ProjectPaths, default_workspace_root};
 use crate::views::{
     DecomposeView, LearnHintView, LogsView, ModeView, SNAPSHOT_MODE_LIVE, TaskAddView,
     TaskListView, TaskView, build_live_status_view, env_advisory_token_budget,
@@ -1092,7 +1092,8 @@ pub(crate) async fn run_service_with_registry(
     // 2. Validate workflow snapshot and tracker configuration before dispatch.
     let workflow = Arc::new(
         Workflow::load(&workflow_path)
-            .with_context(|| format!("failed to load workflow `{}`", workflow_path.display()))?,
+            .with_context(|| format!("failed to load workflow `{}`", workflow_path.display()))?
+            .with_default_workspace_root(&default_workspace_root(&paths.state_dir)),
     );
     validate_tracker_config(&workflow.config.tracker).with_context(|| {
         format!(
@@ -1147,9 +1148,7 @@ pub(crate) async fn run_service_with_registry(
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
         .filter(|&v| v > 0);
-    let auth_file = std::env::var_os("SYMPHONY_CODEX_AUTH_FILE")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
+    let auth_file = codex_auth_file(|key| std::env::var_os(key));
 
     let (handle, scheduler_task) = match worker_mode {
         None => {
@@ -1420,6 +1419,17 @@ fn write_security_snapshot(
     }
 }
 
+/// Codex login copied into the private Codex home: `SYMPHONY_CODEX_AUTH_FILE` when set,
+/// else `${CODEX_HOME:-$HOME/.codex}/auth.json` when that file exists.
+fn codex_auth_file(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let set = |key: &str| var(key).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(explicit) = set("SYMPHONY_CODEX_AUTH_FILE") {
+        return Some(explicit);
+    }
+    let home = set("CODEX_HOME").or_else(|| set("HOME").map(|home| home.join(".codex")))?;
+    Some(home.join("auth.json")).filter(|path| path.is_file())
+}
+
 pub(crate) fn read_security_snapshot(paths: &ProjectPaths, status: &mut crate::views::StatusView) {
     let snapshot = std::fs::read(paths.state_dir.join("provider-security.json"))
         .ok()
@@ -1482,6 +1492,8 @@ fn spawn_workflow_watcher(
                 WatcherProbeState::Error(err_msg) => (Err(err_msg.clone()), None),
                 WatcherProbeState::Present(_) => match Workflow::load(&workflow_path) {
                     Ok(loaded) => {
+                        let loaded =
+                            loaded.with_default_workspace_root(&default_workspace_root(&state_dir));
                         if let Err(err) = validate_tracker_config(&loaded.config.tracker) {
                             let msg = format!(
                                 "invalid tracker configuration for kind `{}`: {err}",
@@ -2830,4 +2842,67 @@ fn journal_err_to_ipc(err: symphony_core::JournalError) -> IpcResponse {
         }
     };
     IpcResponse::err(code, false, err.to_string())
+}
+
+#[cfg(test)]
+mod codex_auth_tests {
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+
+    use super::codex_auth_file;
+
+    fn resolve(vars: &[(&str, &std::path::Path)]) -> Option<std::path::PathBuf> {
+        let vars: HashMap<String, OsString> = vars
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.as_os_str().to_owned()))
+            .collect();
+        codex_auth_file(|key| vars.get(key).cloned())
+    }
+
+    #[test]
+    fn codex_home_auth_file_is_used_when_env_override_is_unset() {
+        let tmp = tempfile::tempdir().unwrap();
+        let codex_home = tmp.path().join("codex-home");
+        std::fs::create_dir(&codex_home).unwrap();
+        std::fs::write(codex_home.join("auth.json"), "{}").unwrap();
+        assert_eq!(
+            resolve(&[("CODEX_HOME", &codex_home), ("HOME", tmp.path())]),
+            Some(codex_home.join("auth.json"))
+        );
+    }
+
+    #[test]
+    fn home_dot_codex_is_the_default_codex_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join(".codex")).unwrap();
+        std::fs::write(tmp.path().join(".codex/auth.json"), "{}").unwrap();
+        assert_eq!(
+            resolve(&[("HOME", tmp.path())]),
+            Some(tmp.path().join(".codex/auth.json"))
+        );
+    }
+
+    #[test]
+    fn env_override_wins_over_codex_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("auth.json"), "{}").unwrap();
+        let explicit = tmp.path().join("explicit.json");
+        assert_eq!(
+            resolve(&[
+                ("SYMPHONY_CODEX_AUTH_FILE", &explicit),
+                ("CODEX_HOME", tmp.path())
+            ]),
+            Some(explicit)
+        );
+    }
+
+    #[test]
+    fn missing_auth_file_means_no_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            resolve(&[("CODEX_HOME", tmp.path()), ("HOME", tmp.path())]),
+            None
+        );
+        assert_eq!(resolve(&[]), None);
+    }
 }

@@ -33,6 +33,8 @@ struct ServiceGuard {
 impl ServiceGuard {
     fn spawn(repo_dir: &Path, state_dir: &Path, workflow_path: &Path) -> Self {
         let child = Command::new(symphony_bin())
+            .env("SYMPHONY_NO_AUTOSTART", "1")
+            .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
             .current_dir(repo_dir)
             .arg("--state-dir")
             .arg(state_dir)
@@ -124,6 +126,8 @@ fn init_disposable_repo(root: &Path) -> (PathBuf, String) {
 
 fn run_cli(state_dir: &Path, args: &[&str]) -> std::process::Output {
     Command::new(symphony_bin())
+        .env("SYMPHONY_NO_AUTOSTART", "1")
+        .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
         .arg("--state-dir")
         .arg(state_dir)
         .args(args)
@@ -1263,6 +1267,9 @@ fn init_creates_only_its_files_and_preserves_existing_state() {
     let repo = tmp.path().join("fresh");
     let init = |dir: &Path| {
         let out = Command::new(symphony_bin())
+            .env("SYMPHONY_NO_AUTOSTART", "1")
+            .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
+            .env("PATH", "/nonexistent")
             .arg("init")
             .arg(dir)
             .output()
@@ -1344,8 +1351,11 @@ fn init_installs_neutral_preflight_valid_workflow_template() {
     let repo = tmp.path().join("neutral");
     let xdg_state = tmp.path().join("xdg-state");
     let out = Command::new(symphony_bin())
+        .env("SYMPHONY_NO_AUTOSTART", "1")
+        .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
         .env("XDG_STATE_HOME", &xdg_state)
         .env_remove("SYMPHONY_STATE_DIR")
+        .env("PATH", "/nonexistent")
         .arg("init")
         .arg(&repo)
         .output()
@@ -1372,6 +1382,10 @@ fn init_installs_neutral_preflight_valid_workflow_template() {
     );
 
     let preflight = Command::new(symphony_bin())
+        .env("SYMPHONY_NO_AUTOSTART", "1")
+        .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env_remove("SYMPHONY_STATE_DIR")
         .arg("preflight")
         .arg("--workflow")
         .arg(&workflow_path)
@@ -1403,4 +1417,306 @@ fn init_installs_neutral_preflight_valid_workflow_template() {
         !verify_out.status.success(),
         "init placeholder verification command must fail loudly rather than silently pass"
     );
+}
+
+/// Runs the CLI from inside `repo` with autostart enabled.
+fn run_cli_autostart(repo: &Path, state_dir: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(symphony_bin())
+        .env_remove("SYMPHONY_NO_AUTOSTART")
+        .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
+        .current_dir(repo)
+        .arg("--state-dir")
+        .arg(state_dir)
+        .args(args)
+        .output()
+        .expect("run symphony cli")
+}
+
+fn started_pid(out: &std::process::Output) -> Option<u32> {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let rest = stderr
+        .split("Started Symphony service in the background (pid ")
+        .nth(1)?;
+    rest.split(')').next()?.parse().ok()
+}
+
+fn process_exists(pid: u32) -> bool {
+    Command::new("/bin/kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+fn assert_process_gone(pid: u32) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while process_exists(pid) {
+        assert!(
+            Instant::now() < deadline,
+            "service pid {pid} still exists (running or zombie) after stop"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    let group = Command::new("/usr/bin/pgrep")
+        .args(["-g", &pid.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        group.stdout.is_empty(),
+        "processes left in service group: {}",
+        String::from_utf8_lossy(&group.stdout)
+    );
+}
+
+fn autostart_fixture(tmp: &Path) -> (PathBuf, PathBuf) {
+    let (repo, _) = init_disposable_repo(tmp);
+    let workflow = write_e_workflow(
+        &repo,
+        &tmp.join("wt"),
+        "write_ready",
+        &tmp.join("ctl"),
+        "    - - /bin/sh\n      - -c\n      - ls deliverable-*.txt",
+        4,
+        8,
+        2,
+        1,
+        30,
+        1,
+    );
+    // Omit workspace.root, as `symphony init` does, so the state-dir default applies.
+    let text = fs::read_to_string(&workflow).unwrap();
+    let portable: String = text
+        .lines()
+        .filter(|line| !line.starts_with("  root: "))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    assert_ne!(portable, text);
+    fs::write(&workflow, portable).unwrap();
+    (repo, tmp.join("state"))
+}
+
+#[test]
+fn read_only_commands_do_not_autostart_the_service() {
+    let tmp = short_tempdir();
+    let (repo, state_dir) = autostart_fixture(tmp.path());
+    for args in [
+        &["status", "--json"][..],
+        &["task", "list", "--json"],
+        &["task", "show", "SYM-1", "--json"],
+        &["logs", "SYM-1", "--json"],
+    ] {
+        let out = run_cli_autostart(&repo, &state_dir, args);
+        assert!(started_pid(&out).is_none(), "{args:?} started the service");
+    }
+    assert!(!state_dir.join("ctl.sock").exists());
+    assert!(!state_dir.join("logs/service.log").exists());
+}
+
+#[test]
+fn run_autostarts_service_that_reaches_review_and_stop_leaves_no_process() {
+    let tmp = short_tempdir();
+    let (repo, state_dir) = autostart_fixture(tmp.path());
+
+    let out = run_cli_autostart(
+        &repo,
+        &state_dir,
+        &["run", "Write a deliverable", "--id", "auto-1", "--json"],
+    );
+    assert!(
+        out.status.success(),
+        "run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice::<Value>(&out.stdout).expect("run --json stdout stays JSON");
+    let pid = started_pid(&out).unwrap_or_else(|| {
+        panic!(
+            "run did not report a started service: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    assert!(state_dir.join("logs/service.log").is_file());
+
+    // The service outlives the CLI that started it and runs the task to review.
+    let shown =
+        wait_for_journal_state(&state_dir, "auto-1", "HumanReview", Duration::from_secs(30));
+    assert_eq!(shown["review"]["passed"], true);
+    let worktree = shown["journal"]["worktree_path"].as_str().unwrap();
+    assert!(
+        Path::new(worktree).starts_with(fs::canonicalize(&state_dir).unwrap().join("worktrees")),
+        "worktree {worktree} not under the state-dir default"
+    );
+
+    // A second mutation reuses the running service.
+    let again = run_cli_autostart(&repo, &state_dir, &["task", "add", "--title", "Second"]);
+    assert!(again.status.success());
+    assert!(started_pid(&again).is_none());
+
+    let stop = run_cli(&state_dir, &["stop", "--json"]);
+    assert!(
+        stop.status.success(),
+        "stop failed: {}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    assert_process_gone(pid);
+
+    // Opt-out keeps the command offline.
+    let offline = Command::new(symphony_bin())
+        .env("SYMPHONY_NO_AUTOSTART", "1")
+        .current_dir(&repo)
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .args(["task", "add", "--title", "Offline"])
+        .output()
+        .unwrap();
+    assert!(offline.status.success());
+    assert!(started_pid(&offline).is_none());
+    assert!(!state_dir.join("ctl.sock").exists());
+}
+
+#[test]
+fn concurrent_runs_start_exactly_one_service() {
+    let tmp = short_tempdir();
+    let (repo, state_dir) = autostart_fixture(tmp.path());
+
+    let outs: Vec<_> = thread::scope(|scope| {
+        let handles: Vec<_> = ["race-1", "race-2"]
+            .map(|key| {
+                let (repo, state_dir) = (&repo, &state_dir);
+                scope.spawn(move || {
+                    run_cli_autostart(
+                        repo,
+                        state_dir,
+                        &["run", "Write a deliverable", "--id", key],
+                    )
+                })
+            })
+            .into_iter()
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for out in &outs {
+        assert!(
+            out.status.success(),
+            "run failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let pids: Vec<u32> = outs.iter().filter_map(started_pid).collect();
+    assert_eq!(pids.len(), 1, "expected one started service, got {pids:?}");
+
+    for key in ["race-1", "race-2"] {
+        wait_for_journal_state(&state_dir, key, "HumanReview", Duration::from_secs(40));
+    }
+    assert!(run_cli(&state_dir, &["stop"]).status.success());
+    assert_process_gone(pids[0]);
+}
+
+fn write_tracker_state(state_dir: &Path, kind: &str) {
+    fs::create_dir_all(state_dir).unwrap();
+    fs::write(
+        state_dir.join("tracker-state.json"),
+        format!(r#"{{"kind":"{kind}","tracker_id":"{kind}"}}"#),
+    )
+    .unwrap();
+}
+
+#[test]
+fn stale_local_tracker_state_does_not_autostart_a_jira_workflow() {
+    let tmp = short_tempdir();
+    let (repo, state_dir) = autostart_fixture(tmp.path());
+    write_tracker_state(&state_dir, "local");
+    let workflow = repo.join("WORKFLOW.md");
+    let text = fs::read_to_string(&workflow).unwrap();
+    let jira = text.replace(
+        "  kind: local\n  required_labels: []\n",
+        "  kind: jira\n  required_labels: [symphony]\n  base_url: http://127.0.0.1:9\n  \
+         project: ENG\n  email_env: TEST_JIRA_EMAIL\n  api_token_env: TEST_JIRA_API_TOKEN\n",
+    );
+    assert_ne!(jira, text);
+    fs::write(&workflow, jira).unwrap();
+    let kind = symphony_core::Workflow::load(&workflow)
+        .unwrap()
+        .config
+        .tracker
+        .kind;
+    assert_eq!(kind, symphony_core::TrackerKind::Jira);
+
+    let out = run_cli_autostart(&repo, &state_dir, &["task", "add", "--title", "Nope"]);
+    assert!(
+        started_pid(&out).is_none(),
+        "Jira workflow autostarted: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!state_dir.join("ctl.sock").exists());
+    assert!(!state_dir.join("logs/service.log").exists());
+}
+
+#[test]
+fn stale_jira_tracker_state_still_autostarts_a_local_workflow() {
+    let tmp = short_tempdir();
+    let (repo, state_dir) = autostart_fixture(tmp.path());
+    write_tracker_state(&state_dir, "jira");
+
+    let out = run_cli_autostart(&repo, &state_dir, &["task", "add", "--title", "Local"]);
+    assert!(
+        out.status.success(),
+        "task add failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pid = started_pid(&out).unwrap_or_else(|| {
+        panic!(
+            "local workflow did not autostart: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    assert!(run_cli(&state_dir, &["stop"]).status.success());
+    assert_process_gone(pid);
+}
+
+#[test]
+fn relative_state_dir_from_subdirectory_is_shared_with_the_autostarted_service() {
+    let tmp = short_tempdir();
+    let (repo, _) = autostart_fixture(tmp.path());
+    let sub = repo.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let relative = Path::new("st");
+    let state_dir = sub.join(relative);
+
+    let out = run_cli_autostart(&sub, relative, &["task", "add", "--title", "Rel"]);
+    assert!(
+        out.status.success(),
+        "task add failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pid = started_pid(&out).unwrap_or_else(|| {
+        panic!(
+            "relative state dir did not autostart: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+    });
+    assert!(
+        state_dir.join("ctl.sock").exists(),
+        "service socket not in CLI state dir"
+    );
+    assert!(state_dir.join("logs/service.log").is_file());
+    assert!(
+        !repo.join(relative).exists(),
+        "service used repo-root-relative state dir"
+    );
+
+    let stop = Command::new(symphony_bin())
+        .env("SYMPHONY_NO_AUTOSTART", "1")
+        .current_dir(&sub)
+        .arg("--state-dir")
+        .arg(relative)
+        .arg("stop")
+        .output()
+        .unwrap();
+    assert!(
+        stop.status.success(),
+        "stop failed: {}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    assert_process_gone(pid);
 }

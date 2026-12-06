@@ -148,6 +148,8 @@ impl fmt::Display for BaseRef {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceConfig {
+    /// Worktree root. Empty when WORKFLOW.md omits `workspace.root`; the host then fills its
+    /// per-project default with [`Workflow::with_default_workspace_root`] before use.
     pub root: PathBuf,
     pub base_ref: BaseRef,
 }
@@ -381,6 +383,15 @@ impl Workflow {
         Self::parse_bytes(&bytes, Some(path.to_path_buf()))
     }
 
+    /// Fills an omitted `workspace.root` with `default_root`; an explicit root is kept.
+    #[must_use]
+    pub fn with_default_workspace_root(mut self, default_root: &Path) -> Self {
+        if self.config.workspace.root.as_os_str().is_empty() {
+            self.config.workspace.root = default_root.to_path_buf();
+        }
+        self
+    }
+
     /// Parses a workflow from an in-memory string (digest computed over UTF-8 bytes).
     pub fn parse_str(content: &str) -> Result<Self, WorkflowError> {
         Self::parse_bytes(content.as_bytes(), None)
@@ -535,7 +546,8 @@ struct RawTrackerConfig {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawWorkspaceConfig {
-    root: String,
+    #[serde(default)]
+    root: Option<String>,
     base_ref: String,
 }
 
@@ -624,8 +636,8 @@ fn validate_raw_config(raw: RawWorkflowConfig) -> Result<WorkflowConfig, Workflo
         required_labels.push(trimmed.to_owned());
     }
 
-    let root_raw = raw.workspace.root.trim();
-    if root_raw.is_empty() || root_raw.contains('\0') {
+    let root_raw = raw.workspace.root.as_deref().map_or("", str::trim);
+    if raw.workspace.root.is_some() && (root_raw.is_empty() || root_raw.contains('\0')) {
         return Err(WorkflowError::InvalidField {
             field: "workspace.root".to_owned(),
             reason: "workspace root must be non-empty and contain no NUL".to_owned(),

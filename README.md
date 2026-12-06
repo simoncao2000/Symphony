@@ -87,9 +87,9 @@ On startup, Symphony reconciles the journal with the tracker and the worktrees. 
 
 ### Service, socket, and offline mode
 
-`symphony start` runs the service in the foreground and holds an exclusive project lock. The project identity comes from the Git common directory, so a second `start` from another worktree of the same repository fails. While the service runs, CLI commands talk to it over a private Unix socket (`ctl.sock`).
+`symphony start` runs the service in the foreground and holds an exclusive project lock. Commands that hand work to the scheduler start it in the background when it is not running (see [Running the service yourself](#running-the-service-yourself)). The project identity comes from the Git common directory, so a second `start` from another worktree of the same repository fails. While the service runs, CLI commands talk to it over a private Unix socket (`ctl.sock`).
 
-When the service is stopped, some commands still work. They take the same project lock and use the same SQLite transactions. `run`, `task add`, `task edit`, `task start`, `task priority`, `task done`, and `mode set` work offline. `status`, `task list`, `task show`, and `logs` read the last committed snapshot and label it offline. Commands that control a running agent, such as `task cancel`, `task retry`, and `task verify`, need the live service.
+When the service is stopped and autostart is off (`SYMPHONY_NO_AUTOSTART=1`) or fails, some commands still work. They take the same project lock and use the same SQLite transactions. `run`, `task add`, `task edit`, `task start`, `task priority`, `task done`, and `mode set` work offline. `status`, `task list`, `task show`, and `logs` read the last committed snapshot and label it offline. Commands that control a running agent, such as `task cancel`, `task retry`, and `task verify`, need the live service.
 
 State lives in `$XDG_STATE_HOME/symphony/<project-id>/` (default `~/.local/state/symphony/<project-id>/`). Override it with `--state-dir DIR` or `SYMPHONY_STATE_DIR`.
 
@@ -100,7 +100,7 @@ State lives in `$XDG_STATE_HOME/symphony/<project-id>/` (default `~/.local/state
 | `project.lock` | Exclusive service lock. |
 | `receipts/` | Teardown receipts from worker supervisors. |
 | `evidence/` | Verification and review records. |
-| `logs/` | Structured, redacted, rotated logs. |
+| `logs/` | Structured, redacted, rotated logs, plus `service.log` with the output of a background service. |
 
 ## Architecture
 
@@ -163,41 +163,83 @@ See [Provider trust posture](docs/SPEC.md#provider-trust-posture) for the full t
 
 ## Setup
 
-### Prerequisites
-
-- A Rust toolchain, 1.89 or newer (edition 2024).
-- Git.
-- At least one provider CLI, installed and logged in with its own login:
+You need a Rust toolchain (1.89 or newer, edition 2024), Git, and at least one provider CLI installed and logged in with its own login:
 
 | Provider ID | Executable | Account class |
 | --- | --- | --- |
-| `codex` | `codex` (Codex CLI) | `chatgpt` |
 | `claude` | `claude` (Claude Code) | `subscription` |
+| `codex` | `codex` (Codex CLI) | `chatgpt` |
 | `antigravity-acp` | `agy` (Google Antigravity CLI) | `oauth` |
 | `opencode` | `opencode` | `free` |
 
-Codex runs in a private Codex home with no login of its own. Set `SYMPHONY_CODEX_AUTH_FILE` to your Codex `auth.json` (usually `~/.codex/auth.json`) before `symphony start`; without it the Codex route is suspended with `no authenticated account`.
-
 [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) lists the provider versions that have been tested.
 
-### Build
+### Quick start
+
+1. Install the CLI from this repository:
+
+   ```bash
+   cargo install --path crates/symphony-cli
+   ```
+
+2. In your project, create the workflow:
+
+   ```bash
+   cd your-project
+   symphony init
+   ```
+
+   Init finds a provider on your `PATH`, authorizes it, and picks a test command from your project files. It prints both choices.
+
+3. Queue work:
+
+   ```bash
+   symphony run "Add a --verbose flag to the export command"
+   ```
+
+   If no service runs for the project, `run` starts one in the background and prints its PID and log path.
+
+4. Watch progress with `symphony status` or `symphony tui`. When the task reaches `HumanReview`, inspect it with `symphony task show SYM-1`. Then accept it with `symphony task done SYM-1`, or send it back with `symphony task retry SYM-1 --changes "..."`. Merge or push the `symphony/<task-id>` branch yourself.
+5. Stop the background service with `symphony stop`.
+
+`task done` refuses if the worktree changed after verification. Run `symphony task verify ID` to re-verify first.
+
+### Advanced setup
+
+#### What `symphony init` writes
+
+`symphony init [PATH]` creates a Git repository if needed and writes `WORKFLOW.md` at its root. It keeps existing files, and it makes an initial commit only when the repository has no commits.
+
+- **Provider.** `--provider <claude|codex|antigravity-acp|opencode>` picks the provider. Without the flag, init looks for `claude`, `codex`, `agy`, and `opencode` on `PATH`, in that order of preference, and uses the first one it finds. It writes that provider with `authorized: true` and sets `routing.default_provider`. Detection checks only that the executable exists, not that you are logged in; `--provider` skips even that check. Run `symphony preflight` to check the workflow; the provider's login is checked when a task starts. If no provider is found, init writes an unauthorized `claude` entry for you to edit.
+- **Verification.** Init checks the repository root and uses the first match: `Cargo.toml` gives `cargo test`; `package.json` with a `scripts.test` entry gives `npm test`; `go.mod` gives `go test ./...`; `pyproject.toml` or `pytest.ini` gives `pytest`; a `Makefile` with a `test:` target gives `make test`. With no match, it writes a placeholder command that always fails, so an unedited project cannot pass verification by accident.
+- **Worktrees.** Init leaves out `workspace.root`. Task worktrees then go to `<state-dir>/worktrees`, so `WORKFLOW.md` holds no machine-specific path and can be committed. `workspace.base_ref` is set to the current branch, or to the current commit if `HEAD` is detached.
+
+#### Codex login
+
+Codex runs in a private Codex home with no login of its own. Symphony copies `${CODEX_HOME:-~/.codex}/auth.json` into that home when the file exists. To use another login file, set `SYMPHONY_CODEX_AUTH_FILE`; it takes precedence. The login file must be a regular file, not a symlink, readable only by you (for example `chmod 600`); Symphony refuses any other file. Without a login file, the Codex route is suspended with `no authenticated account`.
+
+#### Running the service yourself
+
+Commands that hand work to the scheduler (`run`, `task add`, `task start`, `task retry`, `task verify`, `task approve`, `task reject`, `task respond`, `task decompose`) start the service when none is running. The service runs detached, in its own process group, and logs to `<state-dir>/logs/service.log`. It keeps running after the command exits, until `symphony stop`. Autostart applies to the local tracker only; start a Jira service with `symphony start`. Read-only commands (`status`, `task list`, `task show`, `logs`, `tui`) never start the service.
+
+To keep commands offline, set `SYMPHONY_NO_AUTOSTART=1`. To run the service in the foreground, use `symphony start` in its own terminal. If the background service fails to start, for example because `WORKFLOW.md` is invalid, the command prints a warning and runs as it does with the service stopped.
+
+To build without installing:
 
 ```bash
 cargo build --release -p symphony-cli
 target/release/symphony --help
 ```
 
-The examples below assume `symphony` is on your `PATH`.
+#### Configure `WORKFLOW.md`
 
-### Configure `WORKFLOW.md`
-
-Run `symphony init [PATH]` to create a Git repository if needed and write a neutral starter `WORKFLOW.md` at its root. Init sets `workspace.base_ref` to the current branch (or detached commit), points `workspace.root` under the project's state directory, leaves the starter provider unauthorized until you configure and authorize one, and installs a failing placeholder verification command so an unedited project does not silently pass verification. It preserves existing files and creates an initial commit only when the repository has no commits. Edit the provider and `verification.commands` in `WORKFLOW.md` for your project, then check it with `symphony preflight`. The file has YAML front matter and a Liquid prompt body. Symphony rejects unknown keys, unknown template variables, and empty verification commands, and names the offending field.
+The file has YAML front matter and a Liquid prompt body. Symphony rejects unknown keys, unknown template variables, and empty verification commands, and names the offending field.
 
 | Key | Purpose |
 | --- | --- |
 | `tracker.kind` | `local` (default queue) or `jira`. |
 | `tracker.required_labels` | Labels a task must carry to be dispatched. |
-| `workspace.root` | Directory for task worktrees. |
+| `workspace.root` | Optional absolute directory for task worktrees. Defaults to `<state-dir>/worktrees` when omitted or null (`root:` with no value). An empty string is rejected. |
 | `workspace.base_ref` | Ref that new task branches start from, for example `refs/heads/main`. |
 | `polling.interval_seconds` | Tracker poll interval. |
 | `agent.*` | Concurrency, turn limits, retries, backoff, inactivity timeout, and task timeout. |
@@ -245,55 +287,6 @@ routing:
 ```
 
 Routing checks `--provider`, then the task's `--category` route, then `routing.default_provider`. A top-level `codex` block acts as the default when `routing.default_provider` is unset. Fallback is off unless `routing.fallback` is set. Available failure classes are `transient`, `rate_limited`, `authentication`, `unsupported`, and `permanent`. `routing.category_fallbacks.<category>` overrides the policy for one category. Providers that share a subscription should share a `quota_group`, so one rate limit cools down all of them.
-
-### Run your first task
-
-1. Check the workflow. Preflight launches no provider and changes nothing.
-
-   ```bash
-   symphony preflight --json
-   ```
-
-2. Start the service in one terminal. It runs in the foreground.
-
-   ```bash
-   symphony start
-   ```
-
-3. Queue a task from another terminal.
-
-   ```bash
-   symphony run "Add a --verbose flag to the export command" --priority 2
-   ```
-
-4. Watch progress.
-
-   ```bash
-   symphony status
-   symphony tui
-   ```
-
-5. When the task reaches `HumanReview`, inspect its worktree and change inventory.
-
-   ```bash
-   symphony task show SYM-1 --json
-   ```
-
-6. Accept the work, or send it back with feedback.
-
-   ```bash
-   symphony task done SYM-1
-   symphony task retry SYM-1 --changes "Also update the help text"
-   ```
-
-7. Merge or push the `symphony/<task-id>` branch yourself.
-8. Stop the service.
-
-   ```bash
-   symphony stop
-   ```
-
-`task done` refuses if the worktree changed after verification. Run `symphony task verify ID` to re-verify first.
 
 ### Use Jira Cloud as the task source
 

@@ -20,6 +20,8 @@ fn symphony_bin() -> &'static str {
 
 fn run_cli(state_dir: &Path, args: &[&str]) -> std::process::Output {
     Command::new(symphony_bin())
+        .env("SYMPHONY_NO_AUTOSTART", "1")
+        .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
         .arg("--state-dir")
         .arg(state_dir)
         .args(args)
@@ -29,6 +31,8 @@ fn run_cli(state_dir: &Path, args: &[&str]) -> std::process::Output {
 
 fn spawn_service(state_dir: &Path, workflow_path: &Path, worker_mode: &str) -> Child {
     Command::new(symphony_bin())
+        .env("SYMPHONY_NO_AUTOSTART", "1")
+        .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
         .arg("--state-dir")
         .arg(state_dir)
         .args([
@@ -769,6 +773,8 @@ fn b2_git_common_dir_resolves_same_project_identity_across_worktrees() {
 
     // Start service from main checkout (using XDG_STATE_HOME so it resolves via Git common dir).
     let mut main_svc = Command::new(symphony_bin())
+        .env("SYMPHONY_NO_AUTOSTART", "1")
+        .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
         .current_dir(&main_repo)
         .env("XDG_STATE_HOME", &xdg_state)
         .env_remove("SYMPHONY_STATE_DIR")
@@ -788,6 +794,8 @@ fn b2_git_common_dir_resolves_same_project_identity_across_worktrees() {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let st = Command::new(symphony_bin())
+            .env("SYMPHONY_NO_AUTOSTART", "1")
+            .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
             .current_dir(&linked_wt)
             .env("XDG_STATE_HOME", &xdg_state)
             .env_remove("SYMPHONY_STATE_DIR")
@@ -809,6 +817,8 @@ fn b2_git_common_dir_resolves_same_project_identity_across_worktrees() {
 
     // Starting a competing service from the LINKED WORKTREE must fail on the shared project lock!
     let competing = Command::new(symphony_bin())
+        .env("SYMPHONY_NO_AUTOSTART", "1")
+        .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
         .current_dir(&linked_wt)
         .env("XDG_STATE_HOME", &xdg_state)
         .env_remove("SYMPHONY_STATE_DIR")
@@ -833,6 +843,8 @@ fn b2_git_common_dir_resolves_same_project_identity_across_worktrees() {
 
     // Stop from linked worktree cleanly stops the main service!
     let stop = Command::new(symphony_bin())
+        .env("SYMPHONY_NO_AUTOSTART", "1")
+        .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
         .current_dir(&linked_wt)
         .env("XDG_STATE_HOME", &xdg_state)
         .env_remove("SYMPHONY_STATE_DIR")

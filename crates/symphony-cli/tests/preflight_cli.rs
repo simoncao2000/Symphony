@@ -23,6 +23,8 @@ fn cli_preflight_validates_example_workflow_text_and_json() {
     );
 
     let text_out = Command::new(symphony_bin())
+        .env("SYMPHONY_NO_AUTOSTART", "1")
+        .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
         .args(["preflight", "--workflow"])
         .arg(&workflow_path)
         .output()
@@ -41,6 +43,8 @@ fn cli_preflight_validates_example_workflow_text_and_json() {
     assert!(stdout.contains("destructive_commands=advisory"));
 
     let json_out = Command::new(symphony_bin())
+        .env("SYMPHONY_NO_AUTOSTART", "1")
+        .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
         .args(["preflight", "--workflow"])
         .arg(&workflow_path)
         .arg("--json")
@@ -210,6 +214,8 @@ verification:
         fs::write(&path, contents).expect("write fixture");
 
         let out = Command::new(symphony_bin())
+            .env("SYMPHONY_NO_AUTOSTART", "1")
+            .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
             .args(["preflight", "--workflow"])
             .arg(&path)
             .output()

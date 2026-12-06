@@ -28,11 +28,7 @@ impl ProjectPaths {
     /// override, or from the canonical Git common directory so alternate worktrees
     /// share the exact same project identity, lock file, socket, and SQLite database.
     pub fn resolve(state_dir_override: Option<PathBuf>) -> Result<Self> {
-        let effective_override = state_dir_override.or_else(|| {
-            std::env::var_os("SYMPHONY_STATE_DIR")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        });
+        let effective_override = effective_state_dir_override(state_dir_override.as_deref())?;
         let (project_id, state_dir) = if let Some(dir) = effective_override {
             let hash = short_sha256(dir.to_string_lossy().as_bytes());
             (hash, dir)
@@ -71,12 +67,7 @@ impl ProjectPaths {
         repo_root: &Path,
         state_dir_override: Option<&Path>,
     ) -> Result<PathBuf> {
-        let effective_override = state_dir_override.map(Path::to_path_buf).or_else(|| {
-            std::env::var_os("SYMPHONY_STATE_DIR")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        });
-        let state_dir = if let Some(dir) = effective_override {
+        let state_dir = if let Some(dir) = effective_state_dir_override(state_dir_override)? {
             dir
         } else {
             let common_dir = resolve_git_path_in(Some(repo_root), "--git-common-dir")?;
@@ -91,7 +82,7 @@ impl ProjectPaths {
                 default_user_state_root().unwrap_or_else(|_| std::env::temp_dir().join("symphony"));
             base.join(project_id)
         };
-        Ok(state_dir.join("worktrees"))
+        Ok(default_workspace_root(&state_dir))
     }
 
     /// Ensures the private per-user project state directory (and subdirectories) exist
@@ -114,6 +105,26 @@ impl ProjectPaths {
         }
         Ok(())
     }
+}
+
+/// The `--state-dir` / `SYMPHONY_STATE_DIR` override, made absolute against the current
+/// directory so a background service started from the repo root shares the CLI's state.
+pub fn effective_state_dir_override(explicit: Option<&Path>) -> Result<Option<PathBuf>> {
+    let dir = explicit.map(Path::to_path_buf).or_else(|| {
+        std::env::var_os("SYMPHONY_STATE_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    dir.map(|dir| {
+        std::path::absolute(&dir)
+            .with_context(|| format!("failed to make state dir `{}` absolute", dir.display()))
+    })
+    .transpose()
+}
+
+/// Worktree root used when WORKFLOW.md omits `workspace.root`: `<state-dir>/worktrees`.
+pub fn default_workspace_root(state_dir: &Path) -> PathBuf {
+    state_dir.join("worktrees")
 }
 
 /// Exclusive OS file lock held on a stable path and inode (`project.lock`) using

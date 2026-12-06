@@ -266,6 +266,8 @@ Task {{{{ issue.identifier }}}}: {{{{ issue.title }}}}
 
 fn run_cli(state_dir: &Path, args: &[&str]) -> std::process::Output {
     Command::new(symphony_bin())
+        .env("SYMPHONY_NO_AUTOSTART", "1")
+        .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
         .arg("--state-dir")
         .arg(state_dir)
         .args(args)
@@ -780,6 +782,8 @@ fn c2_service_sigterm_tears_down_term_ignoring_child_and_grandchild() {
 
     let mut guard = ProcessGuard::default();
     let service = Command::new(symphony_bin())
+        .env("SYMPHONY_NO_AUTOSTART", "1")
+        .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
         .arg("--state-dir")
         .arg(&state_dir)
         .args([
@@ -918,6 +922,8 @@ async fn c3_controller_sigkill_before_spawn_after_spawn_and_after_turn_complete(
         .unwrap();
 
         let svc = Command::new(symphony_bin())
+            .env("SYMPHONY_NO_AUTOSTART", "1")
+            .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
             .arg("--state-dir")
             .arg(&state_dir)
             .args([
@@ -942,6 +948,8 @@ async fn c3_controller_sigkill_before_spawn_after_spawn_and_after_turn_complete(
 
         // Restart the REAL `symphony start` service and inspect the journal + active workers.
         let svc2 = Command::new(symphony_bin())
+            .env("SYMPHONY_NO_AUTOSTART", "1")
+            .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
             .arg("--state-dir")
             .arg(&state_dir)
             .args([
@@ -1029,6 +1037,8 @@ async fn c3_controller_sigkill_before_spawn_after_spawn_and_after_turn_complete(
         .unwrap();
 
         let svc = Command::new(symphony_bin())
+            .env("SYMPHONY_NO_AUTOSTART", "1")
+            .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
             .arg("--state-dir")
             .arg(&state_dir)
             .args([
@@ -1091,6 +1101,8 @@ async fn c3_controller_sigkill_before_spawn_after_spawn_and_after_turn_complete(
         // Restart the REAL `symphony start` service: valid receipt permits automatic recovery
         // into generation 2 with zero overlap against dead generation 1!
         let svc2 = Command::new(symphony_bin())
+            .env("SYMPHONY_NO_AUTOSTART", "1")
+            .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
             .arg("--state-dir")
             .arg(&state_dir)
             .args([
@@ -1175,6 +1187,8 @@ async fn c3_controller_sigkill_before_spawn_after_spawn_and_after_turn_complete(
         .unwrap();
 
         let svc = Command::new(symphony_bin())
+            .env("SYMPHONY_NO_AUTOSTART", "1")
+            .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
             .arg("--state-dir")
             .arg(&state_dir)
             .args([
@@ -1954,6 +1968,8 @@ async fn c4_race_cancel_with_turn_completion_and_retry_expiry_and_repeat_restart
     let mut guard = ProcessGuard::default();
     for restart_round in 1..=2 {
         let svc = Command::new(symphony_bin())
+            .env("SYMPHONY_NO_AUTOSTART", "1")
+            .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
             .arg("--state-dir")
             .arg(&state_dir)
             .args([

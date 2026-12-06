@@ -31,6 +31,8 @@ fn short_tempdir() -> TempDir {
 
 fn run_cli_in(dir: &Path, state_dir: &Path, args: &[&str]) -> std::process::Output {
     Command::new(symphony_bin())
+        .env("SYMPHONY_NO_AUTOSTART", "1")
+        .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
         .current_dir(dir)
         .arg("--state-dir")
         .arg(state_dir)
@@ -98,6 +100,8 @@ struct ServiceGuard {
 impl ServiceGuard {
     fn spawn(repo_dir: &Path, state_dir: &Path, workflow_path: &Path) -> Self {
         let child = Command::new(symphony_bin())
+            .env("SYMPHONY_NO_AUTOSTART", "1")
+            .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
             .current_dir(repo_dir)
             .arg("--state-dir")
             .arg(state_dir)

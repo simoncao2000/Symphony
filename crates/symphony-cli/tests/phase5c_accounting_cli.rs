@@ -384,6 +384,8 @@ async fn phase5c_status_and_task_show_expose_accounting_cooldowns_fallbacks_and_
 
     let run_in_repo = |args: &[&str], extra_env: &[(&str, &str)]| -> String {
         let mut cmd = Command::new(symphony_bin());
+        cmd.env("SYMPHONY_NO_AUTOSTART", "1")
+            .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home");
         cmd.current_dir(&repo_dir)
             .arg("--state-dir")
             .arg(&state_dir)

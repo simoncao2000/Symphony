@@ -71,7 +71,12 @@ fn init_disposable_repo(root: &Path) -> (PathBuf, String) {
 }
 
 fn run_cli(state_dir: &Path, args: &[&str]) -> std::process::Output {
+    // Run outside any Git repo: WORKFLOW.md (which decides the tracker kind) is then absent, so
+    // the Jira service's persisted tracker state applies instead of this source tree's workflow.
     Command::new(symphony_bin())
+        .current_dir(state_dir.parent().unwrap())
+        .env("SYMPHONY_NO_AUTOSTART", "1")
+        .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
         .arg("--state-dir")
         .arg(state_dir)
         .args(args)
@@ -120,6 +125,8 @@ struct ServiceGuard {
 impl ServiceGuard {
     fn spawn(repo_dir: &Path, state_dir: &Path, workflow_path: &Path) -> Self {
         let child = Command::new(symphony_bin())
+            .env("SYMPHONY_NO_AUTOSTART", "1")
+            .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
             .current_dir(repo_dir)
             .env("TEST_JIRA_EMAIL", FAKE_EMAIL)
             .env("TEST_JIRA_API_TOKEN", FAKE_TOKEN)
@@ -449,6 +456,8 @@ async fn jira_service_transient_refresh_failure_preserves_worker_and_terminal_st
 
     // 1. Preflight validates valid Jira workflow without needing auth env vars set.
     let preflight_out = Command::new(symphony_bin())
+        .env("SYMPHONY_NO_AUTOSTART", "1")
+        .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
         .args(["preflight", "--workflow"])
         .arg(&workflow_path)
         .arg("--json")

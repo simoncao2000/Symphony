@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod adapters;
+mod autostart;
 mod evidence;
 mod init;
 mod ipc;
@@ -64,6 +65,10 @@ enum Command {
     Init {
         #[arg(default_value = ".")]
         path: PathBuf,
+
+        /// Provider to configure; by default the first of claude, codex, antigravity-acp, opencode found on PATH.
+        #[arg(long, value_parser = init::PROVIDER_IDS)]
+        provider: Option<String>,
     },
     /// Validate a workflow file and render deterministic example prompts without launching a provider or mutating the project.
     Preflight {
@@ -674,9 +679,11 @@ fn main() -> Result<()> {
 
 async fn run_async_cli(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::Init { path } => init::initialize(&path, cli.state_dir.as_deref()),
+        Command::Init { path, provider } => init::initialize(&path, provider.as_deref()),
         Command::WorkerSupervisor => unreachable!("handled synchronously"),
-        Command::Preflight { workflow, json } => run_preflight(workflow, json),
+        Command::Preflight { workflow, json } => {
+            run_preflight(workflow, cli.state_dir.as_deref(), json)
+        }
         Command::Start {
             workflow,
             test_worker,
@@ -703,7 +710,8 @@ async fn run_async_cli(cli: Cli) -> Result<()> {
             no_split,
             json,
         } => {
-            let paths = ProjectPaths::resolve(cli.state_dir)?;
+            let paths = ProjectPaths::resolve(cli.state_dir.clone())?;
+            autostart_for_work(&paths, cli.state_dir.as_deref()).await;
             run_quick_task(
                 &paths,
                 QuickRunArgs {
@@ -728,7 +736,20 @@ async fn run_async_cli(cli: Cli) -> Result<()> {
             run_mode_action(&paths, action).await
         }
         Command::Task { action } => {
-            let paths = ProjectPaths::resolve(cli.state_dir)?;
+            let paths = ProjectPaths::resolve(cli.state_dir.clone())?;
+            if matches!(
+                action,
+                TaskAction::Add { .. }
+                    | TaskAction::Start { .. }
+                    | TaskAction::Retry { .. }
+                    | TaskAction::Verify { .. }
+                    | TaskAction::Approve { .. }
+                    | TaskAction::Reject { .. }
+                    | TaskAction::Respond { .. }
+                    | TaskAction::Decompose { .. }
+            ) {
+                autostart_for_work(&paths, cli.state_dir.as_deref()).await;
+            }
             run_task_action(&paths, action).await
         }
         Command::Tui => {
@@ -746,6 +767,15 @@ async fn run_async_cli(cli: Cli) -> Result<()> {
     }
 }
 
+/// Starts the service on demand before commands that hand work to the scheduler. Local tracker
+/// only, read from WORKFLOW.md itself: an autostarted Jira service would poll and dispatch
+/// tickets nobody asked it to run, so an unreadable workflow never autostarts.
+async fn autostart_for_work(paths: &ProjectPaths, state_dir_override: Option<&Path>) {
+    if !autostart::disabled() && workflow_tracker_kind(paths) == Some(TrackerKind::Local) {
+        autostart::autostart(paths, state_dir_override).await;
+    }
+}
+
 fn init_tracing() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
@@ -755,8 +785,18 @@ fn init_tracing() {
         .try_init();
 }
 
-fn run_preflight(workflow_path: PathBuf, json: bool) -> Result<()> {
-    let workflow = Workflow::load(&workflow_path)?;
+fn run_preflight(
+    workflow_path: PathBuf,
+    state_dir_override: Option<&Path>,
+    json: bool,
+) -> Result<()> {
+    let mut workflow = Workflow::load(&workflow_path)?;
+    if workflow.config.workspace.root.as_os_str().is_empty() {
+        let dir = workflow_path.parent().filter(|p| !p.as_os_str().is_empty());
+        let repo = std::fs::canonicalize(dir.unwrap_or(Path::new(".")))?;
+        let default = ProjectPaths::default_workspace_root_for_repo(&repo, state_dir_override)?;
+        workflow = workflow.with_default_workspace_root(&default);
+    }
     validate_tracker_config(&workflow.config.tracker).with_context(|| {
         format!(
             "invalid tracker configuration for kind `{}`",
@@ -2642,23 +2682,30 @@ fn parse_ipc_data<T: serde::de::DeserializeOwned>(resp: IpcResponse) -> Result<T
     serde_json::from_value(raw).context("failed to decode service response payload")
 }
 
+/// Tracker kind from WORKFLOW.md, which the next service will run. The persisted
+/// `tracker-state.json` can be stale after a workflow edit, so it is used only when
+/// WORKFLOW.md cannot be loaded. `None` means the kind came from that fallback.
+fn workflow_tracker_kind(paths: &ProjectPaths) -> Option<TrackerKind> {
+    Workflow::load(&paths.workflow_path)
+        .ok()
+        .map(|workflow| workflow.config.tracker.kind)
+}
+
 fn offline_tracker_kind(paths: &ProjectPaths) -> TrackerKind {
-    if let Some(state) = service::read_tracker_state(&paths.state_dir) {
-        return state.kind;
-    }
-    if let Ok(workflow) = Workflow::load(&paths.workflow_path) {
-        return workflow.config.tracker.kind;
-    }
-    TrackerKind::Local
+    workflow_tracker_kind(paths)
+        .or_else(|| service::read_tracker_state(&paths.state_dir).map(|state| state.kind))
+        .unwrap_or(TrackerKind::Local)
 }
 
 fn offline_tracker_id(paths: &ProjectPaths) -> TrackerId {
+    let kind = offline_tracker_kind(paths);
     if let Some(state) = service::read_tracker_state(&paths.state_dir)
+        && state.kind == kind
         && let Some(id) = TrackerId::new(state.tracker_id)
     {
         return id;
     }
-    match offline_tracker_kind(paths) {
+    match kind {
         TrackerKind::Local => TrackerId::new(LOCAL_TRACKER_ID).expect("local"),
         TrackerKind::Jira => TrackerId::new(JIRA_TRACKER_ID).expect("jira"),
     }
@@ -2954,7 +3001,9 @@ fn load_matching_offline_workflow(
     paths: &ProjectPaths,
     expected_digest: Option<&str>,
 ) -> Option<Workflow> {
-    let workflow = Workflow::load(&paths.workflow_path).ok()?;
+    let workflow = Workflow::load(&paths.workflow_path)
+        .ok()?
+        .with_default_workspace_root(&project::default_workspace_root(&paths.state_dir));
     if expected_digest.is_none_or(|digest| digest == workflow.digest.as_str()) {
         Some(workflow)
     } else {

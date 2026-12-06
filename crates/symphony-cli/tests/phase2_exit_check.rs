@@ -43,6 +43,8 @@ impl ServiceGuard {
         wait_ready: bool,
     ) -> Self {
         let mut cmd = Command::new(symphony_bin());
+        cmd.env("SYMPHONY_NO_AUTOSTART", "1")
+            .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home");
         cmd.current_dir(repo_dir)
             .arg("--state-dir")
             .arg(state_dir)
@@ -145,6 +147,8 @@ fn init_disposable_repo(root: &Path) -> (PathBuf, String) {
 
 fn run_cli(state_dir: &Path, args: &[&str]) -> std::process::Output {
     Command::new(symphony_bin())
+        .env("SYMPHONY_NO_AUTOSTART", "1")
+        .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
         .arg("--state-dir")
         .arg(state_dir)
         .args(args)

@@ -347,6 +347,8 @@ impl Project {
 
     async fn cli(&self, args: &[&str]) -> String {
         let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_symphony"))
+            .env("SYMPHONY_NO_AUTOSTART", "1")
+            .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
             .current_dir(&self.repo)
             .arg("--state-dir")
             .arg(&self.paths.state_dir)
