@@ -55,6 +55,12 @@ You need Git and at least one coding-agent CLI that is installed and logged in (
    symphony status   # live tasks, routing, usage, limits
    ```
 
+   ![The TUI after a three-step run: tasks on the left, the selected step's handoff, usage, and budgets on the right](docs/images/tui-tasks.png)
+
+   The final step of a plan shows the handoff it built on and the token usage for the whole chain:
+
+   ![The TUI with the final plan step selected, showing its handoff and chain usage](docs/images/tui-plan-step.png)
+
 5. Review the result. When a task reaches `HumanReview`, inspect it, then accept it:
 
    ```bash
