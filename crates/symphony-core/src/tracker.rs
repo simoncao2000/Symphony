@@ -104,6 +104,10 @@ impl Dispatchability {
 pub struct ChainPosition {
     pub index: usize,
     pub count: usize,
+    /// Set only by the DAG planner for a step with no same-plan dependency. A non-root step
+    /// after the first must start from its accepted dependencies or block.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub root: bool,
 }
 
 impl ChainPosition {
@@ -294,13 +298,14 @@ pub trait Tracker: Send + Sync {
         Box::pin(async { Ok(Default::default()) })
     }
 
-    /// Resolves the unique immediate plan predecessor (same `plan_split.base_key`, `index - 1`)
-    /// for a chained task with `index > 1`. Returns `Ok(None)` when no matching predecessor exists.
-    fn plan_predecessor<'a>(
+    /// Resolves a plan step's direct dependencies that belong to the same plan (same
+    /// `plan_split` base key, count, and digest, earlier index), ordered by plan index.
+    /// Dependencies outside the plan gate eligibility only and never supply a base commit.
+    fn plan_dependencies<'a>(
         &'a self,
         _task_id: &'a TaskId,
-    ) -> BoxFuture<'a, Result<Option<TaskId>, TrackerError>> {
-        Box::pin(async { Ok(None) })
+    ) -> BoxFuture<'a, Result<Vec<TaskId>, TrackerError>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 
     /// Optional local SQLite transaction hook when the tracker shares `ProjectDb`.

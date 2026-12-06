@@ -13,7 +13,7 @@ use crate::policy::{
     AccountClass, ApprovalPolicy, FailureClass, ModelId, ProfileName, ProviderId, QuotaGroupId,
     REQUIRED_PROFILE_NAME, ReasoningEffort, TaskCategory,
 };
-use crate::prompt::{PromptError, PromptTemplate};
+use crate::prompt::{PromptDependency, PromptError, PromptTemplate};
 
 /// Maximum workflow file size in bytes (256 KiB).
 pub const MAX_WORKFLOW_BYTES: usize = 256 * 1024;
@@ -436,6 +436,26 @@ impl Workflow {
     pub fn render_prompt(&self, issue: &Issue, attempt: Attempt) -> Result<String, PromptError> {
         self.prompt_template.render(issue, attempt)
     }
+
+    /// Renders the workflow prompt with direct-dependency handoff summaries exposed as
+    /// the Liquid `dependencies` collection.
+    pub fn render_prompt_with_dependencies(
+        &self,
+        issue: &Issue,
+        attempt: Attempt,
+        dependencies: &[PromptDependency],
+    ) -> Result<String, PromptError> {
+        self.prompt_template
+            .render_with_dependencies(issue, attempt, dependencies)
+    }
+}
+
+/// Worker cap when `agent.max_concurrent_agents` is omitted: one worker per four logical
+/// CPUs, at least 1 and at most 2. An 8-core 16 GB M1 gets 2; each worker runs a provider
+/// process plus verification, so a higher cap needs an explicit setting.
+pub fn default_max_concurrent_agents() -> u32 {
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    u32::try_from(cpus / 4).unwrap_or(u32::MAX).clamp(1, 2)
 }
 
 fn bounded_yaml_options() -> serde_saphyr::Options {
@@ -661,7 +681,11 @@ fn validate_raw_config(raw: RawWorkflowConfig) -> Result<WorkflowConfig, Workflo
         });
     }
 
-    let max_concurrent_agents = raw.agent.max_concurrent_agents.unwrap_or(1);
+    // Omitted limits are generous so unattended plan steps do not exhaust a small budget.
+    let max_concurrent_agents = raw
+        .agent
+        .max_concurrent_agents
+        .unwrap_or_else(default_max_concurrent_agents);
     if max_concurrent_agents == 0 {
         return Err(WorkflowError::InvalidField {
             field: "agent.max_concurrent_agents".to_owned(),
@@ -686,7 +710,7 @@ fn validate_raw_config(raw: RawWorkflowConfig) -> Result<WorkflowConfig, Workflo
         max_concurrent_agents_by_state.insert(state, limit);
     }
 
-    let max_turns = raw.agent.max_turns.unwrap_or(20);
+    let max_turns = raw.agent.max_turns.unwrap_or(100);
     if max_turns == 0 {
         return Err(WorkflowError::InvalidField {
             field: "agent.max_turns".to_owned(),
@@ -694,7 +718,7 @@ fn validate_raw_config(raw: RawWorkflowConfig) -> Result<WorkflowConfig, Workflo
         });
     }
 
-    let max_task_turns = raw.agent.max_task_turns.unwrap_or(20);
+    let max_task_turns = raw.agent.max_task_turns.unwrap_or(100);
     if max_task_turns == 0 {
         return Err(WorkflowError::InvalidField {
             field: "agent.max_task_turns".to_owned(),
@@ -718,7 +742,7 @@ fn validate_raw_config(raw: RawWorkflowConfig) -> Result<WorkflowConfig, Workflo
         });
     }
 
-    let inactivity_timeout_seconds = raw.agent.inactivity_timeout_seconds.unwrap_or(300);
+    let inactivity_timeout_seconds = raw.agent.inactivity_timeout_seconds.unwrap_or(900);
     if inactivity_timeout_seconds == 0 {
         return Err(WorkflowError::InvalidField {
             field: "agent.inactivity_timeout_seconds".to_owned(),
@@ -726,7 +750,7 @@ fn validate_raw_config(raw: RawWorkflowConfig) -> Result<WorkflowConfig, Workflo
         });
     }
 
-    let task_timeout_seconds = raw.agent.task_timeout_seconds.unwrap_or(3600);
+    let task_timeout_seconds = raw.agent.task_timeout_seconds.unwrap_or(14_400);
     if task_timeout_seconds == 0 {
         return Err(WorkflowError::InvalidField {
             field: "agent.task_timeout_seconds".to_owned(),

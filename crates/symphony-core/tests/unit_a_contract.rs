@@ -775,3 +775,64 @@ fn phase4_route_errors_identify_the_invalid_field_and_authorization_is_opt_in() 
         assert!(error.to_string().contains(field), "{error}");
     }
 }
+
+#[test]
+fn a2b_renders_dependency_handoffs_and_rejects_unknown_dependency_fields() {
+    let body = r#"Issue {{ issue.identifier }}
+{% if dependencies.size > 0 %}Deps:
+{% for dependency in dependencies %}- {{ dependency.identifier }} ({{ dependency.id }}): {{ dependency.title }}
+{% if dependency.handoff %}  Handoff: {{ dependency.handoff }}{% endif %}
+{% endfor %}{% endif %}"#;
+    let workflow = Workflow::parse_str(&valid_workflow_with(None, Some(body))).expect("parses");
+    let issue = Issue {
+        id: "task-2".to_owned(),
+        identifier: "SYM-2".to_owned(),
+        title: "Second step".to_owned(),
+        description: None,
+        state: "Open".to_owned(),
+        priority: None,
+        labels: Vec::new(),
+        blockers: Vec::new(),
+        created_at: None,
+        updated_at: None,
+    };
+    let dependencies = vec![
+        symphony_core::PromptDependency {
+            id: "task-1".to_owned(),
+            identifier: "SYM-1".to_owned(),
+            title: "First step".to_owned(),
+            handoff: Some("Added the parser.".to_owned()),
+        },
+        symphony_core::PromptDependency {
+            id: "task-3".to_owned(),
+            identifier: "SYM-3".to_owned(),
+            title: "Other step".to_owned(),
+            handoff: None,
+        },
+    ];
+    let rendered = workflow
+        .render_prompt_with_dependencies(&issue, Attempt::First, &dependencies)
+        .expect("dependency render");
+    assert!(rendered.contains("- SYM-1 (task-1): First step"));
+    assert!(rendered.contains("Handoff: Added the parser."));
+    assert!(rendered.contains("- SYM-3 (task-3): Other step"));
+    assert!(!rendered.contains("Handoff: \n"));
+
+    // Rendering without dependencies still works and skips the block.
+    let empty = workflow
+        .render_prompt_with_dependencies(&issue, Attempt::First, &[])
+        .expect("empty dependency render");
+    assert!(!empty.contains("Deps:"));
+
+    let unknown = valid_workflow_with(
+        None,
+        Some(
+            "{{ issue.title }}{% for dependency in dependencies %}{{ dependency.nope }}{% endfor %}",
+        ),
+    );
+    assert!(matches!(
+        Workflow::parse_str(&unknown),
+        Err(WorkflowError::Prompt(PromptError::UnknownVariable { ref name }))
+            if name == "dependency.nope"
+    ));
+}

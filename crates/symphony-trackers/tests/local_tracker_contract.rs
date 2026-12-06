@@ -2402,6 +2402,7 @@ async fn plan_split_ownership_prevents_standalone_adoption_and_detects_edited_pl
         index: 1,
         count: 2,
         plan_digest: "digest-a".to_owned(),
+        root: false,
     };
     let err = tracker
         .add_task_with_split_options(
@@ -2446,6 +2447,7 @@ async fn plan_split_ownership_prevents_standalone_adoption_and_detects_edited_pl
             index: idx,
             count: 3,
             plan_digest: "digest-v1".to_owned(),
+            root: false,
         };
         let created = tracker
             .add_task_with_split_options(
@@ -2486,6 +2488,7 @@ async fn plan_split_ownership_prevents_standalone_adoption_and_detects_edited_pl
                 index: 1,
                 count: 2,
                 plan_digest: "digest-sibling".to_owned(),
+                root: false,
             }),
         )
         .await
@@ -2554,6 +2557,7 @@ fn plan_split_items(base_key: &str, titles: &[&str]) -> Vec<(CreateTaskInput, Pl
                 index: idx + 1,
                 count: titles.len(),
                 plan_digest: "digest".to_owned(),
+                root: false,
             };
             (input, owner)
         })

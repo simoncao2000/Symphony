@@ -64,6 +64,10 @@ pub enum IpcRequest {
         #[serde(default)]
         command_name: Option<String>,
     },
+    /// What a keyed `run "<idea>" --id KEY` already created, so a replay skips planning.
+    KeyedRunLookup {
+        key: String,
+    },
     TaskStart {
         reference: String,
         #[serde(default)]

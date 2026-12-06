@@ -57,7 +57,21 @@ pub struct ReviewRecord {
     pub agent_summary: Option<String>,
 }
 
+/// Removes terminal control characters (ESC, CR, ...) from agent-authored text while keeping
+/// line structure (`\n`, `\t`), so prompts and terminal display cannot be spoofed.
+pub fn strip_controls(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
+}
+
 impl ReviewRecord {
+    /// The agent's handoff summary for dependents, stripped of control characters. Older
+    /// evidence on disk may predate sanitization, so every reader goes through this.
+    pub fn handoff(&self) -> Option<String> {
+        self.agent_summary.as_deref().map(strip_controls)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn from_inspection(
         task_id: String,

@@ -174,13 +174,17 @@ reply({
     "model": params["model"],
     "modelProvider": params["modelProvider"],
     "reasoningEffort": params["config"]["model_reasoning_effort"],
-    "sandbox": {
-        "type": "workspaceWrite",
-        "writableRoots": [],
-        "networkAccess": True,
-        "excludeTmpdirEnvVar": True,
-        "excludeSlashTmp": True,
-    },
+    "sandbox": (
+        {"type": "readOnly", "networkAccess": False}
+        if params.get("sandbox") == "read-only"
+        else {
+            "type": "workspaceWrite",
+            "writableRoots": [],
+            "networkAccess": True,
+            "excludeTmpdirEnvVar": True,
+            "excludeSlashTmp": True,
+        }
+    ),
     "thread": thread_obj,
 })
 notify("thread/started", {"thread": thread_obj})
@@ -315,6 +319,85 @@ while True:
                 "summary with OPENAI_API_KEY=sk-proj-synthetic1234567890 Bearer bearer_secret_xyz987 ghp_githubpatsecret12345",
                 unknown_usage=True,
             )
+
+        elif scenario == "plan_steps":
+            if "You are a planning controller" in input_text:
+                plan = {
+                    "title": "Parallel feature",
+                    "description": "Build the feature in parallel.",
+                    "steps": [
+                        {"title": "write a", "description": "Create a.txt.", "depends_on": []},
+                        {"title": "write b", "description": "Create b.txt.", "depends_on": []},
+                        {"title": "verify both", "description": "Check both files, then write verify.txt.", "depends_on": [0, 1]},
+                    ],
+                }
+                complete_turn(thread_id, turn_id, "ready_for_review", json.dumps(plan), usage_total=50)
+            else:
+                worktree = pathlib.Path(cwd)
+                title_line = next((line for line in input_text.splitlines() if line.startswith("Task ")), "")
+                if "write a" in title_line:
+                    (worktree / "a.txt").write_text("a\n")
+                    (control_dir / "started-a.marker").write_text("a\n")
+                    deadline = time.time() + 10.0
+                    while time.time() < deadline and not (control_dir / "started-b.marker").exists():
+                        time.sleep(0.02)
+                    if (control_dir / "started-b.marker").exists():
+                        (worktree / "overlap-a.txt").write_text("parallel\n")
+                    complete_turn(thread_id, turn_id, "ready_for_review", "handoff from write a", usage_total=60)
+                elif "write b" in title_line:
+                    (worktree / "b.txt").write_text("b\n")
+                    (control_dir / "started-b.marker").write_text("b\n")
+                    deadline = time.time() + 10.0
+                    while time.time() < deadline and not (control_dir / "started-a.marker").exists():
+                        time.sleep(0.02)
+                    if (control_dir / "started-a.marker").exists():
+                        (worktree / "overlap-b.txt").write_text("parallel\n")
+                    complete_turn(thread_id, turn_id, "ready_for_review", "handoff from write b", usage_total=60)
+                elif "verify both" in title_line:
+                    (control_dir / "verify_prompt.txt").write_text(input_text)
+                    missing = [name for name in ("a.txt", "b.txt", "overlap-a.txt", "overlap-b.txt") if not (worktree / name).exists()]
+                    (control_dir / "verify_result.txt").write_text("ok\n" if not missing else "missing: " + ",".join(missing) + "\n")
+                    (worktree / "verify.txt").write_text("verified\n")
+                    complete_turn(thread_id, turn_id, "ready_for_review", "verified both handoffs", usage_total=70)
+                else:
+                    raise AssertionError(f"unexpected plan step: {title_line}")
+
+        elif scenario == "plan_stall":
+            if "You are a planning controller" in input_text:
+                plan = {
+                    "title": "Stalled parallel feature",
+                    "description": "",
+                    "steps": [
+                        {"title": "stall a", "description": "", "depends_on": []},
+                        {"title": "stall b", "description": "", "depends_on": []},
+                        {"title": "join", "description": "", "depends_on": [0, 1]},
+                    ],
+                }
+                complete_turn(thread_id, turn_id, "ready_for_review", json.dumps(plan), usage_total=50)
+            else:
+                title_line = next((line for line in input_text.splitlines() if line.startswith("Task ")), "")
+                if "join" in title_line:
+                    (control_dir / "join_started.marker").write_text("join\n")
+                name = "a" if "stall a" in title_line else "b" if "stall b" in title_line else "join"
+                (control_dir / f"pid-{name}.txt").write_text(str(os.getpid()))
+                while True:
+                    msg = read_msg()
+                    if msg is None:
+                        sys.exit(0)
+                    if msg["method"] == "turn/interrupt":
+                        reply({}, req_id=msg["id"])
+                        notify("turn/completed", {
+                            "threadId": thread_id,
+                            "turn": {"id": turn_id, "status": "interrupted", "items": [], "itemsView": "notLoaded", "error": None},
+                        })
+                        break
+
+        elif scenario == "plan_invalid":
+            if "You are a planning controller" in input_text:
+                complete_turn(thread_id, turn_id, "ready_for_review", "not a plan", usage_total=50)
+            else:
+                (pathlib.Path(cwd) / f"deliverable-{global_turn}.txt").write_text("fallback\n")
+                complete_turn(thread_id, turn_id, "ready_for_review", "single task fallback", usage_total=60)
 
         elif scenario == "fast_cycle":
             (pathlib.Path(cwd) / "cycle.txt").write_text(f"cycle {global_turn}\n")

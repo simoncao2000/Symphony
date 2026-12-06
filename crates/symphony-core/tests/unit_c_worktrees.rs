@@ -352,3 +352,82 @@ fn recreating_worktree_reuses_task_branch() {
         "symphony/recreate"
     );
 }
+
+#[test]
+fn dependency_merge_combines_disjoint_commits() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (repo, _base) = init_temp_repo(tmp.path());
+
+    git_cmd(&repo, &["checkout", "-q", "-b", "step-a"]);
+    fs::write(repo.join("a.txt"), "from a\n").expect("write a");
+    git_cmd(&repo, &["add", "a.txt"]);
+    git_cmd(&repo, &["commit", "-q", "-m", "step a"]);
+    let sha_a = git_cmd(&repo, &["rev-parse", "HEAD"]);
+
+    git_cmd(&repo, &["checkout", "-q", "main"]);
+    git_cmd(&repo, &["checkout", "-q", "-b", "step-b"]);
+    fs::write(repo.join("b.txt"), "from b\n").expect("write b");
+    git_cmd(&repo, &["add", "b.txt"]);
+    git_cmd(&repo, &["commit", "-q", "-m", "step b"]);
+    let sha_b = git_cmd(&repo, &["rev-parse", "HEAD"]);
+
+    let manager = WorktreeManager::new(&repo, tmp.path().join("worktrees")).expect("manager");
+    let merged = manager
+        .merge_commits(&[sha_a, sha_b], "Merge dependencies")
+        .expect("disjoint commits merge");
+    let files = git_cmd(&repo, &["ls-tree", "--name-only", &merged]);
+    assert!(files.lines().any(|f| f == "a.txt"), "files: {files}");
+    assert!(files.lines().any(|f| f == "b.txt"), "files: {files}");
+}
+
+#[test]
+fn dependency_merge_conflicts_fail_closed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (repo, _base) = init_temp_repo(tmp.path());
+
+    git_cmd(&repo, &["checkout", "-q", "-b", "left"]);
+    fs::write(repo.join("README.md"), "left\n").expect("write left");
+    git_cmd(&repo, &["add", "README.md"]);
+    git_cmd(&repo, &["commit", "-q", "-m", "left"]);
+    let left = git_cmd(&repo, &["rev-parse", "HEAD"]);
+
+    git_cmd(&repo, &["checkout", "-q", "main"]);
+    git_cmd(&repo, &["checkout", "-q", "-b", "right"]);
+    fs::write(repo.join("README.md"), "right\n").expect("write right");
+    git_cmd(&repo, &["add", "README.md"]);
+    git_cmd(&repo, &["commit", "-q", "-m", "right"]);
+    let right = git_cmd(&repo, &["rev-parse", "HEAD"]);
+
+    let manager = WorktreeManager::new(&repo, tmp.path().join("worktrees")).expect("manager");
+    let err = manager
+        .merge_commits(&[left, right], "Merge dependencies")
+        .expect_err("conflicting commits must fail closed");
+    assert!(
+        matches!(err, WorktreeError::DependencyMergeFailed { .. }),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn dependency_merge_rejects_non_object_ids_before_git() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (repo, base) = init_temp_repo(tmp.path());
+    let manager = WorktreeManager::new(&repo, tmp.path().join("worktrees")).expect("manager");
+    let upper = base.to_uppercase();
+    let short = base[..12].to_owned();
+    for bad in [
+        "main",
+        "HEAD~1",
+        "--output=/tmp/x",
+        upper.as_str(),
+        short.as_str(),
+    ] {
+        let err = manager
+            .merge_commits(&[base.clone(), bad.to_owned()], "Merge dependencies")
+            .expect_err("non-object id must be rejected");
+        assert!(
+            matches!(&err, WorktreeError::DependencyMergeFailed { detail } if detail.contains("not a full lowercase object id")),
+            "unexpected error for {bad}: {err}"
+        );
+    }
+}

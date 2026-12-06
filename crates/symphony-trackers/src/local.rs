@@ -56,6 +56,21 @@ pub struct PlanSplitOwnership {
     pub index: usize,
     pub count: usize,
     pub plan_digest: String,
+    /// Persisted at split creation; `true` only for DAG-planner steps without same-plan
+    /// dependencies. Linear `--plan` splits leave it `false`, so a later step whose
+    /// predecessor link is missing fails closed instead of using the workflow base.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub root: bool,
+}
+
+/// What a keyed `run "<idea>" --id <key>` already created: the single task `<key>`, or the
+/// plan-split tasks owned by base `<key>` in plan order. A replay uses it to skip re-planning.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum KeyedRunLookup {
+    Missing,
+    Single,
+    Plan { tasks: Vec<Task> },
 }
 
 /// Conflict discovered during keyed `run --plan` pre-flight validation before any subtask
@@ -456,6 +471,25 @@ impl LocalTracker {
             .map_err(flatten_err)
     }
 
+    /// Looks up what a keyed `run "<idea>" --id <key>` already created (see `KeyedRunLookup`).
+    pub async fn keyed_run_lookup(&self, key: &str) -> Result<KeyedRunLookup, TrackerError> {
+        let key = key.to_owned();
+        let tracker_id = self.tracker_id.clone();
+        self.db
+            .interact(move |conn| keyed_run_lookup_conn(conn, &tracker_id, &key))
+            .await
+            .map_err(flatten_err)
+    }
+
+    /// Synchronous variant of `keyed_run_lookup` for offline CLI runs.
+    pub fn keyed_run_lookup_blocking(&self, key: &str) -> Result<KeyedRunLookup, TrackerError> {
+        let key = key.to_owned();
+        let tracker_id = self.tracker_id.clone();
+        self.db
+            .interact_blocking(move |conn| keyed_run_lookup_conn(conn, &tracker_id, &key))
+            .map_err(flatten_err)
+    }
+
     /// Returns all task IDs belonging to the same 6G plan chain as `task_id`, ordered by chain
     /// index. Returns an empty vector if `task_id` is not part of a plan chain.
     pub async fn plan_chain_task_ids(&self, task_id: &TaskId) -> Result<Vec<TaskId>, TrackerError> {
@@ -815,14 +849,14 @@ impl Tracker for LocalTracker {
         })
     }
 
-    fn plan_predecessor<'a>(
+    fn plan_dependencies<'a>(
         &'a self,
         task_id: &'a TaskId,
-    ) -> BoxFuture<'a, Result<Option<TaskId>, TrackerError>> {
+    ) -> BoxFuture<'a, Result<Vec<TaskId>, TrackerError>> {
         let task_id_str = task_id.as_str().to_owned();
         let db = self.db.clone();
         Box::pin(async move {
-            db.interact(move |conn| -> Result<Option<TaskId>, InternalError> {
+            db.interact(move |conn| -> Result<Vec<TaskId>, InternalError> {
                 let raw_control: Option<Option<String>> = conn
                     .query_row(
                         "SELECT control_json FROM local_tasks WHERE id = ?1",
@@ -831,55 +865,47 @@ impl Tracker for LocalTracker {
                     )
                     .optional()?;
                 let Some(control_opt) = raw_control else {
-                    return Ok(None);
+                    return Ok(Vec::new());
                 };
-                let control = parse_control_json(control_opt.as_deref())
-                    .map_err(InternalError::Tracker)?;
+                let control =
+                    parse_control_json(control_opt.as_deref()).map_err(InternalError::Tracker)?;
                 let Some(owner) = control.plan_split else {
-                    return Ok(None);
+                    return Ok(Vec::new());
                 };
-                if owner.index <= 1 {
-                    return Ok(None);
-                }
-                let pred_index = owner.index - 1;
                 let mut stmt = conn.prepare(
-                    "SELECT id, control_json
-                     FROM local_tasks
-                     WHERE id != ?1
-                       AND json_extract(control_json, '$.plan_split.base_key') = ?2
-                       AND json_extract(control_json, '$.plan_split.index') = ?3",
+                    "SELECT t.id, t.control_json
+                     FROM local_task_dependencies d
+                     JOIN local_tasks t ON t.id = d.depends_on_id
+                     WHERE d.task_id = ?1",
                 )?;
-                let rows = stmt.query_map(
-                    params![task_id_str, owner.base_key, pred_index as i64],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
-                )?;
-                let mut matches = Vec::new();
+                let rows = stmt.query_map(params![task_id_str], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                })?;
+                let mut members = Vec::new();
                 for row in rows {
                     let (candidate_id, candidate_control_raw) = row?;
                     let candidate_control = parse_control_json(candidate_control_raw.as_deref())
                         .map_err(InternalError::Tracker)?;
-                    if candidate_control.plan_split.as_ref().is_some_and(|p| {
-                        p.base_key == owner.base_key
-                            && p.index == pred_index
+                    // Ownership must match exactly: a task from another plan, or an edited
+                    // replay of this one, never supplies a base commit.
+                    let Some(index) = candidate_control.plan_split.as_ref().and_then(|p| {
+                        (p.base_key == owner.base_key
                             && p.count == owner.count
                             && p.plan_digest == owner.plan_digest
-                    }) {
-                        let id = TaskId::new(candidate_id).ok_or_else(|| {
-                            InternalError::Tracker(TrackerError::Db(
-                                "empty plan predecessor task id".to_owned(),
-                            ))
-                        })?;
-                        matches.push(id);
-                    }
+                            && p.index < owner.index)
+                            .then_some(p.index)
+                    }) else {
+                        continue;
+                    };
+                    let id = TaskId::new(candidate_id).ok_or_else(|| {
+                        InternalError::Tracker(TrackerError::Db(
+                            "empty plan dependency task id".to_owned(),
+                        ))
+                    })?;
+                    members.push((index, id));
                 }
-                match matches.as_slice() {
-                    [] => Ok(None),
-                    [id] => Ok(Some(id.clone())),
-                    _ => Err(InternalError::Tracker(TrackerError::Db(format!(
-                        "ambiguous plan predecessor for `{task_id_str}` (base_key `{}`, index {pred_index})",
-                        owner.base_key
-                    )))),
-                }
+                members.sort_by_key(|(index, _)| *index);
+                Ok(members.into_iter().map(|(_, id)| id).collect())
             })
             .await
             .map_err(flatten_err)
@@ -1195,6 +1221,7 @@ fn validate_plan_split_ownership(
         index: owner.index,
         count: owner.count,
         plan_digest,
+        root: owner.root,
     })
 }
 
@@ -1206,6 +1233,51 @@ fn parse_derived_split_index(base_key: &str, key: &str) -> Option<usize> {
     } else {
         None
     }
+}
+
+fn keyed_run_lookup_conn(
+    conn: &Connection,
+    tracker_id: &TrackerId,
+    key: &str,
+) -> Result<KeyedRunLookup, InternalError> {
+    let key = validate_idempotency_key(key)?;
+    let exact: Option<String> = conn
+        .query_row(
+            "SELECT id FROM local_tasks WHERE idempotency_key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if exact.is_some() {
+        return Ok(KeyedRunLookup::Single);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id, control_json
+         FROM local_tasks
+         WHERE json_extract(control_json, '$.plan_split.base_key') = ?1",
+    )?;
+    let rows = stmt.query_map(params![key], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+    })?;
+    let mut members = Vec::new();
+    for row in rows {
+        let (id, control_raw) = row?;
+        let control = parse_control_json(control_raw.as_deref()).map_err(InternalError::Tracker)?;
+        if let Some(owner) = control.plan_split.filter(|p| p.base_key == key) {
+            members.push((owner.index, id));
+        }
+    }
+    if members.is_empty() {
+        return Ok(KeyedRunLookup::Missing);
+    }
+    members.sort();
+    let mut tasks = Vec::with_capacity(members.len());
+    for (_, id) in members {
+        let task = load_task_by_id(conn, tracker_id, &id)?
+            .ok_or_else(|| TrackerError::Db(format!("plan task `{id}` vanished during lookup")))?;
+        tasks.push(task);
+    }
+    Ok(KeyedRunLookup::Plan { tasks })
 }
 
 fn plan_chain_task_ids_conn(
@@ -2502,6 +2574,7 @@ fn load_task_by_id(
         chain: control.plan_split.map(|p| symphony_core::ChainPosition {
             index: p.index,
             count: p.count,
+            root: p.root,
         }),
         dependencies,
         dispatchability,

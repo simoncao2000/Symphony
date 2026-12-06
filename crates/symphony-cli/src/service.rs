@@ -865,13 +865,13 @@ impl Tracker for ServiceTracker {
         }
     }
 
-    fn plan_predecessor<'a>(
+    fn plan_dependencies<'a>(
         &'a self,
         task_id: &'a TaskId,
-    ) -> BoxFuture<'a, std::result::Result<Option<TaskId>, TrackerError>> {
+    ) -> BoxFuture<'a, std::result::Result<Vec<TaskId>, TrackerError>> {
         match self {
-            Self::Local(t) => t.plan_predecessor(task_id),
-            Self::Jira(t) => t.plan_predecessor(task_id),
+            Self::Local(t) => t.plan_dependencies(task_id),
+            Self::Jira(t) => t.plan_dependencies(task_id),
         }
     }
 
@@ -1421,7 +1421,7 @@ fn write_security_snapshot(
 
 /// Codex login copied into the private Codex home: `SYMPHONY_CODEX_AUTH_FILE` when set,
 /// else `${CODEX_HOME:-$HOME/.codex}/auth.json` when that file exists.
-fn codex_auth_file(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+pub(crate) fn codex_auth_file(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
     let set = |key: &str| var(key).filter(|v| !v.is_empty()).map(PathBuf::from);
     if let Some(explicit) = set("SYMPHONY_CODEX_AUTH_FILE") {
         return Some(explicit);
@@ -1890,6 +1890,16 @@ async fn dispatch_ipc(
                     IpcResponse::err("idempotency_conflict", false, conflict.message),
                     None,
                 ),
+                Err(err) => (tracker_err_to_ipc(err), None),
+            }
+        }
+        IpcRequest::KeyedRunLookup { key } => {
+            let local = match tracker.require_local("run") {
+                Ok(local) => local,
+                Err(resp) => return (resp, None),
+            };
+            match local.keyed_run_lookup(&key).await {
+                Ok(lookup) => (IpcResponse::ok(&lookup), None),
                 Err(err) => (tracker_err_to_ipc(err), None),
             }
         }

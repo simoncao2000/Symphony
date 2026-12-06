@@ -89,14 +89,38 @@ impl PromptTemplate {
 
     /// Renders the template with domain `issue` and `attempt` (`First` -> `null`, `Retry(n)` -> `n`).
     pub fn render(&self, issue: &Issue, attempt: Attempt) -> Result<String, PromptError> {
-        let globals = build_liquid_globals(issue, attempt);
+        self.render_with_dependencies(issue, attempt, &[])
+    }
+
+    /// Renders the template with the direct-dependency handoff summaries exposed as
+    /// `dependencies` (each item has `id`, `identifier`, `title`, and `handoff`).
+    pub fn render_with_dependencies(
+        &self,
+        issue: &Issue,
+        attempt: Attempt,
+        dependencies: &[PromptDependency],
+    ) -> Result<String, PromptError> {
+        let globals = build_liquid_globals(issue, attempt, dependencies);
         self.compiled
             .render(&globals)
             .map_err(|err| PromptError::LiquidRender(err.to_string()))
     }
 }
 
-fn build_liquid_globals(issue: &Issue, attempt: Attempt) -> Object {
+/// One direct dependency exposed to the prompt template as an item of `dependencies`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PromptDependency {
+    pub id: String,
+    pub identifier: String,
+    pub title: String,
+    pub handoff: Option<String>,
+}
+
+fn build_liquid_globals(
+    issue: &Issue,
+    attempt: Attempt,
+    dependencies: &[PromptDependency],
+) -> Object {
     let mut issue_obj = Object::new();
     issue_obj.insert("id".into(), Value::scalar(issue.id.clone()));
     issue_obj.insert("identifier".into(), Value::scalar(issue.identifier.clone()));
@@ -177,6 +201,31 @@ fn build_liquid_globals(issue: &Issue, attempt: Attempt) -> Object {
             Attempt::Retry(n) => Value::scalar(i64::from(n.get())),
         },
     );
+    globals.insert(
+        "dependencies".into(),
+        Value::Array(
+            dependencies
+                .iter()
+                .map(|dependency| {
+                    let mut item = Object::new();
+                    item.insert("id".into(), Value::scalar(dependency.id.clone()));
+                    item.insert(
+                        "identifier".into(),
+                        Value::scalar(dependency.identifier.clone()),
+                    );
+                    item.insert("title".into(), Value::scalar(dependency.title.clone()));
+                    item.insert(
+                        "handoff".into(),
+                        match &dependency.handoff {
+                            Some(handoff) => Value::scalar(handoff.clone()),
+                            None => Value::Nil,
+                        },
+                    );
+                    Value::Object(item)
+                })
+                .collect::<Vec<_>>(),
+        ),
+    );
     globals
 }
 
@@ -188,6 +237,8 @@ enum VarType {
     StringList,
     OptionalNumber,
     Forloop,
+    Dependency,
+    DependencyList,
     Scalar,
 }
 
@@ -211,6 +262,7 @@ fn validate_template_strict(source: &str) -> Result<(), PromptError> {
     let mut scopes: Vec<HashMap<String, VarType>> = vec![HashMap::from([
         ("issue".to_owned(), VarType::Issue),
         ("attempt".to_owned(), VarType::OptionalNumber),
+        ("dependencies".to_owned(), VarType::DependencyList),
     ])];
     let mut blocks: Vec<BlockKind> = Vec::new();
     let mut in_comment = false;
@@ -444,6 +496,7 @@ fn validate_for_tag(
     let collection_type = validate_value_or_literal(collection_expr, scopes)?;
     let elem_type = match collection_type {
         VarType::BlockerList => VarType::Blocker,
+        VarType::DependencyList => VarType::Dependency,
         VarType::StringList => VarType::Scalar,
         _ => VarType::Scalar,
     };
@@ -710,6 +763,15 @@ fn resolve_field(parent: VarType, field: &str) -> Option<VarType> {
         },
         VarType::StringList => match field {
             "size" | "first" | "last" => Some(VarType::Scalar),
+            _ => None,
+        },
+        VarType::Dependency => match field {
+            "id" | "identifier" | "title" | "handoff" => Some(VarType::Scalar),
+            _ => None,
+        },
+        VarType::DependencyList => match field {
+            "size" => Some(VarType::Scalar),
+            "first" | "last" => Some(VarType::Dependency),
             _ => None,
         },
         VarType::Forloop => match field {

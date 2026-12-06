@@ -58,7 +58,7 @@ pub use policy::{
     ProviderLimitWindow, QuotaGroupId, REQUIRED_PROFILE_NAME, ReasoningEffort, SecurityControl,
     TaskCategory, authorize_discovery, authorize_provider_discovery,
 };
-pub use prompt::{MAX_PROMPT_TEMPLATE_BYTES, PromptError, PromptTemplate};
+pub use prompt::{MAX_PROMPT_TEMPLATE_BYTES, PromptDependency, PromptError, PromptTemplate};
 pub use redaction::{redact_and_bound, redact_secrets};
 pub use reload::{
     FailClosedReloadAuthorizer, PermissionChange, ReloadAuthorizer, ReloadOutcome,

@@ -18,16 +18,14 @@ polling:
   interval_seconds: 30
 
 agent:
-  max_concurrent_agents: 1
-  max_concurrent_agents_by_state:
-    Open: 1
-  max_turns: 20
-  max_task_turns: 20
+  # max_concurrent_agents: omitted means one worker per 4 CPUs, at most 2.
+  max_turns: 100
+  max_task_turns: 100
   max_failure_retries: 3
   retry_base_backoff_seconds: 10
   retry_max_backoff_seconds: 300
-  inactivity_timeout_seconds: 300
-  task_timeout_seconds: 3600
+  inactivity_timeout_seconds: 900
+  task_timeout_seconds: 14400
 
 providers:
 __PROVIDERS__
@@ -54,6 +52,11 @@ Labels:
 {% if issue.blockers.size > 0 %}
 Dependencies:
 {% for blocker in issue.blockers %}- {{ blocker.identifier }} ({{ blocker.id }}): {{ blocker.state }}{% if blocker.title %} — {{ blocker.title }}{% endif %}
+{% endfor %}{% endif %}
+{% if dependencies.size > 0 %}
+Completed dependency handoffs:
+{% for dependency in dependencies %}- {{ dependency.identifier }} ({{ dependency.id }}): {{ dependency.title }}{% if dependency.handoff %}
+  Handoff: {{ dependency.handoff }}{% endif %}
 {% endfor %}{% endif %}
 {% if attempt %}
 This is retry attempt #{{ attempt }}. Review prior changes in the worktree and resolve any remaining failure before requesting verification.

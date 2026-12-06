@@ -25,6 +25,9 @@ pub enum WorktreeError {
     #[error("failed to resolve base_ref `{base_ref}`: {detail}")]
     BaseRefResolutionFailed { base_ref: String, detail: String },
 
+    #[error("failed to merge dependency commits into a plan base: {detail}")]
+    DependencyMergeFailed { detail: String },
+
     #[error("invalid workspace root `{path}`: {reason}")]
     InvalidRoot { path: PathBuf, reason: String },
 
@@ -833,6 +836,72 @@ impl WorktreeManager {
         })
     }
 
+    /// Builds a fresh commit whose tree is the merge of every supplied commit, using
+    /// `git merge-tree --write-tree` (no working tree or index changes) followed by
+    /// `git commit-tree`. A single commit is returned unchanged. Conflicting dependency
+    /// work fails closed instead of choosing one side.
+    pub fn merge_commits(
+        &self,
+        commits: &[String],
+        message: &str,
+    ) -> Result<String, WorktreeError> {
+        // Only full object ids reach git: no revision syntax, ranges, or option-like values.
+        if let Some(bad) = commits.iter().find(|c| !is_full_object_id(c)) {
+            return Err(WorktreeError::DependencyMergeFailed {
+                detail: format!("dependency commit `{bad}` is not a full lowercase object id"),
+            });
+        }
+        let mut iter = commits.iter();
+        let Some(first) = iter.next() else {
+            return Err(WorktreeError::DependencyMergeFailed {
+                detail: "no dependency commits supplied".to_owned(),
+            });
+        };
+        let mut current = first.clone();
+        let git_dir_arg = format!("--git-dir={}", self.git_common_dir.display());
+        for next in iter {
+            let merged_tree = run_git_capture(
+                &self.git_bin,
+                &[&git_dir_arg, "merge-tree", "--write-tree", &current, next],
+                None,
+            )
+            .map_err(|err| WorktreeError::DependencyMergeFailed {
+                detail: format!("merge-tree failed: {err}"),
+            })?;
+            let tree = merged_tree.lines().next().unwrap_or("").trim().to_owned();
+            if tree.is_empty() {
+                return Err(WorktreeError::DependencyMergeFailed {
+                    detail: "merge-tree returned no tree".to_owned(),
+                });
+            }
+            current = run_git_capture(
+                &self.git_bin,
+                &[
+                    &git_dir_arg,
+                    "-c",
+                    "user.name=Symphony",
+                    "-c",
+                    "user.email=symphony@localhost",
+                    "commit-tree",
+                    &tree,
+                    "-p",
+                    &current,
+                    "-p",
+                    next,
+                    "-m",
+                    message,
+                ],
+                None,
+            )
+            .map_err(|err| WorktreeError::DependencyMergeFailed {
+                detail: format!("commit-tree failed: {err}"),
+            })?
+            .trim()
+            .to_owned();
+        }
+        Ok(current)
+    }
+
     /// Revalidates every ownership invariant and removes a positively owned
     /// worktree via `git worktree remove --force`. Refuses to touch symlinks, unowned
     /// paths, or mismatched Git admin pointers.
@@ -1218,4 +1287,12 @@ fn is_full_commit_sha(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// A full SHA-1 (40) or SHA-256 (64) object id in lowercase hex.
+fn is_full_object_id(value: &str) -> bool {
+    matches!(value.len(), 40 | 64)
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }

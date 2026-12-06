@@ -9,12 +9,12 @@ use chrono::Utc;
 use symphony_core::{
     AdapterBuildContext, AgentError, BoxFuture, ConsequentialAction, DEFAULT_TEARDOWN_GRACE_MS,
     ExecutionMode, FinalResultStatus, HookExecutionOutcome, HookExecutionRequest, HookKind, Issue,
-    IssueBlocker, Journal, JournalError, LearnStage, ProfileName, ProgressEvent, RunContext,
-    Session, SessionEvent, SupervisorEvent, SupervisorLaunchSpec, SupervisorProcess, Task,
-    TeardownReceipt, TeardownReceiptDocument, Tracker, TurnInput, TurnOutcome, VerificationCommand,
-    WorkerCommand, WorkerEvent, WorkerEventEnvelope, WorkerLaunch, WorkerSpawner, Workflow,
-    WorktreeExecutionLock, WorktreeManager, WorktreeRecord, lock_path_for_task,
-    receipt_path_for_generation, run_supervised_hook, trusted_minimal_env,
+    IssueBlocker, Journal, JournalError, LearnStage, ProfileName, ProgressEvent, PromptDependency,
+    RunContext, Session, SessionEvent, SupervisorEvent, SupervisorLaunchSpec, SupervisorProcess,
+    Task, TeardownReceipt, TeardownReceiptDocument, Tracker, TurnInput, TurnOutcome,
+    VerificationCommand, WorkerCommand, WorkerEvent, WorkerEventEnvelope, WorkerLaunch,
+    WorkerSpawner, Workflow, WorktreeExecutionLock, WorktreeManager, WorktreeRecord,
+    lock_path_for_task, receipt_path_for_generation, run_supervised_hook, trusted_minimal_env,
     write_teardown_receipt_durable,
 };
 use tokio::sync::mpsc;
@@ -200,13 +200,26 @@ impl AutonomousWorker {
 
         let mut base_ref = workflow.config.workspace.base_ref.clone();
         if existing_record.is_none() && launch.task.chain.is_some_and(|chain| chain.index > 1) {
-            match self.accepted_predecessor_base(&launch).await {
-                Ok(base) => base_ref = base,
+            match self.accepted_plan_base(&launch, &manager).await {
+                Ok((base, kind)) => {
+                    if let Some(base) = base {
+                        base_ref = base;
+                    }
+                    self.logger.write_event(
+                        Some(task_id.as_str()),
+                        Some(generation),
+                        None,
+                        None,
+                        "info",
+                        "plan_base_selected",
+                        &format!("plan step base: {kind}"),
+                    );
+                }
                 Err(err) => {
                     self.emit_blocked(
                         &event_tx,
                         &launch,
-                        format!("plan predecessor: {err:#}"),
+                        format!("plan dependency: {err:#}"),
                         false,
                     )
                     .await;
@@ -733,37 +746,39 @@ impl AutonomousWorker {
 
         // Render initial prompt strictly via Liquid (never log the rendered prompt!).
         let issue = issue_from_task(&launch.task);
-        let initial_prompt = match workflow.render_prompt(&issue, launch.attempt) {
-            Ok(p) => p,
-            Err(err) => {
-                if !self
-                    .close_provider_session(session, &event_tx, &launch)
-                    .await
-                {
+        let dependencies = self.dependency_prompt_items(&launch).await;
+        let initial_prompt =
+            match workflow.render_prompt_with_dependencies(&issue, launch.attempt, &dependencies) {
+                Ok(p) => p,
+                Err(err) => {
+                    if !self
+                        .close_provider_session(session, &event_tx, &launch)
+                        .await
+                    {
+                        return;
+                    }
+                    let receipt = publish_agent_receipt(
+                        &receipt_path,
+                        &task_id,
+                        generation,
+                        &record.worktree_path,
+                        "prompt render failed",
+                    );
+                    drop(agent_lock);
+                    self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
+                        .await;
+                    self.emit_failed(
+                        &event_tx,
+                        &launch,
+                        AgentError::Permanent {
+                            message: format!("prompt render failed: {err}"),
+                        },
+                        receipt,
+                    )
+                    .await;
                     return;
                 }
-                let receipt = publish_agent_receipt(
-                    &receipt_path,
-                    &task_id,
-                    generation,
-                    &record.worktree_path,
-                    "prompt render failed",
-                );
-                drop(agent_lock);
-                self.run_after_run_best_effort(&workflow, &manager, &record, &launch)
-                    .await;
-                self.emit_failed(
-                    &event_tx,
-                    &launch,
-                    AgentError::Permanent {
-                        message: format!("prompt render failed: {err}"),
-                    },
-                    receipt,
-                )
-                .await;
-                return;
-            }
-        };
+            };
 
         let mut mode_guidance = build_mode_guidance(
             current_mode,
@@ -2248,60 +2263,109 @@ impl AutonomousWorker {
         }
     }
 
-    async fn accepted_predecessor_base(
+    /// Loads the accepted checkpoint evidence of every same-plan dependency, in plan order.
+    /// Each must be Done with a passing, clean, current-generation checkpoint.
+    async fn accepted_plan_dependencies(&self, launch: &WorkerLaunch) -> Result<Vec<ReviewRecord>> {
+        let dep_ids = self
+            .tracker
+            .plan_dependencies(&launch.task_id)
+            .await
+            .context("failed to resolve plan_split dependencies")?;
+        let mut accepted = Vec::with_capacity(dep_ids.len());
+        for dep_id in dep_ids {
+            anyhow::ensure!(
+                launch.task.dependencies.iter().any(|dep| dep.id == dep_id),
+                "plan_split dependency `{dep_id}` is not listed in task dependencies"
+            );
+            let rec = self
+                .journal
+                .get_task(&launch.tracker_id, &dep_id)
+                .await?
+                .with_context(|| format!("missing journal record for dependency `{dep_id}`"))?;
+            let evidence = ReviewRecord::load(
+                rec.evidence_path
+                    .as_deref()
+                    .with_context(|| format!("missing verification evidence for `{dep_id}`"))?,
+            )?;
+            anyhow::ensure!(
+                rec.state == symphony_core::JournalState::Done
+                    && evidence.passed
+                    && evidence.task_id == dep_id.as_str()
+                    && evidence.generation == rec.current_generation
+                    && Some(evidence.worktree_content_digest.as_str())
+                        == rec.verified_content_digest.as_deref()
+                    && evidence.change_inventory.is_empty(),
+                "dependency `{dep_id}` lacks an accepted clean checkpoint"
+            );
+            accepted.push(evidence);
+        }
+        // Fail closed: only a step the DAG planner marked as a root may start from the
+        // workflow base. A linear step whose predecessor link is missing must not.
+        if let Some(chain) = launch.task.chain
+            && chain.index > 1
+            && !chain.root
+        {
+            anyhow::ensure!(
+                !accepted.is_empty(),
+                "plan_split step {}/{} has no same-plan dependency and is not a plan root",
+                chain.index,
+                chain.count
+            );
+        }
+        Ok(accepted)
+    }
+
+    /// Base commit for a plan step. No same-plan dependency (DAG root only): the workflow base. One: its
+    /// accepted checkpoint SHA. Several: a controller-built merge of their checkpoints that
+    /// fails closed on conflict. Accepted SHAs are pinned even if a branch later moves.
+    async fn accepted_plan_base(
         &self,
         launch: &WorkerLaunch,
-    ) -> Result<symphony_core::BaseRef> {
-        let chain = launch
-            .task
-            .chain
-            .filter(|c| c.index > 1)
-            .context("task is not a chained plan successor")?;
-        let pred_id = self
-            .tracker
-            .plan_predecessor(&launch.task_id)
-            .await
-            .context("failed to resolve plan_split predecessor")?
-            .with_context(|| {
-                format!(
-                    "no matching plan_split predecessor (index {}) for step {}/{}",
-                    chain.index - 1,
-                    chain.index,
-                    chain.count
-                )
-            })?;
-        anyhow::ensure!(
-            launch.task.dependencies.iter().any(|dep| dep.id == pred_id),
-            "plan_split predecessor `{pred_id}` (index {}) is not listed in task dependencies",
-            chain.index - 1
-        );
-        let rec = self
-            .journal
-            .get_task(&launch.tracker_id, &pred_id)
-            .await?
-            .context("missing predecessor journal record")?;
-        let evidence = ReviewRecord::load(
-            rec.evidence_path
-                .as_deref()
-                .context("missing verification evidence")?,
-        )?;
-        anyhow::ensure!(
-            rec.state == symphony_core::JournalState::Done
-                && evidence.passed
-                && evidence.task_id == pred_id.as_str()
-                && evidence.generation == rec.current_generation
-                && Some(evidence.worktree_content_digest.as_str())
-                    == rec.verified_content_digest.as_deref()
-                && evidence.change_inventory.is_empty(),
-            "predecessor lacks an accepted clean checkpoint"
-        );
-        // Pin the accepted SHA, even if someone later advances the predecessor branch.
-        let base = symphony_core::BaseRef::parse(&evidence.head_commit)?;
+        manager: &WorktreeManager,
+    ) -> Result<(Option<symphony_core::BaseRef>, &'static str)> {
+        let accepted = self.accepted_plan_dependencies(launch).await?;
+        let heads: Vec<String> = accepted.into_iter().map(|e| e.head_commit).collect();
+        let (sha, kind) = match heads.as_slice() {
+            [] => return Ok((None, "workflow_base")),
+            [single] => (single.clone(), "dependency_checkpoint"),
+            _ => (
+                manager.merge_commits(
+                    &heads,
+                    &format!("Merge plan dependencies for {}", launch.task_id),
+                )?,
+                "merged_dependencies",
+            ),
+        };
+        let base = symphony_core::BaseRef::parse(&sha)?;
         anyhow::ensure!(
             matches!(base, symphony_core::BaseRef::CommitSha(_)),
             "invalid checkpoint commit"
         );
-        Ok(base)
+        Ok((Some(base), kind))
+    }
+
+    /// Direct dependencies with their durable handoff summaries for the prompt. Missing or
+    /// unreadable evidence yields no handoff instead of failing the attempt.
+    async fn dependency_prompt_items(&self, launch: &WorkerLaunch) -> Vec<PromptDependency> {
+        let mut items = Vec::with_capacity(launch.task.dependencies.len());
+        for dep in &launch.task.dependencies {
+            let handoff = match self.journal.get_task(&launch.tracker_id, &dep.id).await {
+                Ok(Some(rec)) => rec
+                    .evidence_path
+                    .as_deref()
+                    .and_then(|path| ReviewRecord::load(path).ok())
+                    .filter(|evidence| evidence.passed)
+                    .and_then(|evidence| evidence.handoff()),
+                _ => None,
+            };
+            items.push(PromptDependency {
+                id: dep.id.as_str().to_owned(),
+                identifier: dep.identifier.clone(),
+                title: dep.title.clone().unwrap_or_default(),
+                handoff,
+            });
+        }
+        items
     }
 
     async fn run_after_run_best_effort(
@@ -2958,7 +3022,7 @@ mod tests {
     use super::*;
     use crate::evidence::REVIEW_RECORD_SCHEMA_VERSION;
     use symphony_core::{
-        AccountClass, Attempt, BaseRef, ClaimRequest, JournalState, ModelId, ProjectDb, ProviderId,
+        AccountClass, Attempt, ClaimRequest, JournalState, ModelId, ProjectDb, ProviderId,
         ResolvedRoute, RouteMatchRule, TaskId, TaskOwner,
     };
     use symphony_trackers::{CreateTaskInput, LocalTracker, PlanSplitOwnership};
@@ -3099,7 +3163,7 @@ Task {{ issue.identifier }}: {{ issue.title }}
     }
 
     #[tokio::test]
-    async fn accepted_predecessor_base_matches_plan_split_ownership_only() {
+    async fn accepted_plan_dependencies_match_plan_split_ownership_only() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let db = ProjectDb::open_in_memory_inline().expect("db");
         let tracker = Arc::new(LocalTracker::new(db.clone()).expect("tracker"));
@@ -3175,6 +3239,7 @@ Task {{ issue.identifier }}: {{ issue.title }}
                     index: 1,
                     count: 2,
                     plan_digest: "digest-other".to_owned(),
+                    root: false,
                 }),
             )
             .await
@@ -3190,7 +3255,7 @@ Task {{ issue.identifier }}: {{ issue.title }}
         )
         .await;
 
-        // 1. Single dependency from a DIFFERENT plan must be refused.
+        // 1. Linear step 2 whose only dependency is from a DIFFERENT plan must be refused.
         let wrong_base_step_2 = tracker
             .add_task_with_split_options(
                 CreateTaskInput {
@@ -3212,21 +3277,94 @@ Task {{ issue.identifier }}: {{ issue.title }}
                     index: 2,
                     count: 2,
                     plan_digest: "digest-wrong-base".to_owned(),
+                    root: false,
                 }),
             )
             .await
             .unwrap()
             .task;
         let err = worker
-            .accepted_predecessor_base(&make_launch(wrong_base_step_2, &wf))
+            .accepted_plan_dependencies(&make_launch(wrong_base_step_2, &wf))
             .await
             .expect_err("must refuse dependency from a different plan base_key");
         assert!(
-            err.to_string().contains("plan_split predecessor"),
+            err.to_string().contains("not a plan root"),
             "unexpected error: {err:#}"
         );
 
-        // 2. Single dependency with no plan_split ownership (standalone) must be refused.
+        // 1b. A DAG root step with the same foreign dependency starts from the workflow base:
+        // the foreign task gates eligibility only.
+        let dag_root_step_2 = tracker
+            .add_task_with_split_options(
+                CreateTaskInput {
+                    idempotency_key: Some("plan-dag-root-2".to_owned()),
+                    title: "DAG root step 2".to_owned(),
+                    description: None,
+                    priority: None,
+                    labels: Vec::new(),
+                    dependencies: vec![other_plan_1.id.as_str().to_owned()],
+                    provider: None,
+                    category: None,
+                    created_at: None,
+                },
+                false,
+                false,
+                Default::default(),
+                Some(PlanSplitOwnership {
+                    base_key: "plan-dag-root".to_owned(),
+                    index: 2,
+                    count: 3,
+                    plan_digest: "digest-dag-root".to_owned(),
+                    root: true,
+                }),
+            )
+            .await
+            .unwrap()
+            .task;
+        let launch = make_launch(dag_root_step_2, &wf);
+        assert!(
+            worker
+                .accepted_plan_dependencies(&launch)
+                .await
+                .expect("DAG root step needs no same-plan dependency")
+                .is_empty(),
+            "foreign plan SHA must not become a base"
+        );
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ]);
+        let manager = WorktreeManager::new(&repo, tmp.path().join("wt")).expect("manager");
+        let (base, kind) = worker
+            .accepted_plan_base(&launch, &manager)
+            .await
+            .expect("root base");
+        assert!(base.is_none());
+        assert_eq!(kind, "workflow_base");
+
+        // 2. Linear step 2 whose only dependency is standalone (no plan_split) must be refused.
         let standalone_dep_step_2 = tracker
             .add_task_with_split_options(
                 CreateTaskInput {
@@ -3248,21 +3386,22 @@ Task {{ issue.identifier }}: {{ issue.title }}
                     index: 2,
                     count: 2,
                     plan_digest: "digest-b".to_owned(),
+                    root: false,
                 }),
             )
             .await
             .unwrap()
             .task;
         let err = worker
-            .accepted_predecessor_base(&make_launch(standalone_dep_step_2, &wf))
+            .accepted_plan_dependencies(&make_launch(standalone_dep_step_2, &wf))
             .await
-            .expect_err("must refuse standalone dependency lacking matching plan_split ownership");
+            .expect_err("must refuse standalone dependency lacking plan_split ownership");
         assert!(
-            err.to_string().contains("plan_split predecessor"),
+            err.to_string().contains("not a plan root"),
             "unexpected error: {err:#}"
         );
 
-        // 3. Same base_key, WRONG index (step 3 depending on step 1 instead of step 2) must be refused.
+        // 3. A DAG step may depend on any earlier step of the same plan, not only index - 1.
         let plan_a_1 = tracker
             .add_task_with_split_options(
                 CreateTaskInput {
@@ -3284,6 +3423,7 @@ Task {{ issue.identifier }}: {{ issue.title }}
                     index: 1,
                     count: 3,
                     plan_digest: "digest-a".to_owned(),
+                    root: false,
                 }),
             )
             .await
@@ -3319,21 +3459,25 @@ Task {{ issue.identifier }}: {{ issue.title }}
                     index: 3,
                     count: 3,
                     plan_digest: "digest-a".to_owned(),
+                    root: false,
                 }),
             )
             .await
             .unwrap()
             .task;
-        let err = worker
-            .accepted_predecessor_base(&make_launch(plan_a_3, &wf))
+        let accepted = worker
+            .accepted_plan_dependencies(&make_launch(plan_a_3, &wf))
             .await
-            .expect_err("must refuse step 1 when step 3 requires index 2");
-        assert!(
-            err.to_string().contains("plan_split predecessor"),
-            "unexpected error: {err:#}"
+            .expect("earlier same-plan dependency is accepted");
+        assert_eq!(
+            accepted
+                .iter()
+                .map(|e| e.head_commit.as_str())
+                .collect::<Vec<_>>(),
+            vec![sha_plan_a_1.as_str()]
         );
 
-        // 4. Matching plan_split predecessor (same base_key, index - 1) succeeds even alongside an extra dependency.
+        // 4. Matching same-plan dependency succeeds alongside an extra standalone dependency.
         let plan_c_1 = tracker
             .add_task_with_split_options(
                 CreateTaskInput {
@@ -3355,6 +3499,7 @@ Task {{ issue.identifier }}: {{ issue.title }}
                     index: 1,
                     count: 2,
                     plan_digest: "digest-c".to_owned(),
+                    root: false,
                 }),
             )
             .await
@@ -3393,18 +3538,25 @@ Task {{ issue.identifier }}: {{ issue.title }}
                     index: 2,
                     count: 2,
                     plan_digest: "digest-c".to_owned(),
+                    root: false,
                 }),
             )
             .await
             .unwrap()
             .task;
-        let base = worker
-            .accepted_predecessor_base(&make_launch(plan_c_2, &wf))
+        let accepted = worker
+            .accepted_plan_dependencies(&make_launch(plan_c_2, &wf))
             .await
-            .expect("matching plan_split predecessor must succeed");
-        assert_eq!(base, BaseRef::CommitSha(sha_plan_c_1));
+            .expect("matching same-plan dependency must succeed");
+        assert_eq!(
+            accepted
+                .iter()
+                .map(|e| e.head_commit.as_str())
+                .collect::<Vec<_>>(),
+            vec![sha_plan_c_1.as_str()]
+        );
 
-        // 5. Matching plan_split predecessor exists in tracker, but task does not depend on it -> refuse.
+        // 5. Linear step 2 that does not depend on its plan predecessor must be refused.
         let plan_d_1 = tracker
             .add_task_with_split_options(
                 CreateTaskInput {
@@ -3426,6 +3578,7 @@ Task {{ issue.identifier }}: {{ issue.title }}
                     index: 1,
                     count: 2,
                     plan_digest: "digest-d".to_owned(),
+                    root: false,
                 }),
             )
             .await
@@ -3461,17 +3614,83 @@ Task {{ issue.identifier }}: {{ issue.title }}
                     index: 2,
                     count: 2,
                     plan_digest: "digest-d".to_owned(),
+                    root: false,
                 }),
             )
             .await
             .unwrap()
             .task;
         let err = worker
-            .accepted_predecessor_base(&make_launch(plan_d_2, &wf))
+            .accepted_plan_dependencies(&make_launch(plan_d_2, &wf))
             .await
-            .expect_err("must refuse when task dependencies omit its plan_split predecessor");
+            .expect_err("must refuse when a linear step omits its plan predecessor");
         assert!(
-            err.to_string().contains("not listed in task dependencies"),
+            err.to_string().contains("not a plan root"),
+            "unexpected error: {err:#}"
+        );
+
+        // 6. A same-plan dependency without an accepted checkpoint blocks before launch.
+        let plan_e_1 = tracker
+            .add_task_with_split_options(
+                CreateTaskInput {
+                    idempotency_key: Some("plan-e-1".to_owned()),
+                    title: "Plan E step 1".to_owned(),
+                    description: None,
+                    priority: None,
+                    labels: Vec::new(),
+                    dependencies: Vec::new(),
+                    provider: None,
+                    category: None,
+                    created_at: None,
+                },
+                false,
+                false,
+                Default::default(),
+                Some(PlanSplitOwnership {
+                    base_key: "plan-e".to_owned(),
+                    index: 1,
+                    count: 2,
+                    plan_digest: "digest-e".to_owned(),
+                    root: false,
+                }),
+            )
+            .await
+            .unwrap()
+            .task;
+        let plan_e_2 = tracker
+            .add_task_with_split_options(
+                CreateTaskInput {
+                    idempotency_key: Some("plan-e-2".to_owned()),
+                    title: "Plan E step 2".to_owned(),
+                    description: None,
+                    priority: None,
+                    labels: Vec::new(),
+                    dependencies: vec![plan_e_1.id.as_str().to_owned()],
+                    provider: None,
+                    category: None,
+                    created_at: None,
+                },
+                false,
+                false,
+                Default::default(),
+                Some(PlanSplitOwnership {
+                    base_key: "plan-e".to_owned(),
+                    index: 2,
+                    count: 2,
+                    plan_digest: "digest-e".to_owned(),
+                    root: false,
+                }),
+            )
+            .await
+            .unwrap()
+            .task;
+        let err = worker
+            .accepted_plan_dependencies(&make_launch(plan_e_2, &wf))
+            .await
+            .expect_err("unaccepted dependency must block");
+        assert!(
+            err.to_string().contains("missing journal record")
+                || err.to_string().contains("accepted clean checkpoint"),
             "unexpected error: {err:#}"
         );
     }

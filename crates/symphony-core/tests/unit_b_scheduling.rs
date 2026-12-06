@@ -1839,7 +1839,11 @@ async fn auto_accept_tracker_refusal_falls_back_to_human_review_instead_of_stran
         Dispatchability::Eligible,
         TrackerState::Open,
     );
-    task.chain = Some(ChainPosition { index: 1, count: 2 });
+    task.chain = Some(ChainPosition {
+        index: 1,
+        count: 2,
+        root: false,
+    });
     let task_id = task.id.clone();
 
     let hook = Arc::new(RefusingDoneHook {

@@ -6,6 +6,7 @@ mod evidence;
 mod init;
 mod ipc;
 mod logging;
+mod planner;
 mod project;
 mod service;
 mod tui;
@@ -33,8 +34,8 @@ use symphony_core::{
 };
 use symphony_trackers::{
     CreateTaskInput, CreateTaskOutcome, DRAFT_INELIGIBLE_REASON, EditTaskInput, JIRA_TRACKER_ID,
-    LOCAL_TRACKER_ID, LocalTracker, LocalTrackerHook, PlanSplitOwnership, TaskInteractionOptions,
-    validate_tracker_config,
+    KeyedRunLookup, LOCAL_TRACKER_ID, LocalTracker, LocalTrackerHook, PlanSplitOwnership,
+    TaskInteractionOptions, validate_tracker_config,
 };
 
 const MAX_DERIVED_TITLE_BYTES: usize = 120;
@@ -166,6 +167,14 @@ enum Command {
         /// Disable deterministic `## ` section splitting for `--plan` files and create a single task.
         #[arg(long)]
         no_split: bool,
+
+        /// Skip automatic planning and create one task from the idea.
+        #[arg(long, conflicts_with = "split")]
+        no_plan: bool,
+
+        /// Deprecated alias for automatic planning; forces a planning call for the idea.
+        #[arg(long, conflicts_with_all = ["no_plan", "no_split"])]
+        split: bool,
 
         /// Emit machine-readable JSON output.
         #[arg(long)]
@@ -709,9 +718,14 @@ async fn run_async_cli(cli: Cli) -> Result<()> {
             deps,
             review,
             no_split,
+            no_plan,
+            split,
             json,
         } => {
             let paths = ProjectPaths::resolve(cli.state_dir.clone())?;
+            if split {
+                eprintln!("warning: `--split` is deprecated; `run` now plans automatically");
+            }
             autostart_for_work(&paths, cli.state_dir.as_deref()).await;
             run_quick_task(
                 &paths,
@@ -727,6 +741,8 @@ async fn run_async_cli(cli: Cli) -> Result<()> {
                     deps,
                     review,
                     no_split,
+                    no_plan,
+                    force_plan: split,
                     json,
                 },
             )
@@ -964,6 +980,9 @@ struct QuickRunArgs {
     deps: Vec<String>,
     review: bool,
     no_split: bool,
+    no_plan: bool,
+    /// Plan even a short idea (the deprecated `--split` alias).
+    force_plan: bool,
     json: bool,
 }
 
@@ -1606,6 +1625,39 @@ fn print_split_run_result(view: &PlanRunView, json: bool) -> Result<()> {
 }
 
 async fn run_quick_task(paths: &ProjectPaths, args: QuickRunArgs) -> Result<()> {
+    if args.plan.is_none()
+        && !args.no_plan
+        && let Some(requirement) = args.requirement.as_deref()
+        && (args.force_plan || planner::should_plan(requirement))
+    {
+        // A keyed replay never re-plans: an earlier run (planned or fallback) owns the key.
+        let existing = match args.idempotency_key.as_deref() {
+            Some(raw) => lookup_keyed_run(paths, &normalize_split_idempotency_base(raw)?).await?,
+            None => (KeyedRunLookup::Missing, false),
+        };
+        match existing {
+            (KeyedRunLookup::Plan { tasks }, service_running) => {
+                return replay_run_plan(paths, &args, requirement, tasks, service_running).await;
+            }
+            // Replay or conflict through the single-task path below.
+            (KeyedRunLookup::Single, _) => {}
+            (KeyedRunLookup::Missing, _) => {
+                let workflow = Workflow::load(&paths.workflow_path)
+                    .context("failed to load WORKFLOW.md for planning")?
+                    .with_default_workspace_root(&paths.state_dir.join("worktrees"));
+                let repo_dir = paths
+                    .workflow_path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf();
+                let source = planner::AgentPlanSource { workflow, repo_dir };
+                if let Some(plan) = planner::plan_or_none(source.propose(requirement).await) {
+                    return submit_run_plan(paths, &args, requirement, plan).await;
+                }
+            }
+        }
+    }
+
     let (title, description) = match (args.requirement, args.plan) {
         (Some(req_text), None) => {
             let title = title_from_requirement(&req_text)?;
@@ -1646,6 +1698,7 @@ async fn run_quick_task(paths: &ProjectPaths, args: QuickRunArgs) -> Result<()> 
                                     index: idx + 1,
                                     count: total,
                                     plan_digest: plan_digest.clone(),
+                                    root: false,
                                 };
                                 (input, owner)
                             })
@@ -1676,6 +1729,7 @@ async fn run_quick_task(paths: &ProjectPaths, args: QuickRunArgs) -> Result<()> 
                             index: idx + 1,
                             count: total,
                             plan_digest: plan_digest.clone(),
+                            root: false,
                         });
                         let dependencies = match &prev_task_id {
                             None => args.deps.clone(),
@@ -1777,6 +1831,143 @@ async fn run_quick_task(paths: &ProjectPaths, args: QuickRunArgs) -> Result<()> 
     .await?;
 
     print_single_run_result(&view, args.json)
+}
+
+/// Creates one task per plan step in a single transaction, wiring `depends_on` indices to
+/// the derived idempotency keys of earlier steps. All steps share one plan ownership so the
+/// scheduler auto-accepts every non-final step and leaves exactly one `HumanReview`.
+async fn submit_run_plan(
+    paths: &ProjectPaths,
+    args: &QuickRunArgs,
+    requirement: &str,
+    plan: planner::Plan,
+) -> Result<()> {
+    let total = plan.steps.len();
+    let digest = planner::idea_digest(requirement);
+    let base_key = match args.idempotency_key.as_deref() {
+        Some(raw) => normalize_split_idempotency_base(raw)?,
+        None => format!("plan-{}", uuid::Uuid::new_v4()),
+    };
+    if args.idempotency_key.is_some() {
+        preflight_plan_split(paths, &base_key, total, &digest).await?;
+    }
+    let mut items = Vec::with_capacity(total);
+    for (index, step) in plan.steps.iter().enumerate() {
+        let mut dependencies = args.deps.clone();
+        for dep in &step.depends_on {
+            dependencies.push(format!("{base_key}-{}", dep + 1));
+        }
+        let description = if step.description.trim().is_empty() {
+            plan.description.clone()
+        } else if plan.description.trim().is_empty() {
+            step.description.clone()
+        } else {
+            format!("{}\n\n{}", plan.description, step.description)
+        };
+        items.push((
+            CreateTaskInput {
+                idempotency_key: Some(format!("{base_key}-{}", index + 1)),
+                title: step.title.clone(),
+                description: Some(description),
+                priority: args.priority,
+                labels: args.labels.clone(),
+                dependencies,
+                provider: args.provider.clone(),
+                category: args.category.clone(),
+                created_at: None,
+            },
+            PlanSplitOwnership {
+                base_key: base_key.clone(),
+                index: index + 1,
+                count: total,
+                plan_digest: digest.clone(),
+                // Only the DAG planner marks roots; linear plan steps after the first
+                // must find their predecessor or block.
+                root: step.depends_on.is_empty(),
+            },
+        ));
+    }
+    let views = submit_plan_split_add(paths, items, args.mode, args.review).await?;
+    let plan_view = PlanRunView {
+        service_running: views.first().is_some_and(|v| v.service_running),
+        split: true,
+        subtasks: views
+            .into_iter()
+            .enumerate()
+            .map(|(idx, view)| plan_subtask_view(idx + 1, view))
+            .collect(),
+    };
+    print_split_run_result(&plan_view, args.json)
+}
+
+/// Replays a keyed planned run from its existing tasks. The stored idea digest must match,
+/// so an edited idea under the same `--id` is an idempotency conflict, not a silent replay.
+async fn replay_run_plan(
+    paths: &ProjectPaths,
+    args: &QuickRunArgs,
+    requirement: &str,
+    tasks: Vec<symphony_core::Task>,
+    service_running: bool,
+) -> Result<()> {
+    let base_key = normalize_split_idempotency_base(
+        args.idempotency_key
+            .as_deref()
+            .context("planned-run replay requires --id")?,
+    )?;
+    let count = tasks
+        .first()
+        .and_then(|task| task.chain)
+        .map_or(tasks.len(), |chain| chain.count);
+    preflight_plan_split(paths, &base_key, count, &planner::idea_digest(requirement)).await?;
+    let plan_view = PlanRunView {
+        service_running,
+        split: true,
+        subtasks: tasks
+            .into_iter()
+            .enumerate()
+            .map(|(idx, task)| {
+                plan_subtask_view(
+                    idx + 1,
+                    TaskAddView {
+                        service_running,
+                        replayed: true,
+                        task,
+                    },
+                )
+            })
+            .collect(),
+    };
+    print_split_run_result(&plan_view, args.json)
+}
+
+/// Finds what a keyed `run "<idea>" --id KEY` already created, online or offline. The
+/// returned flag says whether the service answered.
+async fn lookup_keyed_run(paths: &ProjectPaths, key: &str) -> Result<(KeyedRunLookup, bool)> {
+    let req = IpcRequest::KeyedRunLookup {
+        key: key.to_owned(),
+    };
+    match send_request(&paths.socket_path, &req).await {
+        Ok(IpcResponse::Err {
+            code,
+            retryable: false,
+            message,
+        }) if code == "invalid_request" && message.contains("keyed_run_lookup") => {
+            bail!(
+                "{code}: running service does not support keyed run replay (`keyed_run_lookup`); restart `symphony start` with the updated binary ({message})"
+            );
+        }
+        Ok(resp) => Ok((parse_ipc_data(resp)?, true)),
+        Err(IpcClientError::Unavailable) => {
+            ensure_local_tracker_offline(paths, "run")?;
+            if !paths.db_path.exists() {
+                return Ok((KeyedRunLookup::Missing, false));
+            }
+            let _lock = acquire_offline_mutation_lock(paths)?;
+            let tracker = LocalTracker::new(ProjectDb::open(&paths.db_path)?)?;
+            Ok((tracker.keyed_run_lookup_blocking(key)?, false))
+        }
+        Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
+    }
 }
 
 async fn run_mode_action(paths: &ProjectPaths, action: ModeAction) -> Result<()> {
@@ -3359,6 +3550,10 @@ fn print_task_view(view: &TaskView, json: bool) -> Result<()> {
         );
         if let Some(chain) = view.task.chain {
             println!("  chain: {}/{}", chain.index, chain.count);
+            println!(
+                "  plan_step: {}/{} state={}",
+                chain.index, chain.count, view.journal_state
+            );
         }
         println!("  journal_state: {}", view.journal_state);
         if let Some(route) = &view.route {
@@ -3480,6 +3675,9 @@ fn print_task_view(view: &TaskView, json: bool) -> Result<()> {
                     review.untracked_files.len(),
                     reused_suffix
                 );
+                if let Some(summary) = review.handoff() {
+                    println!("  handoff: {}", logging::redact_secrets(&summary));
+                }
             }
         }
         if !view.fallback_decisions.is_empty() {

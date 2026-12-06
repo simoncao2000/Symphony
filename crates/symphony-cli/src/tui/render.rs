@@ -212,6 +212,15 @@ fn detail_text(view: &TaskView) -> String {
     if let Some(route) = &view.route {
         lines.push(route_summary(route));
     }
+    if let Some(chain) = task.chain {
+        lines.push(format!(
+            "plan_step: {}/{} state={}",
+            chain.index, chain.count, view.journal_state
+        ));
+    }
+    if let Some(summary) = view.review.as_ref().and_then(|review| review.handoff()) {
+        lines.push(format!("handoff: {summary}"));
+    }
     if let Some(reason) = view
         .journal
         .as_ref()
