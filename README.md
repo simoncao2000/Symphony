@@ -50,6 +50,19 @@ cargo install --locked --git https://github.com/simoncao2000/Symphony symphony-c
 
 </details>
 
+<details>
+<summary>Uninstall</summary>
+
+<br>
+
+1. In each project that used Symphony, stop its service: `symphony stop`.
+2. Remove the binary: `rm ~/.local/bin/symphony`. If you set `SYMPHONY_INSTALL_DIR`, remove it from there. If you used cargo, run `cargo uninstall symphony-cli`.
+3. Optional: delete all task journals, logs, and worktrees with `rm -rf ~/.local/state/symphony` (or `$XDG_STATE_HOME/symphony`). Then run `git worktree prune` in each project.
+
+Symphony leaves the rest alone. Each project keeps its `WORKFLOW.md` and any `symphony/*` branches until you delete them.
+
+</details>
+
 ## Quick start
 
 **1. Set up your project once.** `init` creates a Git repo if needed, picks the first installed provider, detects your test command, and writes `WORKFLOW.md`.
