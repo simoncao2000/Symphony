@@ -86,11 +86,13 @@ symphony status   # live tasks, routing, usage, limits
 When a task reaches `HumanReview`, inspect it, then accept it:
 
 ```bash
-symphony task show SYM-3   # diff summary, test output, handoff
+symphony task show SYM-3   # state, worktree, review result, handoff
 symphony task done SYM-3   # mark the reviewed worktree Done
 ```
 
-Merge or push the `symphony/<task-id>` branch yourself. To ask for changes instead, run `symphony task retry SYM-3 --changes "..."`.
+`task done` removes the worktree but keeps its branch. Merge or push that branch yourself. It is named `symphony/<task-id>`, using the long ID that `task show` prints in parentheses, for example `symphony/task-8b100437-…`. List them with `git branch --list 'symphony/*'`.
+
+To ask for changes instead, run `symphony task retry SYM-3 --changes "..."`.
 
 ## How it works
 
@@ -109,11 +111,11 @@ flowchart LR
 - **Dependent steps build on verified work.** A step starts from its dependencies' verified commits. Several dependencies are merged with `git merge-tree`, and a conflict stops the step.
 - **Steps hand off.** Each passing step writes a short summary that its dependents receive in the prompt.
 - **One final review.** In `auto` mode, passing intermediate steps are accepted for you, and only the last step waits in `HumanReview`.
-- **A step blocks instead of guessing.** If a step cannot finish, it moves to `Blocked` or `AwaitingHuman` with its worktree kept.
+- **A step blocks instead of guessing.** If a step cannot finish, it moves to `Blocked` or `AwaitingHuman` with its worktree kept. Resume a `Blocked` step with `symphony task retry ID`.
 
 ## Commands
 
-`ID` is a task ID or identifier such as `SYM-3`. Most commands accept `--json`.
+`ID` is a task ID or identifier such as `SYM-3`. Every command below except `init` and `tui` accepts `--json`.
 
 | Command | What it does |
 | --- | --- |
@@ -174,9 +176,9 @@ Task: {{ issue.identifier }} - {{ issue.title }}
 | `verification.timeout_seconds` | Time limit for each verification run. The default is `300`. |
 | `workspace.base_ref` | The ref new task branches start from. |
 | `workspace.root` | Optional absolute directory for worktrees. The default is `<state-dir>/worktrees`. |
-| `agent.max_concurrent_agents` | Parallel workers. |
-| `agent.max_task_turns`, `agent.task_timeout_seconds` | Per-task limits on turns and time. |
-| `hooks` | Optional `after_create`, `before_run`, `after_run`, and `before_remove` scripts. |
+| `agent.max_concurrent_agents` | Parallel workers. The default is one per 4 CPUs, from 1 to 2. |
+| `agent.max_task_turns`, `agent.task_timeout_seconds` | Per-task limits. The defaults are `100` turns and `14400` seconds (4 hours). |
+| `hooks` | Optional `after_create`, `before_run`, `after_run`, and `before_remove` shell snippets. Each runs as `/bin/sh -lc` in the task worktree. `hooks.timeout_ms` defaults to `60000`. |
 
 `<state-dir>` is where Symphony keeps each repo's journal, socket, logs, and worktrees: `~/.local/state/symphony/<project-id>/` (or `$XDG_STATE_HOME/symphony/<project-id>/`). Override it with `--state-dir` or `SYMPHONY_STATE_DIR`.
 
@@ -191,7 +193,42 @@ The prompt template can use `issue`, `attempt`, and `dependencies`. See [docs/SP
 
 <br>
 
-Add several `providers.<id>` entries. Symphony picks a provider from `--provider`, then the task's `--category` route, then `routing.default_provider`. `routing.fallback` lists alternatives and the failures that trigger them. Providers that share a subscription can share a `quota_group`. See [docs/SPEC.md](docs/SPEC.md) and [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) for tested provider versions.
+Add one `providers.<id>` entry per agent CLI. Each needs `authorized: true`.
+
+```yaml
+providers:
+  claude:
+    command: [claude]
+    account_class: subscription
+    model: sonnet
+    authorized: true
+  codex:
+    command: [codex, app-server]
+    account_class: chatgpt
+    model: gpt-6.2-sol
+    effort: medium
+    profile: symphony-worktree
+    authorized: true
+  antigravity-acp:              # the agy CLI
+    command: [agy, acp]
+    account_class: oauth
+    model: gemini-4-neon
+    authorized: true
+  opencode:
+    command: [opencode, acp]
+    account_class: free
+    model: opencode/deepseek-v4.1-flash-free
+    authorized: true
+routing:
+  default_provider: claude
+  categories:                   # symphony run --category docs "..."
+    docs: opencode
+  fallback:                     # optional; off unless set
+    alternatives: [codex]
+    on_failures: [rate_limited, transient]
+```
+
+Symphony picks a provider from `--provider`, then the `--category` route, then `routing.default_provider`. Fallback is opt-in. `on_failures` takes `transient`, `rate_limited`, `authentication`, `unsupported`, or `permanent`. Providers that share one subscription can set the same `quota_group` so they cool down together. See [docs/SPEC.md](docs/SPEC.md) and [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) for tested provider versions.
 
 </details>
 
@@ -200,7 +237,19 @@ Add several `providers.<id>` entries. Symphony picks a provider from `--provider
 
 <br>
 
-Set `tracker.kind: jira` to read tasks from Jira Cloud. Symphony never writes to Jira. Task-changing commands such as `run` and `task add` are refused in this mode. Start the service yourself with `symphony start`. Credentials come from the environment variables named in `email_env` and `api_token_env`. See [docs/SPEC.md](docs/SPEC.md).
+Symphony can read tasks from Jira Cloud. It never writes to Jira.
+
+```yaml
+tracker:
+  kind: jira
+  base_url: https://your-site.atlassian.net
+  project: ENG                  # project, jql, or both
+  jql: "assignee = currentUser()"
+  email_env: JIRA_EMAIL         # names of env vars, not the values
+  api_token_env: JIRA_API_TOKEN
+```
+
+Task-changing commands such as `run`, `task add`, and `task done` are refused in this mode. Start the service yourself with `symphony start`. See [docs/SPEC.md](docs/SPEC.md).
 
 </details>
 
@@ -209,7 +258,12 @@ Set `tracker.kind: jira` to read tasks from Jira Cloud. Symphony never writes to
 
 <br>
 
-`auto` is the default. `supervised`, `collaborate`, and `learn` add human steps on the same scheduler. Use `symphony mode set MODE [--global|--project]` or `symphony run --mode MODE`. See [docs/SPEC.md](docs/SPEC.md).
+- `auto` (default): the agent works alone and stops at `HumanReview`.
+- `supervised`: the agent plans read-only first, then waits in `AwaitingHuman` for `symphony task approve` before it edits.
+- `collaborate`: each task has an owner, `agent` or `human`. Human-owned tasks wait for you.
+- `learn`: the agent explains the code and gives hints, then hands the worktree to you to write the solution.
+
+Set a default with `symphony mode set MODE [--global|--project]`, or per task with `symphony run --mode MODE`. See [docs/SPEC.md](docs/SPEC.md).
 
 </details>
 
@@ -218,7 +272,7 @@ Set `tracker.kind: jira` to read tasks from Jira Cloud. Symphony never writes to
 
 <br>
 
-`agent.max_task_turns`, `agent.task_timeout_seconds`, and `agent.max_concurrent_agents` are enforced. `agent.advisory_token_budget` is advisory, because providers report usage late. Unknown token counts show as `unknown`, never `0`. A task that runs out of budget stops in `BudgetExhausted`. Extend it with `symphony task retry ID --expected-revision N --add-turns N`. `--add-seconds` and `--add-tokens` also work. See [docs/SPEC.md](docs/SPEC.md).
+`agent.max_task_turns`, `agent.task_timeout_seconds`, and `agent.max_concurrent_agents` are enforced. `agent.advisory_token_budget` is advisory, because providers report usage late. Unknown token counts show as `unknown`, never `0`. A task that runs out of budget stops in `BudgetExhausted`. Extend it with `symphony task retry ID --expected-revision REV --add-turns N`, where `REV` is the `rev` number `task show` prints, as in `Done (rev 2)`. `--add-seconds` and `--add-tokens` also work. See [docs/SPEC.md](docs/SPEC.md).
 
 </details>
 
