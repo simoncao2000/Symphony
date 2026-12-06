@@ -167,11 +167,23 @@ model_entry = {
 }
 reply({"data": [model_entry]}, "v2/ModelListResponse")
 if scenario in {"auth", "unsupported", "effort"}:
+    if pathlib.Path(cwd) == home.parent.parent / "work":
+        assert ".symphony-tmp" not in config
+        assert 'GIT_CONFIG_COUNT = "2"' in config
+        assert not (pathlib.Path(cwd) / ".symphony-tmp").exists()
+    else:
+        wt_tmp = pathlib.Path(cwd) / ".symphony-tmp"
+        assert wt_tmp.is_dir() and not wt_tmp.is_symlink(), wt_tmp
+        assert 'GIT_CONFIG_COUNT = "3"' in config
+        assert f"TMPDIR = {json.dumps(str(wt_tmp))}" in config
     finish()
 assert read("account/rateLimits/read") is None
 limit = {"primary": {"usedPercent": 100, "resetsAt": 4102444800}} if scenario == "rate" else {}
 reply({"rateLimits": limit}, "v2/GetAccountRateLimitsResponse")
 if scenario in {"discover", "chunked", "rate"}:
+    assert ".symphony-tmp" not in config
+    assert 'GIT_CONFIG_COUNT = "2"' in config
+    assert not (pathlib.Path(cwd) / ".symphony-tmp").exists()
     finish()
 
 request = read("thread/start")
@@ -186,11 +198,21 @@ expected_thread_start = {
 }
 if scenario in {"read_only_write", "read_only_broader"}:
     expected_thread_start["sandbox"] = "read-only"
+    assert ".symphony-tmp" not in config
+    assert 'GIT_CONFIG_COUNT = "2"' in config
+    assert not (pathlib.Path(cwd) / ".symphony-tmp").exists()
 else:
     expected_thread_start["sandbox"] = "workspace-write"
     expected_thread_start["config"]["sandbox_workspace_write"] = {
         "network_access": True, "exclude_tmpdir_env_var": True, "exclude_slash_tmp": True,
     }
+    wt_tmp = pathlib.Path(cwd) / ".symphony-tmp"
+    assert wt_tmp.is_dir() and not wt_tmp.is_symlink(), wt_tmp
+    assert 'GIT_CONFIG_COUNT = "3"' in config
+    assert 'GIT_CONFIG_KEY_2 = "core.excludesFile"' in config
+    assert f"TMPDIR = {json.dumps(str(wt_tmp))}" in config
+    assert f"TEMP = {json.dumps(str(wt_tmp))}" in config
+    assert f"TMP = {json.dumps(str(wt_tmp))}" in config
 assert request == expected_thread_start, request
 if scenario == "hang_open":
     spawn_grandchild_and_record_pids()

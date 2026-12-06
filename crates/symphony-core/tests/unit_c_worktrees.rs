@@ -406,6 +406,11 @@ fn dependency_merge_conflicts_fail_closed() {
         matches!(err, WorktreeError::DependencyMergeFailed { .. }),
         "unexpected error: {err}"
     );
+    let msg = err.to_string();
+    assert!(
+        msg.contains("CONFLICT") && msg.contains("README.md"),
+        "merge conflict details must surface in error: {msg}"
+    );
 }
 
 #[test]
@@ -430,4 +435,35 @@ fn dependency_merge_rejects_non_object_ids_before_git() {
             "unexpected error for {bad}: {err}"
         );
     }
+}
+
+#[test]
+fn dependency_merge_deduplicates_identical_commits_and_removes_ephemeral_branch() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (repo, base) = init_temp_repo(tmp.path());
+    let manager = WorktreeManager::new(&repo, tmp.path().join("worktrees")).expect("manager");
+
+    // Two no-op steps with the same commit must not create a duplicate-parent merge commit.
+    let merged = manager
+        .merge_commits(&[base.clone(), base.clone()], "No-op merge")
+        .expect("identical commits deduplicate cleanly");
+    assert_eq!(merged, base);
+
+    // Ephemeral worktree cleanup removes both the directory and `refs/heads/symphony/<id>`.
+    let planner_id = TaskId::new("planner-ephemeral-1").unwrap();
+    let rec = manager
+        .prepare_worktree(&planner_id, &BaseRef::CommitSha(base), None)
+        .expect("prepare ephemeral worktree");
+    assert!(
+        !git_cmd(&repo, &["branch", "--list", "symphony/planner-ephemeral-1"]).is_empty(),
+        "ephemeral branch must exist before cleanup"
+    );
+    manager
+        .remove_worktree_and_branch(&rec)
+        .expect("remove ephemeral worktree and branch");
+    assert!(!rec.worktree_path.exists());
+    assert!(
+        git_cmd(&repo, &["branch", "--list", "symphony/planner-ephemeral-1"]).is_empty(),
+        "ephemeral branch must be deleted after cleanup"
+    );
 }

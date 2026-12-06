@@ -284,6 +284,23 @@ fn run_plans_parallel_dag_with_handoffs_and_one_human_review() {
     let created = run_cli_json(&repo, &state_dir, &["run", idea, "--json"]);
     let subtasks = created["subtasks"].as_array().expect("subtasks");
     assert_eq!(subtasks.len(), 3, "plan must create three steps: {created}");
+    let step0_desc = subtasks[0]["task"]["description"]
+        .as_str()
+        .expect("step 0 description");
+    assert!(
+        step0_desc.contains("Do only this step; other steps run separately."),
+        "step 0 must carry scope instruction: {step0_desc}"
+    );
+    let this_step_pos = step0_desc
+        .find("This step:")
+        .expect("step 0 must include 'This step:'");
+    let context_pos = step0_desc
+        .find("Plan context (background only; do not implement other steps):")
+        .expect("step 0 must include labeled Plan context");
+    assert!(
+        this_step_pos < context_pos,
+        "step instructions must come before plan background context: {step0_desc}"
+    );
     assert_eq!(subtasks[0]["task"]["chain"]["index"], 1);
     assert_eq!(subtasks[2]["task"]["chain"]["count"], 3);
     assert_eq!(
@@ -563,7 +580,7 @@ fn keyed_planned_run_replays_without_a_planner_call() {
     );
     assert_eq!(task_count(&repo, &state_dir), 3);
 
-    // An edited idea under the same key is a conflict, not a silent replay or a re-plan.
+    // An edited idea or changed run-level option under the same key is a conflict, not a silent replay.
     let edited = format!("{LONG_IDEA} Also add docs.");
     let out = run_cli_in_dir(&repo, &state_dir, &["run", &edited, "--id", "P", "--json"]);
     assert!(!out.status.success(), "edited idea must conflict");
@@ -571,6 +588,54 @@ fn keyed_planned_run_replays_without_a_planner_call() {
     assert!(stderr.contains("idempotency_conflict"), "stderr={stderr}");
     assert_eq!(planner_calls(&control_dir), 1);
     assert_eq!(task_count(&repo, &state_dir), 3);
+
+    for conflicting_args in [
+        vec!["run", LONG_IDEA, "--id", "P", "--priority", "1", "--json"],
+        vec!["run", LONG_IDEA, "--id", "P", "--label", "extra", "--json"],
+        vec!["run", LONG_IDEA, "--id", "P", "--dep", "SYM-999", "--json"],
+        vec![
+            "run",
+            LONG_IDEA,
+            "--id",
+            "P",
+            "--mode",
+            "supervised",
+            "--json",
+        ],
+        vec![
+            "run",
+            LONG_IDEA,
+            "--id",
+            "P",
+            "--provider",
+            "claude",
+            "--json",
+        ],
+        vec![
+            "run",
+            LONG_IDEA,
+            "--id",
+            "P",
+            "--category",
+            "docs",
+            "--json",
+        ],
+        vec!["run", LONG_IDEA, "--id", "P", "--review", "--json"],
+        vec!["run", LONG_IDEA, "--id", "P", "--no-plan", "--json"],
+    ] {
+        let out = run_cli_in_dir(&repo, &state_dir, &conflicting_args);
+        assert!(
+            !out.status.success(),
+            "replay with changed flags {conflicting_args:?} must conflict"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("idempotency_conflict"),
+            "{conflicting_args:?} stderr={stderr}"
+        );
+        assert_eq!(planner_calls(&control_dir), 1);
+        assert_eq!(task_count(&repo, &state_dir), 3);
+    }
 
     // The same replay through the running service's IPC lookup.
     let mut svc = ServiceGuard::spawn(&repo, &state_dir, &wf);
@@ -690,4 +755,144 @@ fn cancel_during_parallel_run_stops_every_child() {
     let shown = run_cli(&state_dir, &["task", "show", &ids[2], "--json"]);
     let shown: Value = serde_json::from_slice(&shown.stdout).expect("show json");
     assert_ne!(shown["journal_state"], "Running", "{shown}");
+}
+
+#[test]
+fn keyed_short_split_replays_without_flag_and_missing_workflow_falls_back() {
+    let tmp = short_tempdir();
+    let repo = init_repo(tmp.path());
+    let state_dir = tmp.path().join("state");
+    let control_dir = tmp.path().join("ctl");
+    write_workflow(
+        &repo,
+        &tmp.path().join("wt"),
+        &control_dir,
+        "plan_steps",
+        2,
+        DEPENDENCY_PROMPT,
+    );
+
+    // Keyed short `--split` plan, then replay WITHOUT `--split`: must replay the plan, not insert a duplicate.
+    let first = run_cli_json(
+        &repo,
+        &state_dir,
+        &["run", "Short idea", "--split", "--id", "S", "--json"],
+    );
+    assert_eq!(
+        first["subtasks"].as_array().map(Vec::len),
+        Some(3),
+        "{first}"
+    );
+    assert_eq!(planner_calls(&control_dir), 1);
+
+    let replay = run_cli_json(
+        &repo,
+        &state_dir,
+        &["run", "Short idea", "--id", "S", "--json"],
+    );
+    assert_eq!(
+        replay["subtasks"].as_array().map(Vec::len),
+        Some(3),
+        "{replay}"
+    );
+    assert!(
+        replay["subtasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["replayed"] == true),
+        "{replay}"
+    );
+    assert_eq!(planner_calls(&control_dir), 1);
+    assert_eq!(task_count(&repo, &state_dir), 3);
+
+    // Missing WORKFLOW.md falls back cleanly to a single task instead of aborting.
+    let no_wf_repo = tmp.path().join("no-wf-repo");
+    fs::create_dir_all(&no_wf_repo).unwrap();
+    git_cmd(&no_wf_repo, &["init", "-q", "-b", "main"]);
+    let no_wf_state = tmp.path().join("no-wf-state");
+    let fallback = run_cli_json(&no_wf_repo, &no_wf_state, &["run", LONG_IDEA, "--json"]);
+    assert!(fallback["subtasks"].is_null(), "{fallback}");
+    assert_eq!(task_count(&no_wf_repo, &no_wf_state), 1);
+
+    // Jira WORKFLOW.md rejects `run` before launching the planner.
+    let jira_repo = tmp.path().join("jira-repo");
+    fs::create_dir_all(&jira_repo).unwrap();
+    git_cmd(&jira_repo, &["init", "-q", "-b", "main"]);
+    fs::write(jira_repo.join("README.md"), "# Jira\n").unwrap();
+    git_cmd(&jira_repo, &["add", "README.md"]);
+    git_cmd(&jira_repo, &["commit", "-q", "-m", "initial commit"]);
+    let jira_state = tmp.path().join("jira-state");
+    let jira_ctl = tmp.path().join("jira-ctl");
+    let jira_wf = write_workflow(
+        &jira_repo,
+        &tmp.path().join("jira-wt"),
+        &jira_ctl,
+        "plan_steps",
+        1,
+        DEPENDENCY_PROMPT,
+    );
+    let wf_text = fs::read_to_string(&jira_wf).unwrap();
+    let jira_text = wf_text.replace(
+        "  kind: local\n  required_labels: []\n",
+        "  kind: jira\n  required_labels: [symphony]\n  base_url: https://example.atlassian.net\n  project: ENG\n  email_env: TEST_JIRA_EMAIL\n  api_token_env: TEST_JIRA_TOKEN\n",
+    );
+    assert_ne!(jira_text, wf_text);
+    fs::write(&jira_wf, jira_text).unwrap();
+    let jira_out = run_cli_in_dir(&jira_repo, &jira_state, &["run", LONG_IDEA, "--json"]);
+    assert!(!jira_out.status.success(), "jira must reject run");
+    let stderr = String::from_utf8_lossy(&jira_out.stderr);
+    assert!(
+        stderr.contains("Jira tracker is read-only"),
+        "stderr={stderr}"
+    );
+    assert!(!jira_ctl.join("turns.jsonl").exists());
+}
+
+#[test]
+fn long_state_dir_exceeding_unix_socket_limit_errors_actionably() {
+    let tmp = short_tempdir();
+    let repo = init_repo(tmp.path());
+    let long_dir = tmp.path().join("a".repeat(110)).join("state");
+    fs::create_dir_all(&long_dir).expect("create long state dir");
+    let long_dir_str = long_dir.to_str().expect("utf8 path");
+
+    let status_out = run_cli_in_dir(&repo, &long_dir, &["status", "--json"]);
+    assert!(
+        !status_out.status.success(),
+        "status with oversized socket path must fail: stdout={}",
+        String::from_utf8_lossy(&status_out.stdout)
+    );
+    let status_err = String::from_utf8_lossy(&status_out.stderr);
+    assert!(
+        status_err.contains("OS Unix socket path limit") && status_err.contains("--state-dir"),
+        "expected actionable socket limit error, got: {status_err} (long_dir={long_dir_str})"
+    );
+
+    let wf = write_workflow(
+        &repo,
+        &tmp.path().join("wt"),
+        &tmp.path().join("ctl"),
+        "plan_steps",
+        1,
+        DEPENDENCY_PROMPT,
+    );
+    let start_out = Command::new(symphony_bin())
+        .env("SYMPHONY_NO_AUTOSTART", "1")
+        .env("CODEX_HOME", "/nonexistent/symphony-test-codex-home")
+        .current_dir(&repo)
+        .arg("--state-dir")
+        .arg(&long_dir)
+        .args(["start", "--workflow", wf.to_str().unwrap()])
+        .output()
+        .expect("run symphony start");
+    assert!(
+        !start_out.status.success(),
+        "start with oversized socket path must fail"
+    );
+    let start_err = String::from_utf8_lossy(&start_out.stderr);
+    assert!(
+        start_err.contains("OS Unix socket path limit") && start_err.contains("--state-dir"),
+        "expected actionable socket limit error on start, got: {start_err}"
+    );
 }

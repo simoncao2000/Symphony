@@ -1,4 +1,6 @@
-use std::{collections::VecDeque, io::Cursor, process::Stdio as Pipe, time::Duration};
+use std::{
+    collections::VecDeque, fs, io::Cursor, path::PathBuf, process::Stdio as Pipe, time::Duration,
+};
 
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
@@ -77,6 +79,7 @@ pub(super) struct Stdio {
     denial: Option<(Cursor<Vec<u8>>, Option<Notice>)>,
     native_approval: Option<String>,
     deadline: Duration,
+    worktree_tmp: Option<PathBuf>,
     _isolation: TempDir,
 }
 
@@ -84,6 +87,7 @@ impl Stdio {
     pub(super) fn spawn(
         mut command: Command,
         isolation: TempDir,
+        worktree_tmp: Option<PathBuf>,
         deadline: Duration,
     ) -> Result<Self, AgentError> {
         let mut child = command
@@ -120,6 +124,7 @@ impl Stdio {
             native_approval: None,
             next_id: 0,
             deadline,
+            worktree_tmp,
             _isolation: isolation,
         })
     }
@@ -351,6 +356,7 @@ impl Stdio {
         .await;
         if matches!(graceful, Ok(Ok(_))) && self.group_gone() {
             self.process_group = None;
+            self.cleanup_worktree_tmp();
             return Ok(());
         }
         self.kill_group();
@@ -365,6 +371,7 @@ impl Stdio {
         match reaped {
             Ok(Ok(())) => {
                 self.process_group = None;
+                self.cleanup_worktree_tmp();
                 Ok(())
             }
             Ok(Err(error)) => Err(AgentError::TeardownUnconfirmed {
@@ -374,6 +381,17 @@ impl Stdio {
                 message: "App Server process group did not exit before the teardown deadline"
                     .to_owned(),
             }),
+        }
+    }
+
+    fn cleanup_worktree_tmp(&mut self) {
+        let Some(path) = self.worktree_tmp.take() else {
+            return;
+        };
+        if fs::symlink_metadata(&path)
+            .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+        {
+            let _ = fs::remove_dir_all(&path);
         }
     }
 
@@ -395,6 +413,9 @@ impl Drop for Stdio {
     fn drop(&mut self) {
         self.kill_group();
         self.stderr_task.abort();
+        if self.process_group.is_none() || self.group_gone() {
+            self.cleanup_worktree_tmp();
+        }
     }
 }
 

@@ -232,3 +232,24 @@ fn short_sha256(bytes: &[u8]) -> String {
     }
     hex
 }
+
+#[cfg(target_os = "macos")]
+const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
+#[cfg(all(unix, not(target_os = "macos")))]
+const MAX_UNIX_SOCKET_PATH_BYTES: usize = 107;
+
+/// Validates that `socket_path` fits within the OS `sockaddr_un.sun_path` limit
+/// (103 bytes on macOS, 107 bytes on other Unix platforms, excluding the trailing NUL).
+pub fn validate_socket_path(socket_path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let len = socket_path.as_os_str().as_encoded_bytes().len();
+        if len > MAX_UNIX_SOCKET_PATH_BYTES {
+            bail!(
+                "control socket path `{}` ({len} bytes) exceeds the OS Unix socket path limit ({MAX_UNIX_SOCKET_PATH_BYTES} bytes); set a shorter `--state-dir` or `SYMPHONY_STATE_DIR`",
+                socket_path.display()
+            );
+        }
+    }
+    Ok(())
+}

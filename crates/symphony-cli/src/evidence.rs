@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use symphony_core::{WorktreeFileStatus, WorktreeInspection};
 
-use crate::logging::redact_and_bound;
+use crate::logging::{redact_and_bound, redact_secrets};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -66,10 +66,12 @@ pub fn strip_controls(text: &str) -> String {
 }
 
 impl ReviewRecord {
-    /// The agent's handoff summary for dependents, stripped of control characters. Older
-    /// evidence on disk may predate sanitization, so every reader goes through this.
+    /// The agent's handoff summary for dependents, redacted and stripped of control characters.
+    /// Older evidence on disk may predate sanitization, so every reader goes through this.
     pub fn handoff(&self) -> Option<String> {
-        self.agent_summary.as_deref().map(strip_controls)
+        self.agent_summary
+            .as_deref()
+            .map(|summary| redact_secrets(&strip_controls(summary)))
     }
 
     #[allow(clippy::too_many_arguments)]

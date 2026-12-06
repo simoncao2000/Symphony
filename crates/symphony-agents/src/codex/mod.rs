@@ -41,11 +41,10 @@ use self::{
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_MODEL_PAGES: usize = 32;
-const GIT_ENV: [(&str, &str); 9] = [
+const GIT_ENV: [(&str, &str); 8] = [
     ("GIT_CONFIG_NOSYSTEM", "1"),
     ("GIT_CONFIG_GLOBAL", "/dev/null"),
     ("GIT_TERMINAL_PROMPT", "0"),
-    ("GIT_CONFIG_COUNT", "2"),
     ("GIT_CONFIG_KEY_0", "core.hooksPath"),
     ("GIT_CONFIG_VALUE_0", "/dev/null"),
     ("GIT_CONFIG_KEY_1", "core.fsmonitor"),
@@ -103,6 +102,7 @@ impl CodexAgent {
     fn launch(
         &self,
         worktree: Option<&WorktreeRecord>,
+        writable_worktree: bool,
     ) -> Result<(Stdio, LaunchPolicy), AgentError> {
         let root = TempDir::new().map_err(local_io)?;
         let private = fs::canonicalize(root.path()).map_err(local_io)?;
@@ -115,6 +115,38 @@ impl CodexAgent {
             .and_then(|()| fs::create_dir(&empty))
             .map_err(local_io)?;
         let cwd = worktree.map_or(empty, |record| record.worktree_path.clone());
+        let mut worktree_tmp_guard = if writable_worktree && let Some(record) = worktree {
+            let wt_tmp = record.worktree_path.join(".symphony-tmp");
+            match fs::symlink_metadata(&wt_tmp) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(denied("worktree temp directory must not be a symlink"));
+                }
+                Ok(meta) if !meta.is_dir() => {
+                    return Err(denied("worktree temp path is not a directory"));
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir(&wt_tmp).map_err(local_io)?;
+                }
+                Err(err) => return Err(local_io(err)),
+            }
+            let guard = WorktreeTmpGuard(Some(wt_tmp));
+            #[cfg(unix)]
+            if let Some(path) = &guard.0 {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(local_io)?;
+            }
+            guard
+        } else {
+            WorktreeTmpGuard(None)
+        };
+        let git_exclude = if worktree_tmp_guard.0.is_some() {
+            let exclude_path = private.join("git-exclude");
+            fs::write(&exclude_path, "/.symphony-tmp/\n").map_err(local_io)?;
+            Some(exclude_path)
+        } else {
+            None
+        };
         fs::create_dir(&codex_home).map_err(local_io)?;
         let rules = codex_home.join("rules");
         fs::create_dir(&rules).map_err(local_io)?;
@@ -155,6 +187,18 @@ inherit = "none"
         for (key, value) in GIT_ENV {
             writeln!(file, "{key} = \"{value}\"").map_err(local_io)?;
         }
+        if let (Some(wt_tmp), Some(exclude_path)) = (&worktree_tmp_guard.0, &git_exclude) {
+            let wt_tmp_toml = toml_basic_string(wt_tmp)?;
+            let exclude_toml = toml_basic_string(exclude_path)?;
+            writeln!(file, "GIT_CONFIG_COUNT = \"3\"").map_err(local_io)?;
+            writeln!(file, "GIT_CONFIG_KEY_2 = \"core.excludesFile\"").map_err(local_io)?;
+            writeln!(file, "GIT_CONFIG_VALUE_2 = {exclude_toml}").map_err(local_io)?;
+            writeln!(file, "TMPDIR = {wt_tmp_toml}").map_err(local_io)?;
+            writeln!(file, "TEMP = {wt_tmp_toml}").map_err(local_io)?;
+            writeln!(file, "TMP = {wt_tmp_toml}").map_err(local_io)?;
+        } else {
+            writeln!(file, "GIT_CONFIG_COUNT = \"2\"").map_err(local_io)?;
+        }
         if let Some(path) = &self.auth_file {
             copy_auth(path, &codex_home.join("auth.json"))?;
         }
@@ -166,7 +210,9 @@ inherit = "none"
             .envs(trusted_minimal_env(Some(&home), Some(&codex_home)))
             .env("TMPDIR", tmp);
         let policy = LaunchPolicy { cwd, codex_home };
-        Ok((Stdio::spawn(command, root, self.timeout)?, policy))
+        let stdio = Stdio::spawn(command, root, worktree_tmp_guard.0.clone(), self.timeout)?;
+        worktree_tmp_guard.disarm();
+        Ok((stdio, policy))
     }
 
     async fn handshake(
@@ -286,7 +332,7 @@ inherit = "none"
         {
             return Err(denied("run context does not match the registered worktree"));
         }
-        let (mut stdio, policy) = self.launch(Some(record))?;
+        let (mut stdio, policy) = self.launch(Some(record), !context.read_only)?;
         let result = timeout(self.timeout, async {
             let (_, authorized) = self.handshake(&mut stdio, &policy).await?;
             if authorized != context.execution {
@@ -385,7 +431,7 @@ impl Agent for CodexAgent {
 
     fn discover(&self) -> BoxFuture<'_, Result<Availability, AgentError>> {
         Box::pin(async {
-            let (mut stdio, policy) = self.launch(None)?;
+            let (mut stdio, policy) = self.launch(None, false)?;
             let result = timeout(self.timeout, self.handshake(&mut stdio, &policy))
                 .await
                 .unwrap_or_else(|_| Err(retry("App Server discovery timed out")));
@@ -594,6 +640,35 @@ fn copy_auth(source: &Path, target: &Path) -> Result<(), AgentError> {
     read().map_err(|error| AgentError::Authentication {
         message: format!("cannot load authorized Codex auth file: {error}"),
     })
+}
+
+struct WorktreeTmpGuard(Option<PathBuf>);
+
+impl WorktreeTmpGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for WorktreeTmpGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take()
+            && fs::symlink_metadata(&path)
+                .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+        {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+fn toml_basic_string(path: &Path) -> Result<String, AgentError> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| denied("worktree path is not valid UTF-8"))?;
+    let encoded = serde_json::to_string(text)
+        .map_err(|err| retry(format!("TOML path encode failed: {err}")))?;
+    // TOML v1.0 forbids unescaped DEL (U+007F) in basic strings.
+    Ok(encoded.replace('\x7f', "\\u007f"))
 }
 
 fn local_io(error: io::Error) -> AgentError {

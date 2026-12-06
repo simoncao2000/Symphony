@@ -208,6 +208,8 @@ pub async fn send_request(
     socket_path: &Path,
     req: &IpcRequest,
 ) -> Result<IpcResponse, IpcClientError> {
+    crate::project::validate_socket_path(socket_path)
+        .map_err(|err| IpcClientError::Protocol(err.to_string()))?;
     let stream = UnixStream::connect(socket_path)
         .await
         .map_err(|err| match err.kind() {

@@ -1,4 +1,6 @@
+use std::collections::BTreeMap;
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -627,7 +629,7 @@ impl AutonomousWorker {
                 let (was_canceled, was_shutdown) = classify_stop_cmd(cmd);
                 match open.await {
                     Ok(Ok(session)) => {
-                        if !self.close_provider_session(session, &event_tx, &launch).await {
+                        if !self.close_provider_session(session, &event_tx, &launch, &record.worktree_path).await {
                             return;
                         }
                     }
@@ -695,7 +697,7 @@ impl AutonomousWorker {
             || !matches!(first, Ok(Some(SessionEvent::ThreadStarted { thread_id })) if thread_id == session_id)
         {
             if !self
-                .close_provider_session(session, &event_tx, &launch)
+                .close_provider_session(session, &event_tx, &launch, &record.worktree_path)
                 .await
             {
                 return;
@@ -752,7 +754,7 @@ impl AutonomousWorker {
                 Ok(p) => p,
                 Err(err) => {
                     if !self
-                        .close_provider_session(session, &event_tx, &launch)
+                        .close_provider_session(session, &event_tx, &launch, &record.worktree_path)
                         .await
                     {
                         return;
@@ -834,7 +836,7 @@ impl AutonomousWorker {
             // Check task-wide turn and wall-time allowances BEFORE reserving a turn.
             if remaining_task_turns == 0 {
                 if !self
-                    .close_provider_session(session, &event_tx, &launch)
+                    .close_provider_session(session, &event_tx, &launch, &record.worktree_path)
                     .await
                 {
                     return;
@@ -861,7 +863,7 @@ impl AutonomousWorker {
 
             if started_at.elapsed() >= launch.remaining_task_timeout {
                 if !self
-                    .close_provider_session(session, &event_tx, &launch)
+                    .close_provider_session(session, &event_tx, &launch, &record.worktree_path)
                     .await
                 {
                     return;
@@ -904,7 +906,7 @@ impl AutonomousWorker {
                 Ok(_) => {}
                 Err(JournalError::BudgetExhausted { reason, .. }) => {
                     if !self
-                        .close_provider_session(session, &event_tx, &launch)
+                        .close_provider_session(session, &event_tx, &launch, &record.worktree_path)
                         .await
                     {
                         return;
@@ -925,7 +927,7 @@ impl AutonomousWorker {
                 }
                 Err(err) => {
                     if !self
-                        .close_provider_session(session, &event_tx, &launch)
+                        .close_provider_session(session, &event_tx, &launch, &record.worktree_path)
                         .await
                     {
                         return;
@@ -960,7 +962,7 @@ impl AutonomousWorker {
                 biased;
                 cmd = cmd_rx.recv() => {
                     let (was_canceled, was_shutdown) = classify_stop_cmd(cmd);
-                    if !self.close_provider_session(session, &event_tx, &launch).await {
+                    if !self.close_provider_session(session, &event_tx, &launch, &record.worktree_path).await {
                         return;
                     }
                     let receipt = publish_agent_receipt(
@@ -983,7 +985,7 @@ impl AutonomousWorker {
                 Ok(id) => id,
                 Err(err) => {
                     if !self
-                        .close_provider_session(session, &event_tx, &launch)
+                        .close_provider_session(session, &event_tx, &launch, &record.worktree_path)
                         .await
                     {
                         return;
@@ -1103,7 +1105,7 @@ impl AutonomousWorker {
                             other => {
                                 let (was_canceled, was_shutdown) = classify_stop_cmd(other);
                                 let _ = tokio::time::timeout(INTERRUPT_TIMEOUT, session.interrupt()).await;
-                                if !self.close_provider_session(session, &event_tx, &launch).await {
+                                if !self.close_provider_session(session, &event_tx, &launch, &record.worktree_path).await {
                                     return;
                                 }
                                 let receipt = publish_agent_receipt(
@@ -1135,7 +1137,7 @@ impl AutonomousWorker {
 
                     () = &mut task_sleep => {
                         let _ = tokio::time::timeout(INTERRUPT_TIMEOUT, session.interrupt()).await;
-                        if !self.close_provider_session(session, &event_tx, &launch).await {
+                        if !self.close_provider_session(session, &event_tx, &launch, &record.worktree_path).await {
                             return;
                         }
                         let receipt = publish_agent_receipt(
@@ -1159,7 +1161,7 @@ impl AutonomousWorker {
 
                     () = &mut stall_sleep => {
                         let _ = tokio::time::timeout(INTERRUPT_TIMEOUT, session.interrupt()).await;
-                        if !self.close_provider_session(session, &event_tx, &launch).await {
+                        if !self.close_provider_session(session, &event_tx, &launch, &record.worktree_path).await {
                             return;
                         }
                         let receipt = publish_agent_receipt(
@@ -1194,7 +1196,7 @@ impl AutonomousWorker {
 
                     maybe_ev = session.next_event() => {
                         let Some(ev) = maybe_ev else {
-                            if !self.close_provider_session(session, &event_tx, &launch).await {
+                            if !self.close_provider_session(session, &event_tx, &launch, &record.worktree_path).await {
                                 return;
                             }
                             let receipt = publish_agent_receipt(
@@ -1288,7 +1290,7 @@ impl AutonomousWorker {
                                         )
                                         .await;
                                         if !self
-                                            .close_provider_session(session, &event_tx, &launch)
+                                            .close_provider_session(session, &event_tx, &launch, &record.worktree_path)
                                             .await
                                         {
                                             return;
@@ -1339,7 +1341,7 @@ impl AutonomousWorker {
                             }
                             SessionEvent::InputRequested { detail, .. } => {
                                 let clean = redact_and_bound(&detail, 512);
-                                if !self.close_provider_session(session, &event_tx, &launch).await {
+                                if !self.close_provider_session(session, &event_tx, &launch, &record.worktree_path).await {
                                     return;
                                 }
                                 let receipt = publish_agent_receipt(
@@ -1405,7 +1407,7 @@ impl AutonomousWorker {
                                     "operator_block",
                                     "provider requested operator approval",
                                 );
-                                if !self.close_provider_session(session, &event_tx, &launch).await {
+                                if !self.close_provider_session(session, &event_tx, &launch, &record.worktree_path).await {
                                     return;
                                 }
                                 let receipt = publish_agent_receipt(
@@ -1436,7 +1438,7 @@ impl AutonomousWorker {
                                 return;
                             }
                             SessionEvent::TransportFailed { error } => {
-                                if !self.close_provider_session(session, &event_tx, &launch).await {
+                                if !self.close_provider_session(session, &event_tx, &launch, &record.worktree_path).await {
                                     return;
                                 }
                                 let receipt = publish_agent_receipt(
@@ -1485,7 +1487,7 @@ impl AutonomousWorker {
                                         // Phase 3D: Learn mode stages (codebase-grounded explanation + hints before solution,
                                         // then read-only review + shared verification leaving human attempt intact).
                                         if current_mode == ExecutionMode::Learn {
-                                            if !self.close_provider_session(session, &event_tx, &launch).await {
+                                            if !self.close_provider_session(session, &event_tx, &launch, &record.worktree_path).await {
                                                 return;
                                             }
                                             let post_turn_digest = manager
@@ -1808,7 +1810,7 @@ impl AutonomousWorker {
                                                         && g.action == ConsequentialAction::Edit
                                                 });
                                             if !has_valid_grant {
-                                                if !self.close_provider_session(session, &event_tx, &launch).await {
+                                                if !self.close_provider_session(session, &event_tx, &launch, &record.worktree_path).await {
                                                     return;
                                                 }
                                                 let post_turn_digest = manager
@@ -1874,7 +1876,7 @@ impl AutonomousWorker {
 
                                         match final_result.status {
                                             FinalResultStatus::Blocked => {
-                                                if !self.close_provider_session(session, &event_tx, &launch).await {
+                                                if !self.close_provider_session(session, &event_tx, &launch, &record.worktree_path).await {
                                                     return;
                                                 }
                                                 let _ = publish_agent_receipt(
@@ -1897,7 +1899,7 @@ impl AutonomousWorker {
                                                 // SPEC: If both session limit and task allowance expire together,
                                                 // the task allowance wins!
                                                 if remaining_task_turns == 0 {
-                                                    if !self.close_provider_session(session, &event_tx, &launch).await {
+                                                    if !self.close_provider_session(session, &event_tx, &launch, &record.worktree_path).await {
                                                         return;
                                                     }
                                                     let reason = format!(
@@ -1921,7 +1923,7 @@ impl AutonomousWorker {
                                                 // Session turn limit reached while task allowance remains:
                                                 // clean teardown -> 1s RetryWait continuation recheck (0 failure retries).
                                                 if session_turns_used >= launch.session_max_turns {
-                                                    if !self.close_provider_session(session, &event_tx, &launch).await {
+                                                    if !self.close_provider_session(session, &event_tx, &launch, &record.worktree_path).await {
                                                         return;
                                                     }
                                                     let _ = publish_agent_receipt(
@@ -1954,7 +1956,7 @@ impl AutonomousWorker {
                                                             && t.dispatchability.is_eligible()
                                                     });
                                                     if !still_eligible {
-                                                        if !self.close_provider_session(session, &event_tx, &launch).await {
+                                                        if !self.close_provider_session(session, &event_tx, &launch, &record.worktree_path).await {
                                                             return;
                                                         }
                                                         let receipt = publish_agent_receipt(
@@ -1986,7 +1988,7 @@ impl AutonomousWorker {
                                         }
                                     }
                                     TurnOutcome::Failed { error } => {
-                                        if !self.close_provider_session(session, &event_tx, &launch).await {
+                                        if !self.close_provider_session(session, &event_tx, &launch, &record.worktree_path).await {
                                             return;
                                         }
                                         let receipt = publish_agent_receipt(
@@ -2003,7 +2005,7 @@ impl AutonomousWorker {
                                         return;
                                     }
                                     TurnOutcome::Interrupted { reason } => {
-                                        if !self.close_provider_session(session, &event_tx, &launch).await {
+                                        if !self.close_provider_session(session, &event_tx, &launch, &record.worktree_path).await {
                                             return;
                                         }
                                         let receipt = publish_agent_receipt(
@@ -2031,7 +2033,7 @@ impl AutonomousWorker {
         // run `after_run` hook best-effort (per §9.4), then enter `Verifying` and run configured
         // verification commands under `symphony __worker-supervisor`.
         if !self
-            .close_provider_session(session, &event_tx, &launch)
+            .close_provider_session(session, &event_tx, &launch, &record.worktree_path)
             .await
         {
             return;
@@ -2354,7 +2356,9 @@ impl AutonomousWorker {
                     .evidence_path
                     .as_deref()
                     .and_then(|path| ReviewRecord::load(path).ok())
-                    .filter(|evidence| evidence.passed)
+                    .filter(|evidence| {
+                        evidence.passed && evidence.generation == rec.current_generation
+                    })
                     .and_then(|evidence| evidence.handoff()),
                 _ => None,
             };
@@ -2490,9 +2494,13 @@ impl AutonomousWorker {
         session: Box<dyn Session>,
         event_tx: &mpsc::Sender<WorkerEventEnvelope>,
         launch: &WorkerLaunch,
+        worktree_path: &Path,
     ) -> bool {
         let reason = match tokio::time::timeout(CLOSE_TIMEOUT, session.close()).await {
-            Ok(Ok(())) => return true,
+            Ok(Ok(())) => {
+                remove_worktree_tmp(worktree_path);
+                return true;
+            }
             Ok(Err(error)) => format!("could not confirm provider teardown: {error}"),
             Err(_) => "provider teardown timed out".to_owned(),
         };
@@ -2681,7 +2689,7 @@ pub async fn run_verification_suite(
             task_id.as_str(),
             generation
         ));
-        let env = trusted_minimal_env(None, None);
+        let env = verification_env();
         let sup_spec = SupervisorLaunchSpec {
             task_id: task_id.clone(),
             generation,
@@ -2850,20 +2858,88 @@ fn publish_agent_receipt(
     write_teardown_receipt_durable(receipt_path, &doc).ok()
 }
 
+fn remove_worktree_tmp(worktree_path: &Path) {
+    let wt_tmp = worktree_path.join(".symphony-tmp");
+    if fs::symlink_metadata(&wt_tmp)
+        .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+    {
+        let _ = fs::remove_dir_all(&wt_tmp);
+    }
+}
+
+const VERIFICATION_ENV_ALLOWLIST: &[&str] = &[
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "USER",
+    "LOGNAME",
+    "RUSTUP_HOME",
+    "CARGO_HOME",
+    "RUSTUP_TOOLCHAIN",
+    "GOPATH",
+    "GOMODCACHE",
+    "GOCACHE",
+    "VIRTUAL_ENV",
+];
+
+fn verification_env() -> BTreeMap<String, String> {
+    verification_env_from(|key| env::var_os(key))
+}
+
+fn verification_env_from(get: impl Fn(&str) -> Option<OsString>) -> BTreeMap<String, String> {
+    let non_empty = |key: &str| get(key).filter(|val| !val.is_empty());
+    let home = non_empty("HOME").map(PathBuf::from);
+    let mut env = trusted_minimal_env(home.as_deref(), None);
+    if let Some(path) = non_empty("PATH").and_then(|val| val.into_string().ok()) {
+        env.insert("PATH".to_owned(), path);
+    }
+    for &key in VERIFICATION_ENV_ALLOWLIST {
+        if let Some(val) = non_empty(key).and_then(|val| val.into_string().ok()) {
+            env.insert(key.to_owned(), val);
+        }
+    }
+    env
+}
+
 fn resolve_verifier_program(program: &str) -> PathBuf {
+    resolve_verifier_program_in(program, env::var_os("PATH").as_deref())
+}
+
+fn resolve_verifier_program_in(program: &str, path_var: Option<&OsStr>) -> PathBuf {
     let path = Path::new(program);
     if path.components().count() > 1 {
         return path.to_path_buf();
     }
-    if let Some(paths) = env::var_os("PATH") {
-        for dir in env::split_paths(&paths) {
+    if let Some(paths) = path_var {
+        for dir in env::split_paths(paths) {
             let candidate = dir.join(path);
-            if candidate.is_file() {
-                return fs::canonicalize(&candidate).unwrap_or(candidate);
+            if is_executable_file(&candidate) {
+                // Canonicalize only the directory so multicall symlinks (cargo -> rustup) keep argv[0].
+                return fs::canonicalize(&dir)
+                    .map(|d| d.join(path))
+                    .unwrap_or_else(|_| std::path::absolute(&candidate).unwrap_or(candidate));
             }
         }
     }
     path.to_path_buf()
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 fn classify_stop_cmd(cmd: Option<WorkerCommand>) -> (bool, bool) {
@@ -3693,5 +3769,71 @@ Task {{ issue.identifier }}: {{ issue.title }}
                 || err.to_string().contains("accepted clean checkpoint"),
             "unexpected error: {err:#}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_verifier_program_preserves_symlinks_and_skips_non_executables() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_first = tmp.path().join("first");
+        let dir_second = tmp.path().join("second");
+        fs::create_dir_all(&dir_first).unwrap();
+        fs::create_dir_all(&dir_second).unwrap();
+
+        // Non-executable file in first PATH entry must be skipped.
+        let non_exec = dir_first.join("fake-cargo");
+        fs::write(&non_exec, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let target_bin = tmp.path().join("rustup-real");
+        fs::write(&target_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&target_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let symlink_cargo = dir_second.join("fake-cargo");
+        std::os::unix::fs::symlink(&target_bin, &symlink_cargo).unwrap();
+
+        let path_env = env::join_paths([&dir_first, &dir_second]).unwrap();
+        let resolved = resolve_verifier_program_in("fake-cargo", Some(path_env.as_os_str()));
+        let expected = fs::canonicalize(&dir_second).unwrap().join("fake-cargo");
+        assert_eq!(resolved, expected);
+        assert_eq!(
+            resolved.file_name().and_then(|n| n.to_str()),
+            Some("fake-cargo")
+        );
+    }
+
+    #[test]
+    fn verification_env_forwards_toolchain_vars_and_drops_secrets() {
+        let env_map = verification_env_from(|key| match key {
+            "HOME" => Some(OsString::from("/Users/dev")),
+            "PATH" => Some(OsString::from("/Users/dev/.cargo/bin:/usr/bin:/bin")),
+            "TMPDIR" => Some(OsString::from("/tmp/work")),
+            "CARGO_HOME" => Some(OsString::from("/Users/dev/.cargo")),
+            "RUSTUP_HOME" => Some(OsString::from("/Users/dev/.rustup")),
+            "OPENAI_API_KEY" => Some(OsString::from("sk-secret-openai")),
+            "SYMPHONY_JIRA_API_TOKEN" => Some(OsString::from("jira-secret")),
+            _ => None,
+        });
+        assert_eq!(env_map.get("HOME").map(String::as_str), Some("/Users/dev"));
+        assert_eq!(
+            env_map.get("PATH").map(String::as_str),
+            Some("/Users/dev/.cargo/bin:/usr/bin:/bin")
+        );
+        assert_eq!(env_map.get("TMPDIR").map(String::as_str), Some("/tmp/work"));
+        assert_eq!(
+            env_map.get("CARGO_HOME").map(String::as_str),
+            Some("/Users/dev/.cargo")
+        );
+        assert_eq!(
+            env_map.get("RUSTUP_HOME").map(String::as_str),
+            Some("/Users/dev/.rustup")
+        );
+        assert_eq!(
+            env_map.get("GIT_CONFIG_GLOBAL").map(String::as_str),
+            Some("/dev/null")
+        );
+        assert!(!env_map.contains_key("OPENAI_API_KEY"));
+        assert!(!env_map.contains_key("SYMPHONY_JIRA_API_TOKEN"));
     }
 }

@@ -1121,6 +1121,7 @@ pub(crate) async fn run_service_with_registry(
         .context("failed to resolve current symphony executable for supervisor")?;
 
     // 4. Only the lock holder may remove a stale socket and bind the private control socket.
+    crate::project::validate_socket_path(&paths.socket_path)?;
     if paths.socket_path.exists() {
         let _ = fs::remove_file(&paths.socket_path);
     }

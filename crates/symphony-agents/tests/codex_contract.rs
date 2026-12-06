@@ -798,3 +798,61 @@ async fn codex_workspace_write_network_and_approval() {
         Err(AgentError::PermissionDenied { message }) if message.contains("thread/start")
     ));
 }
+
+#[tokio::test]
+async fn codex_worktree_tmpdir_lifecycle_and_symlink_refusal() {
+    // 1. Writable session creates `.symphony-tmp` inside the worktree and removes it on close.
+    let writable = Fixture::new("standard", Duration::from_secs(4));
+    let wt_tmp = writable.context.worktree_path.join(".symphony-tmp");
+    assert!(!wt_tmp.exists());
+    let mut session = writable.open().await;
+    assert!(wt_tmp.is_dir());
+    session
+        .start_turn(TurnInput::Initial {
+            prompt: "initial prompt".into(),
+            controller_feedback: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        completed(&mut *session).await,
+        TurnOutcome::Completed { .. }
+    ));
+    session.close().await.unwrap();
+    writable.eof();
+    assert!(!wt_tmp.exists(), ".symphony-tmp must be removed on close");
+
+    // 2. Read-only session does not create `.symphony-tmp` in the worktree.
+    let mut ro = Fixture::new("read_only_write", Duration::from_secs(4));
+    ro.context.read_only = true;
+    let ro_tmp = ro.context.worktree_path.join(".symphony-tmp");
+    let mut ro_session = ro.open().await;
+    assert!(
+        !ro_tmp.exists(),
+        "read-only session must not create .symphony-tmp"
+    );
+    start(&mut *ro_session).await;
+    assert!(matches!(
+        completed(&mut *ro_session).await,
+        TurnOutcome::Completed { .. }
+    ));
+    ro_session.close().await.unwrap();
+    ro.eof();
+
+    // 3. Pre-existing `.symphony-tmp` symlink or regular file is refused before launching Codex.
+    let symlink_fixture = Fixture::new("standard", Duration::from_secs(4));
+    let symlink_tmp = symlink_fixture.context.worktree_path.join(".symphony-tmp");
+    std::os::unix::fs::symlink("/tmp", &symlink_tmp).unwrap();
+    assert!(matches!(
+        symlink_fixture.agent.open(symlink_fixture.context.clone()).await,
+        Err(AgentError::PermissionDenied { message }) if message.contains("symlink")
+    ));
+
+    let file_fixture = Fixture::new("standard", Duration::from_secs(4));
+    let file_tmp = file_fixture.context.worktree_path.join(".symphony-tmp");
+    fs::write(&file_tmp, "not a directory").unwrap();
+    assert!(matches!(
+        file_fixture.agent.open(file_fixture.context.clone()).await,
+        Err(AgentError::PermissionDenied { message }) if message.contains("not a directory")
+    ));
+}

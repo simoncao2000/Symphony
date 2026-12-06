@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -857,9 +857,13 @@ impl WorktreeManager {
                 detail: "no dependency commits supplied".to_owned(),
             });
         };
+        let mut seen = HashSet::from([first.clone()]);
         let mut current = first.clone();
         let git_dir_arg = format!("--git-dir={}", self.git_common_dir.display());
         for next in iter {
+            if !seen.insert(next.clone()) {
+                continue;
+            }
             let merged_tree = run_git_capture(
                 &self.git_bin,
                 &[&git_dir_arg, "merge-tree", "--write-tree", &current, next],
@@ -924,6 +928,21 @@ impl WorktreeManager {
                 ),
             });
         }
+        Ok(())
+    }
+
+    /// Removes an ephemeral worktree (such as a disposable planner worktree) and deletes its
+    /// `refs/heads/symphony/<task_id>` branch ref so temporary runs leave no dangling branches.
+    pub fn remove_worktree_and_branch(&self, record: &WorktreeRecord) -> Result<(), WorktreeError> {
+        self.remove_worktree(record)?;
+        validate_task_key(record.task_id.as_str())?;
+        let git_dir_arg = format!("--git-dir={}", self.git_common_dir.display());
+        let branch_ref = format!("refs/heads/symphony/{}", record.task_id.as_str());
+        run_git_capture(
+            &self.git_bin,
+            &[&git_dir_arg, "update-ref", "-d", &branch_ref],
+            None,
+        )?;
         Ok(())
     }
 }
@@ -1170,10 +1189,16 @@ fn run_git_capture_bytes(
     })?;
 
     if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let detail = if stderr.is_empty() {
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        } else {
+            stderr
+        };
         return Err(WorktreeError::GitCommandFailed {
             args: args.join(" "),
             status: output.status.code(),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            stderr: detail,
         });
     }
 

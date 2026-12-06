@@ -79,6 +79,7 @@ pub async fn ensure_service(
     paths: &ProjectPaths,
     state_dir_override: Option<&Path>,
 ) -> Result<Option<u32>> {
+    crate::project::validate_socket_path(&paths.socket_path)?;
     let deadline = Instant::now() + READY_TIMEOUT;
     let mut child: Option<Child> = None;
     let mut child_failed = false;

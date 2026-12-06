@@ -113,7 +113,7 @@ enum Command {
         json: bool,
     },
 
-    /// Queue a local task from requirement text or a Markdown plan file without invoking a model.
+    /// Queue work from an idea (planned into parallel steps when long) or a Markdown plan file.
     Run {
         /// Requirement text (mutually exclusive with `--plan`).
         #[arg(
@@ -1626,33 +1626,53 @@ fn print_split_run_result(view: &PlanRunView, json: bool) -> Result<()> {
 
 async fn run_quick_task(paths: &ProjectPaths, args: QuickRunArgs) -> Result<()> {
     if args.plan.is_none()
-        && !args.no_plan
         && let Some(requirement) = args.requirement.as_deref()
-        && (args.force_plan || planner::should_plan(requirement))
     {
-        // A keyed replay never re-plans: an earlier run (planned or fallback) owns the key.
+        // Check keyed run ownership before gating on `--no-plan` or idea length so
+        // replays never create a standalone duplicate alongside existing `K-1..K-n` subtasks.
         let existing = match args.idempotency_key.as_deref() {
             Some(raw) => lookup_keyed_run(paths, &normalize_split_idempotency_base(raw)?).await?,
             None => (KeyedRunLookup::Missing, false),
         };
         match existing {
             (KeyedRunLookup::Plan { tasks }, service_running) => {
+                if args.no_plan {
+                    bail!(
+                        "idempotency_conflict: key `{}` belongs to a planned run and cannot be replayed with `--no-plan`",
+                        args.idempotency_key.as_deref().unwrap_or_default().trim()
+                    );
+                }
                 return replay_run_plan(paths, &args, requirement, tasks, service_running).await;
             }
-            // Replay or conflict through the single-task path below.
+            // Replay or conflict through the single-task path below without planning.
             (KeyedRunLookup::Single, _) => {}
             (KeyedRunLookup::Missing, _) => {
-                let workflow = Workflow::load(&paths.workflow_path)
-                    .context("failed to load WORKFLOW.md for planning")?
-                    .with_default_workspace_root(&paths.state_dir.join("worktrees"));
-                let repo_dir = paths
-                    .workflow_path
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .to_path_buf();
-                let source = planner::AgentPlanSource { workflow, repo_dir };
-                if let Some(plan) = planner::plan_or_none(source.propose(requirement).await) {
-                    return submit_run_plan(paths, &args, requirement, plan).await;
+                if !args.no_plan && (args.force_plan || planner::should_plan(requirement)) {
+                    let plan_result = match Workflow::load(&paths.workflow_path) {
+                        Ok(loaded) => {
+                            if loaded.config.tracker.kind == TrackerKind::Jira {
+                                bail!(
+                                    "`run` is only supported for the local tracker; the Jira tracker is read-only"
+                                );
+                            }
+                            let workflow = loaded
+                                .with_default_workspace_root(&paths.state_dir.join("worktrees"));
+                            let repo_dir = paths
+                                .workflow_path
+                                .parent()
+                                .filter(|p| !p.as_os_str().is_empty())
+                                .unwrap_or_else(|| Path::new("."))
+                                .to_path_buf();
+                            let source = planner::AgentPlanSource { workflow, repo_dir };
+                            source.propose(requirement).await
+                        }
+                        Err(err) => {
+                            Err(format!("failed to load WORKFLOW.md for planning: {err:#}"))
+                        }
+                    };
+                    if let Some(plan) = planner::plan_or_none(plan_result) {
+                        return submit_run_plan(paths, &args, requirement, plan).await;
+                    }
                 }
             }
         }
@@ -1833,6 +1853,29 @@ async fn run_quick_task(paths: &ProjectPaths, args: QuickRunArgs) -> Result<()> 
     print_single_run_result(&view, args.json)
 }
 
+fn format_planned_step_description(
+    plan_title: &str,
+    plan_description: &str,
+    step_index: usize,
+    step_count: usize,
+    step_description: &str,
+) -> String {
+    let mut out = format!(
+        "Step {step_index} of {step_count} in plan \"{plan_title}\". Do only this step; other steps run separately."
+    );
+    let step_body = step_description.trim();
+    if !step_body.is_empty() {
+        out.push_str("\n\nThis step:\n");
+        out.push_str(step_body);
+    }
+    let plan_body = plan_description.trim();
+    if !plan_body.is_empty() {
+        out.push_str("\n\nPlan context (background only; do not implement other steps):\n");
+        out.push_str(plan_body);
+    }
+    out
+}
+
 /// Creates one task per plan step in a single transaction, wiring `depends_on` indices to
 /// the derived idempotency keys of earlier steps. All steps share one plan ownership so the
 /// scheduler auto-accepts every non-final step and leaves exactly one `HumanReview`.
@@ -1843,7 +1886,16 @@ async fn submit_run_plan(
     plan: planner::Plan,
 ) -> Result<()> {
     let total = plan.steps.len();
-    let digest = planner::idea_digest(requirement);
+    let digest = planner::run_plan_digest(
+        requirement,
+        args.priority,
+        &args.labels,
+        &args.deps,
+        args.provider.as_ref(),
+        args.category.as_ref(),
+        args.mode,
+        args.review,
+    );
     let base_key = match args.idempotency_key.as_deref() {
         Some(raw) => normalize_split_idempotency_base(raw)?,
         None => format!("plan-{}", uuid::Uuid::new_v4()),
@@ -1857,13 +1909,13 @@ async fn submit_run_plan(
         for dep in &step.depends_on {
             dependencies.push(format!("{base_key}-{}", dep + 1));
         }
-        let description = if step.description.trim().is_empty() {
-            plan.description.clone()
-        } else if plan.description.trim().is_empty() {
-            step.description.clone()
-        } else {
-            format!("{}\n\n{}", plan.description, step.description)
-        };
+        let description = format_planned_step_description(
+            &plan.title,
+            &plan.description,
+            index + 1,
+            total,
+            &step.description,
+        );
         items.push((
             CreateTaskInput {
                 idempotency_key: Some(format!("{base_key}-{}", index + 1)),
@@ -1918,7 +1970,17 @@ async fn replay_run_plan(
         .first()
         .and_then(|task| task.chain)
         .map_or(tasks.len(), |chain| chain.count);
-    preflight_plan_split(paths, &base_key, count, &planner::idea_digest(requirement)).await?;
+    let digest = planner::run_plan_digest(
+        requirement,
+        args.priority,
+        &args.labels,
+        &args.deps,
+        args.provider.as_ref(),
+        args.category.as_ref(),
+        args.mode,
+        args.review,
+    );
+    preflight_plan_split(paths, &base_key, count, &digest).await?;
     let plan_view = PlanRunView {
         service_running,
         split: true,

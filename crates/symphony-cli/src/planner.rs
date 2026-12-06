@@ -11,9 +11,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use symphony_core::{
-    AdapterBuildContext, Attempt, AuthorizedExecution, BaseRef, FinalResultStatus, RunContext,
-    Session, SessionEvent, TaskId, TrackerId, TurnInput, TurnOutcome, Workflow, WorktreeManager,
-    redact_and_bound,
+    AdapterBuildContext, Attempt, AuthorizedExecution, BaseRef, ExecutionMode, FinalResultStatus,
+    ProviderId, RunContext, Session, SessionEvent, TaskCategory, TaskId, TrackerId, TurnInput,
+    TurnOutcome, Workflow, WorktreeManager, redact_and_bound,
 };
 
 use crate::evidence::strip_controls;
@@ -249,10 +249,75 @@ fn topological_order(steps: &[PlanStep]) -> Result<Vec<usize>, PlanError> {
 
 /// Stable digest of the idea a planned run was created from. Keyed replays compare it
 /// without re-planning, because a second planner call may propose a different plan.
+#[cfg(test)]
 pub fn idea_digest(requirement: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"symphony-run-idea-v1\0");
     hasher.update(requirement.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
+/// Stable digest of a keyed planned run including its run-level dispatch parameters.
+/// Keyed replays with a changed `--priority`, `--label`, `--dep`, `--provider`,
+/// `--category`, `--mode`, or `--review` produce a different digest and fail closed.
+#[allow(clippy::too_many_arguments)]
+pub fn run_plan_digest(
+    requirement: &str,
+    priority: Option<u8>,
+    labels: &[String],
+    deps: &[String],
+    provider: Option<&ProviderId>,
+    category: Option<&TaskCategory>,
+    mode: Option<ExecutionMode>,
+    review: bool,
+) -> String {
+    fn write_len_str(hasher: &mut Sha256, value: &str) {
+        hasher.update((value.len() as u64).to_le_bytes());
+        hasher.update(value.as_bytes());
+    }
+    fn write_opt_str(hasher: &mut Sha256, value: Option<&str>) {
+        match value {
+            Some(v) => {
+                hasher.update([1]);
+                write_len_str(hasher, v);
+            }
+            None => hasher.update([0]),
+        }
+    }
+    fn normalized_list(values: &[String]) -> BTreeSet<String> {
+        values.iter().map(|v| v.trim().to_owned()).collect()
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"symphony-run-plan-v2\0");
+    write_len_str(&mut hasher, requirement);
+    match priority {
+        Some(p) => hasher.update([1, p]),
+        None => hasher.update([0, 0]),
+    }
+    let norm_labels = normalized_list(labels);
+    hasher.update((norm_labels.len() as u64).to_le_bytes());
+    for label in &norm_labels {
+        write_len_str(&mut hasher, label);
+    }
+    let norm_deps = normalized_list(deps);
+    hasher.update((norm_deps.len() as u64).to_le_bytes());
+    for dep in &norm_deps {
+        write_len_str(&mut hasher, dep);
+    }
+    write_opt_str(&mut hasher, provider.map(ProviderId::as_str));
+    write_opt_str(&mut hasher, category.map(TaskCategory::as_str));
+    let mode_str = mode.map(|m| m.to_string());
+    write_opt_str(&mut hasher, mode_str.as_deref());
+    hasher.update([u8::from(review)]);
+
     hasher
         .finalize()
         .iter()
@@ -316,8 +381,8 @@ impl AgentPlanSource {
                 requirement,
             )
             .await;
-        if let Err(err) = manager.remove_worktree(&record) {
-            tracing::warn!(error = %err, "failed to remove planner worktree");
+        if let Err(err) = manager.remove_worktree_and_branch(&record) {
+            tracing::warn!(error = %err, "failed to remove planner worktree and branch");
         }
         result
     }
@@ -450,7 +515,9 @@ Reply with exactly one JSON object and no markdown fences. The object must have 
 Rules:
 - `depends_on` holds zero-based indices of earlier steps. Use [] for independent steps.
 - Steps that do not depend on each other run in parallel; prefer independent steps when possible.
+- Parallel steps (steps without a dependency path between them) are merged automatically with Git; they MUST modify disjoint files (for example, separate modules or files). Each step also runs the test suite on its own branch before merging, so if two steps must both edit a shared registration or manifest file (such as `src/lib.rs`, `mod.rs`, `index.ts`, `Cargo.toml`, `package.json`, or `__init__.py`) to compile or run their tests, make one depend on the other (or set up shared scaffolding in an earlier root step, or keep parallel steps to genuinely independent files such as separate integration tests, examples, binaries, docs, or independent workspace crates).
 - The last step must depend (directly or transitively) on all other steps.
+- Keep top-level `description` to short background context only. Put actionable requirements only in the step that owns them, and scope each step strictly to its own work.
 - Each description must be self-contained: state the files or behavior to change and the expected result.
 - Do not merge, push, or ask questions. Plan only.
 
@@ -573,6 +640,159 @@ mod tests {
     fn idea_digest_is_stable_and_idea_sensitive() {
         assert_eq!(idea_digest("ship it"), idea_digest("ship it"));
         assert_ne!(idea_digest("ship it"), idea_digest("ship it now"));
+    }
+
+    #[test]
+    fn planner_prompt_requires_disjoint_parallel_files_and_step_scoping() {
+        let prompt = planner_prompt("Add sub and mul modules");
+        assert!(
+            prompt.contains("disjoint files"),
+            "prompt must require disjoint files for parallel steps: {prompt}"
+        );
+        assert!(
+            prompt.contains("shared registration or manifest file"),
+            "prompt must warn about shared registration/manifest files: {prompt}"
+        );
+        assert!(
+            prompt.contains("short background context only"),
+            "prompt must restrict top-level description to background: {prompt}"
+        );
+    }
+
+    #[test]
+    fn run_plan_digest_detects_option_changes_and_ignores_label_dep_order() {
+        let provider_a = ProviderId::new("codex").unwrap();
+        let provider_b = ProviderId::new("claude").unwrap();
+        let category_a = TaskCategory::new("docs").unwrap();
+        let category_b = TaskCategory::new("code").unwrap();
+
+        let base = run_plan_digest(
+            "ship it",
+            Some(2),
+            &["b".to_owned(), " a ".to_owned(), "a".to_owned()],
+            &["SYM-2".to_owned(), "SYM-1".to_owned()],
+            Some(&provider_a),
+            Some(&category_a),
+            Some(ExecutionMode::Auto),
+            false,
+        );
+        // Reordered / whitespace-padded / duplicate labels and deps normalize identically.
+        let reordered = run_plan_digest(
+            "ship it",
+            Some(2),
+            &["a".to_owned(), "b".to_owned()],
+            &[" SYM-1 ".to_owned(), "SYM-2".to_owned(), "SYM-1".to_owned()],
+            Some(&provider_a),
+            Some(&category_a),
+            Some(ExecutionMode::Auto),
+            false,
+        );
+        assert_eq!(base, reordered);
+
+        assert_ne!(
+            base,
+            run_plan_digest(
+                "ship it now",
+                Some(2),
+                &["a".to_owned(), "b".to_owned()],
+                &["SYM-1".to_owned(), "SYM-2".to_owned()],
+                Some(&provider_a),
+                Some(&category_a),
+                Some(ExecutionMode::Auto),
+                false,
+            )
+        );
+        assert_ne!(
+            base,
+            run_plan_digest(
+                "ship it",
+                Some(1),
+                &["a".to_owned(), "b".to_owned()],
+                &["SYM-1".to_owned(), "SYM-2".to_owned()],
+                Some(&provider_a),
+                Some(&category_a),
+                Some(ExecutionMode::Auto),
+                false,
+            )
+        );
+        assert_ne!(
+            base,
+            run_plan_digest(
+                "ship it",
+                Some(2),
+                &["a".to_owned(), "c".to_owned()],
+                &["SYM-1".to_owned(), "SYM-2".to_owned()],
+                Some(&provider_a),
+                Some(&category_a),
+                Some(ExecutionMode::Auto),
+                false,
+            )
+        );
+        assert_ne!(
+            base,
+            run_plan_digest(
+                "ship it",
+                Some(2),
+                &["a".to_owned(), "b".to_owned()],
+                &["SYM-1".to_owned(), "SYM-3".to_owned()],
+                Some(&provider_a),
+                Some(&category_a),
+                Some(ExecutionMode::Auto),
+                false,
+            )
+        );
+        assert_ne!(
+            base,
+            run_plan_digest(
+                "ship it",
+                Some(2),
+                &["a".to_owned(), "b".to_owned()],
+                &["SYM-1".to_owned(), "SYM-2".to_owned()],
+                Some(&provider_b),
+                Some(&category_a),
+                Some(ExecutionMode::Auto),
+                false,
+            )
+        );
+        assert_ne!(
+            base,
+            run_plan_digest(
+                "ship it",
+                Some(2),
+                &["a".to_owned(), "b".to_owned()],
+                &["SYM-1".to_owned(), "SYM-2".to_owned()],
+                Some(&provider_a),
+                Some(&category_b),
+                Some(ExecutionMode::Auto),
+                false,
+            )
+        );
+        assert_ne!(
+            base,
+            run_plan_digest(
+                "ship it",
+                Some(2),
+                &["a".to_owned(), "b".to_owned()],
+                &["SYM-1".to_owned(), "SYM-2".to_owned()],
+                Some(&provider_a),
+                Some(&category_a),
+                Some(ExecutionMode::Supervised),
+                false,
+            )
+        );
+        assert_ne!(
+            base,
+            run_plan_digest(
+                "ship it",
+                Some(2),
+                &["a".to_owned(), "b".to_owned()],
+                &["SYM-1".to_owned(), "SYM-2".to_owned()],
+                Some(&provider_a),
+                Some(&category_a),
+                Some(ExecutionMode::Auto),
+                true,
+            )
+        );
     }
 
     #[test]
