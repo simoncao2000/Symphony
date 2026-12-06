@@ -1,4 +1,5 @@
 use std::io::{self, IsTerminal};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
@@ -14,9 +15,12 @@ use crate::{
     set_task_priority, show_task, start_task, submit_local_task_add,
 };
 
+mod detail;
+mod plan;
 mod render;
 #[cfg(test)]
 mod tests;
+mod theme;
 
 const REFRESH_INTERVAL: Duration = Duration::from_millis(1500);
 const IPC_DEADLINE: Duration = Duration::from_secs(2);
@@ -31,6 +35,52 @@ struct App {
     dialog: Dialog,
     notice: String,
     refresh_error: Option<String>,
+    view: View,
+    menu: Option<Menu>,
+    filter: Filter,
+    /// `NO_COLOR` was set: keep layout and bold, drop colour.
+    no_color: bool,
+    project: Option<PathBuf>,
+    refreshed_at: Option<Instant>,
+}
+
+/// The full-screen pane over the task list. `List` is the calm default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum View {
+    #[default]
+    List,
+    Detail,
+    Plan,
+    Usage,
+    Help,
+}
+
+impl View {
+    /// Tab cycles detail, plan and usage.
+    fn next(self) -> Self {
+        match self {
+            Self::Detail => Self::Plan,
+            Self::Plan => Self::Usage,
+            Self::List | Self::Usage | Self::Help => Self::Detail,
+        }
+    }
+}
+
+/// The which-key panel opened by the Space leader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Menu {
+    Leader,
+    Tasks,
+    Filter,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Filter {
+    #[default]
+    All,
+    NeedsYou,
+    Running,
+    Done,
 }
 
 #[derive(Default)]
@@ -113,16 +163,41 @@ impl App {
         }
     }
 
+    /// Rows the arrow keys walk: the plan's steps in the plan view, else the visible list.
+    fn navigable(&self) -> Vec<&TaskView> {
+        if self.view == View::Plan {
+            let steps = plan::steps(&self.tasks, self.selected_id.as_ref());
+            if !steps.is_empty() {
+                return steps;
+            }
+        }
+        render::display_order(&self.tasks, self.filter)
+    }
+
     fn move_selection(&mut self, offset: isize) {
-        if let Some(index) = self
-            .tasks
+        let order = self.navigable();
+        let next = match order
             .iter()
             .position(|task| Some(&task.task.id) == self.selected_id.as_ref())
         {
-            let next = index
-                .saturating_add_signed(offset)
-                .min(self.tasks.len() - 1);
-            self.select(Some(self.tasks[next].task.id.clone()));
+            Some(index) => order.get(index.saturating_add_signed(offset).min(order.len() - 1)),
+            None => order.first(),
+        };
+        let next = next.map(|task| task.task.id.clone());
+        if next.is_some() {
+            self.select(next);
+        }
+    }
+
+    /// Keeps the selection on a visible row after a refresh or filter change.
+    fn select_visible(&mut self) {
+        let order = render::display_order(&self.tasks, self.filter);
+        let visible = order
+            .iter()
+            .any(|task| Some(&task.task.id) == self.selected_id.as_ref());
+        if !visible {
+            let first = order.first().map(|task| task.task.id.clone());
+            self.select(first);
         }
     }
 
@@ -130,8 +205,10 @@ impl App {
         let (status, list) = tokio::try_join!(read_status(paths), list_tasks(paths, None))?;
         self.status = Some(status);
         self.tasks = list.tasks;
+        self.project = paths.workflow_path.parent().map(PathBuf::from);
+        self.refreshed_at = Some(Instant::now());
         if self.selected().is_none() {
-            self.select(self.tasks.first().map(|task| task.task.id.clone()));
+            self.select_visible();
         }
         self.detail = match &self.selected_id {
             Some(id) => Some(show_task(paths, id.to_string()).await?),
@@ -232,66 +309,117 @@ impl App {
                 KeyCode::Esc | KeyCode::Char('n') => self.dialog = Dialog::None,
                 _ => {}
             },
-            Dialog::None => match key.code {
-                KeyCode::Up => self.move_selection(-1),
-                KeyCode::Down => self.move_selection(1),
-                KeyCode::PageUp => self.detail_scroll = self.detail_scroll.saturating_sub(5),
-                KeyCode::PageDown => self.detail_scroll = self.detail_scroll.saturating_add(5),
-                KeyCode::Char('a') => {
-                    self.dialog = Dialog::Create {
-                        title: String::new(),
-                        description: String::new(),
-                        editing_description: false,
+            Dialog::None => return self.navigate_key(paths, key).await,
+        }
+        false
+    }
+
+    /// Leader menus, views and the direct shortcuts on the dashboard.
+    async fn navigate_key(&mut self, paths: &ProjectPaths, key: KeyEvent) -> bool {
+        if let Some(menu) = self.menu {
+            self.menu = None;
+            match (menu, key.code) {
+                (Menu::Leader, KeyCode::Char('d')) => self.open(View::Detail),
+                (Menu::Leader, KeyCode::Char('p')) => self.open(View::Plan),
+                (Menu::Leader, KeyCode::Char('u')) => self.open(View::Usage),
+                (Menu::Leader, KeyCode::Char('?')) => self.open(View::Help),
+                (Menu::Leader, KeyCode::Char('t')) => self.menu = Some(Menu::Tasks),
+                (Menu::Leader, KeyCode::Char('f')) => self.menu = Some(Menu::Filter),
+                (Menu::Tasks, KeyCode::Char('a' | 'e' | 'c' | 's' | 'r' | '1'..='4')) => {
+                    return self.action_key(paths, key).await;
+                }
+                (Menu::Filter, KeyCode::Char(code @ ('a' | 'n' | 'r' | 'd'))) => {
+                    self.filter = match code {
+                        'n' => Filter::NeedsYou,
+                        'r' => Filter::Running,
+                        'd' => Filter::Done,
+                        _ => Filter::All,
+                    };
+                    self.view = View::List;
+                    self.select_visible();
+                }
+                // Esc and unknown keys close the panel.
+                _ => {}
+            }
+            return false;
+        }
+        match key.code {
+            KeyCode::Char(' ') => self.menu = Some(Menu::Leader),
+            KeyCode::Enter => self.open(View::Detail),
+            KeyCode::Tab => self.open(self.view.next()),
+            KeyCode::Char('?') => self.open(View::Help),
+            KeyCode::Esc | KeyCode::Char('q') => self.view = View::List,
+            _ => return self.action_key(paths, key).await,
+        }
+        false
+    }
+
+    fn open(&mut self, view: View) {
+        self.view = view;
+        self.detail_scroll = 0;
+    }
+
+    /// The direct task shortcuts, also reachable through `space t`.
+    async fn action_key(&mut self, paths: &ProjectPaths, key: KeyEvent) -> bool {
+        match key.code {
+            KeyCode::Up => self.move_selection(-1),
+            KeyCode::Down => self.move_selection(1),
+            KeyCode::PageUp => self.detail_scroll = self.detail_scroll.saturating_sub(5),
+            KeyCode::PageDown => self.detail_scroll = self.detail_scroll.saturating_add(5),
+            KeyCode::Char('a') => {
+                self.dialog = Dialog::Create {
+                    title: String::new(),
+                    description: String::new(),
+                    editing_description: false,
+                };
+            }
+            KeyCode::Char('e') => {
+                if let Some(view) = self.selected() {
+                    let task = &view.task;
+                    self.dialog = Dialog::Edit {
+                        id: task.id.clone(),
+                        identifier: task.identifier.clone(),
+                        revision: task.revision,
+                        title: task.title.clone(),
+                        priority: task.priority.map(|p| p.to_string()).unwrap_or_default(),
+                        description: task.description.clone().unwrap_or_default(),
+                        field: EditField::Title,
                     };
                 }
-                KeyCode::Char('e') => {
-                    if let Some(view) = self.selected() {
-                        let task = &view.task;
-                        self.dialog = Dialog::Edit {
-                            id: task.id.clone(),
-                            identifier: task.identifier.clone(),
-                            revision: task.revision,
-                            title: task.title.clone(),
-                            priority: task.priority.map(|p| p.to_string()).unwrap_or_default(),
-                            description: task.description.clone().unwrap_or_default(),
-                            field: EditField::Title,
-                        };
-                    }
+            }
+            KeyCode::Char('c') => {
+                if let Some(task) = self.selected() {
+                    self.dialog = Dialog::Cancel {
+                        id: task.task.id.clone(),
+                        identifier: task.task.identifier.clone(),
+                    };
                 }
-                KeyCode::Char('c') => {
-                    if let Some(task) = self.selected() {
-                        self.dialog = Dialog::Cancel {
-                            id: task.task.id.clone(),
-                            identifier: task.task.identifier.clone(),
-                        };
-                    }
+            }
+            KeyCode::Char(character @ '1'..='4') => {
+                if let Some(task) = self.selected() {
+                    let priority = character as u8 - b'0';
+                    let result = prioritize(paths, task, priority).await;
+                    self.report(result, "Priority updated");
+                    return true;
                 }
-                KeyCode::Char(character @ '1'..='4') => {
-                    if let Some(task) = self.selected() {
-                        let priority = character as u8 - b'0';
-                        let result = prioritize(paths, task, priority).await;
-                        self.report(result, "Priority updated");
-                        return true;
-                    }
+            }
+            KeyCode::Char('s') => {
+                if let Some(task) = self.selected() {
+                    let result =
+                        start_task(paths, task.task.id.to_string(), Some(task.task.revision))
+                            .await
+                            .map(|view| view.task.id);
+                    self.report(result, "Draft started");
+                    return true;
                 }
-                KeyCode::Char('s') => {
-                    if let Some(task) = self.selected() {
-                        let result =
-                            start_task(paths, task.task.id.to_string(), Some(task.task.revision))
-                                .await
-                                .map(|view| view.task.id);
-                        self.report(result, "Draft started");
-                        return true;
-                    }
+            }
+            KeyCode::Char('r') => {
+                if let Some(id) = self.selected_id.clone() {
+                    self.report(retry(paths, id).await, "Retry requested");
+                    return true;
                 }
-                KeyCode::Char('r') => {
-                    if let Some(id) = self.selected_id.clone() {
-                        self.report(retry(paths, id).await, "Retry requested");
-                        return true;
-                    }
-                }
-                _ => {}
-            },
+            }
+            _ => {}
         }
         false
     }
@@ -400,7 +528,10 @@ where
     B::Error: Send + Sync + 'static,
     F: FnMut(Duration) -> io::Result<Option<Event>>,
 {
-    let mut app = App::default();
+    let mut app = App {
+        no_color: std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()),
+        ..App::default()
+    };
     let mut next_refresh = Instant::now();
     loop {
         if Instant::now() >= next_refresh {
@@ -416,7 +547,10 @@ where
             && key.kind == KeyEventKind::Press
         {
             if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)
-                || key.code == KeyCode::Char('q') && matches!(app.dialog, Dialog::None)
+                || key.code == KeyCode::Char('q')
+                    && matches!(app.dialog, Dialog::None)
+                    && app.menu.is_none()
+                    && app.view == View::List
             {
                 return Ok(());
             }
