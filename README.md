@@ -388,6 +388,7 @@ The effective mode resolves as task, then project, then global, then `auto`.
 | Up, Down | Select a task. |
 | Page Up, Page Down | Scroll the detail pane. |
 | `a` | Add a task. Tab switches fields, F2 saves, Esc closes. |
+| `e` | Edit the selected task's title, priority, and description. Tab switches fields, F2 saves, Esc closes. Refusals, such as a claimed task or one in review, show in the status line. |
 | `1` to `4` | Set priority. |
 | `s` | Start the selected draft. |
 | `c` | Cancel the selected task. Confirm with `y`. |

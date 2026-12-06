@@ -230,7 +230,7 @@ async fn actions_issue_the_same_ipc_as_cli_commands() -> Result<()> {
     let listener = UnixListener::bind(&paths.socket_path)?;
     let server = tokio::spawn(async move {
         let mut received = Vec::new();
-        for _ in 0..10 {
+        for _ in 0..12 {
             let (stream, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(stream);
             let mut line = String::new();
@@ -249,7 +249,19 @@ async fn actions_issue_the_same_ipc_as_cli_commands() -> Result<()> {
             create(&paths, "New task".into(), "First\nSecond".into()).await,
             prioritize(&paths, &task, 2).await,
             cancel(&paths, id.clone()).await,
-            retry(&paths, id).await,
+            retry(&paths, id.clone()).await,
+            edit(
+                &paths,
+                id,
+                EditTaskInput {
+                    title: Some("Edited".into()),
+                    description: Some("New body".into()),
+                    priority: Some(2),
+                    expected_revision: Some(task.task.revision),
+                    ..EditTaskInput::default()
+                },
+            )
+            .await,
         ] {
             assert_eq!(result.unwrap_err().to_string(), "fixture: exact message");
         }
@@ -261,7 +273,7 @@ async fn actions_issue_the_same_ipc_as_cli_commands() -> Result<()> {
             .await
         );
         assert_eq!(app.notice, "fixture: exact message");
-        let commands: [&[&str]; 5] = [
+        let commands: [&[&str]; 6] = [
             &[
                 "add",
                 "--title",
@@ -278,6 +290,18 @@ async fn actions_issue_the_same_ipc_as_cli_commands() -> Result<()> {
             ],
             &["cancel", &id_string],
             &["retry", &id_string],
+            &[
+                "edit",
+                &id_string,
+                "--title",
+                "Edited",
+                "--description",
+                "New body",
+                "--priority",
+                "2",
+                "--expected-revision",
+                &revision,
+            ],
             &["start", &id_string, "--expected-revision", &revision],
         ];
         for args in commands {
@@ -300,19 +324,157 @@ async fn actions_issue_the_same_ipc_as_cli_commands() -> Result<()> {
     let requests = tokio::time::timeout(Duration::from_secs(5), server).await??;
     for (index, (request, operation)) in requests
         .iter()
-        .take(5)
+        .take(6)
         .zip([
             "task_add",
             "task_priority",
             "task_cancel",
             "task_retry",
+            "task_edit",
             "task_start",
         ])
         .enumerate()
     {
         let tui = serde_json::to_value(request)?;
         assert_eq!(tui["op"], Value::String(operation.into()));
-        assert_eq!(tui, serde_json::to_value(&requests[index + 5])?);
+        assert_eq!(tui, serde_json::to_value(&requests[index + 6])?);
     }
     Ok(())
+}
+
+fn press(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+async fn type_text(app: &mut App, paths: &ProjectPaths, text: &str) {
+    for character in text.chars() {
+        app.handle_key(paths, press(KeyCode::Char(character))).await;
+    }
+}
+
+#[tokio::test]
+async fn edit_form_cycles_fields_and_saves_through_task_edit() -> Result<()> {
+    let dir = tempdir()?;
+    let paths = ProjectPaths::resolve(Some(dir.path().join("state")))?;
+    create(&paths, "Old title".into(), "Old body".into()).await?;
+    let mut app = App::default();
+    app.refresh(&paths).await?;
+    let before = app.selected().unwrap().task.clone();
+
+    app.handle_key(&paths, press(KeyCode::Char('e'))).await;
+    let Dialog::Edit {
+        title,
+        priority,
+        description,
+        field,
+        revision,
+        ..
+    } = &app.dialog
+    else {
+        panic!("`e` must open the edit form");
+    };
+    assert_eq!(
+        (title.as_str(), priority.as_str(), description.as_str()),
+        ("Old title", "", "Old body")
+    );
+    assert_eq!((*field, *revision), (EditField::Title, before.revision));
+    assert!(rendered(&mut app).contains(&format!("Edit {}", before.identifier)));
+
+    for _ in "title".chars() {
+        app.handle_key(&paths, press(KeyCode::Backspace)).await;
+    }
+    type_text(&mut app, &paths, "name").await;
+    // Enter on a single-line field advances; priority accepts only a digit 1–4.
+    app.handle_key(&paths, press(KeyCode::Enter)).await;
+    type_text(&mut app, &paths, "9x3").await;
+    app.handle_key(&paths, press(KeyCode::Tab)).await;
+    app.handle_key(&paths, press(KeyCode::Enter)).await;
+    type_text(&mut app, &paths, "More").await;
+    app.handle_key(&paths, press(KeyCode::BackTab)).await;
+    let Dialog::Edit {
+        title,
+        priority,
+        description,
+        field,
+        ..
+    } = &app.dialog
+    else {
+        panic!("form must stay open while editing");
+    };
+    assert_eq!(
+        (title.as_str(), priority.as_str(), description.as_str()),
+        ("Old name", "3", "Old body\nMore")
+    );
+    assert_eq!(*field, EditField::Priority);
+
+    assert!(app.handle_key(&paths, press(KeyCode::F(2))).await);
+    assert!(matches!(app.dialog, Dialog::None));
+    assert_eq!(app.notice, "Task updated");
+    app.refresh(&paths).await?;
+    let after = &app.selected().unwrap().task;
+    assert_eq!(after.title, "Old name");
+    assert_eq!(after.priority, Some(3));
+    assert_eq!(after.description.as_deref(), Some("Old body\nMore"));
+    assert_eq!(after.revision, before.revision + 1);
+
+    // Esc leaves without saving.
+    app.handle_key(&paths, press(KeyCode::Char('e'))).await;
+    type_text(&mut app, &paths, " discarded").await;
+    app.handle_key(&paths, press(KeyCode::Esc)).await;
+    assert!(matches!(app.dialog, Dialog::None));
+    app.refresh(&paths).await?;
+    assert_eq!(app.selected().unwrap().task.title, "Old name");
+    Ok(())
+}
+
+#[tokio::test]
+async fn edit_refusal_keeps_form_open_and_shows_reason() -> Result<()> {
+    let dir = tempdir()?;
+    let mut paths = ProjectPaths::resolve(Some(dir.path().join("state")))?;
+    paths.workflow_path = local_workflow::write_test_workflow(dir.path());
+    create(&paths, "Running task".into(), String::new()).await?;
+    let service = tokio::spawn(run_service(
+        paths.clone(),
+        paths.workflow_path.clone(),
+        Some(TestWorkerMode::Hold),
+        None,
+    ));
+    let result = async {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !read_status(&paths)
+            .await
+            .is_ok_and(|status| status.service_running && status.counts.active == 1)
+        {
+            ensure!(
+                Instant::now() < deadline && !service.is_finished(),
+                "fixture task did not reach Running"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let mut app = App::default();
+        app.refresh(&paths).await?;
+        app.handle_key(&paths, press(KeyCode::Char('e'))).await;
+        type_text(&mut app, &paths, " edited").await;
+        assert!(app.handle_key(&paths, press(KeyCode::F(2))).await);
+        assert!(
+            app.notice
+                .contains("cannot edit task while it is currently claimed or running"),
+            "{}",
+            app.notice
+        );
+        assert!(matches!(app.dialog, Dialog::Edit { .. }));
+        assert!(rendered(&mut app).contains("cannot edit task while"));
+        app.refresh(&paths).await?;
+        assert_eq!(app.selected().unwrap().task.title, "Running task");
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    if result.is_ok() {
+        run_stop(&paths, "fixture teardown".into(), true).await?;
+        tokio::time::timeout(Duration::from_secs(10), service).await???;
+    } else {
+        service.abort();
+    }
+    result
 }

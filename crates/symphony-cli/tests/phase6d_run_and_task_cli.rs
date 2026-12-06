@@ -2172,3 +2172,98 @@ fn legacy_v2_keyed_replay_succeeds_without_reinitializing_existing_journal_row()
     assert_eq!(show_online["journal"]["journal_revision"], 2);
     svc.stop_cleanly();
 }
+
+/// Decomposed subtasks are created with a setup hold that is released in the same transaction
+/// that writes their Collaborate interaction state, online and offline.
+#[test]
+fn decompose_subtasks_stay_unclaimable_until_interaction_state_commits() {
+    fn find_task<'a>(list: &'a Value, title: &str) -> &'a Value {
+        list["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["task"]["title"] == title)
+            .unwrap_or_else(|| panic!("task `{title}` missing from {list}"))
+    }
+
+    fn check(state_dir: &Path, tag: &str) {
+        let parent = run_cli_json(
+            state_dir,
+            &["task", "add", "--title", &format!("Parent {tag}"), "--json"],
+        );
+        let parent_id = parent["task"]["identifier"].as_str().unwrap().to_owned();
+        let held_key = format!("ws-dec-held-{tag}");
+        let _holder = run_cli_json(
+            state_dir,
+            &[
+                "task",
+                "add",
+                "--title",
+                &format!("Holder {tag}"),
+                "--owner",
+                "human",
+                "--workspace-key",
+                &held_key,
+                "--json",
+            ],
+        );
+        let good_title = format!("Good part {tag}");
+        let bad_title = format!("Blocked part {tag}");
+        let out = run_cli(
+            state_dir,
+            &[
+                "task",
+                "decompose",
+                &parent_id,
+                "--subtask",
+                &format!("{good_title}:agent:ws-dec-ok-{tag}"),
+                "--subtask",
+                &format!("{bad_title}:agent:{held_key}"),
+                "--json",
+            ],
+        );
+        assert!(
+            !out.status.success(),
+            "interaction init must fail on the workspace-key conflict"
+        );
+
+        let list = run_cli_json(state_dir, &["task", "list", "--json"]);
+        // Successful subtask: interaction state and hold release committed together.
+        let good = find_task(&list, &good_title);
+        assert_eq!(good["journal"]["effective_mode"], "collaborate");
+        assert_eq!(good["journal"]["owner"], "agent");
+        assert_eq!(good["journal"]["parent_task_id"], parent["task"]["id"]);
+        assert_eq!(
+            good["journal"]["edit_workspace_key"],
+            format!("ws-dec-ok-{tag}")
+        );
+        assert!(
+            good["task"]["dispatchability"]["reason"]
+                .as_str()
+                .is_none_or(|r| !r.contains("setup pending")),
+            "hold must be released with interaction init: {good}"
+        );
+        // Failed subtask: exists without interaction state, so it must stay unclaimable.
+        let bad = find_task(&list, &bad_title);
+        assert_eq!(bad["journal"], Value::Null);
+        assert_eq!(bad["journal_state"], "Queued");
+        assert_eq!(bad["task"]["dispatchability"]["status"], "ineligible");
+        assert!(
+            bad["task"]["dispatchability"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("setup pending"),
+            "{bad}"
+        );
+    }
+
+    let tmp = tempdir().expect("tempdir");
+    let state_dir = tmp.path().join("state");
+    let workflow_path = write_local_workflow(tmp.path());
+
+    check(&state_dir, "offline");
+
+    let mut svc = ServiceGuard::spawn(&state_dir, &workflow_path, "hold");
+    check(&state_dir, "online");
+    svc.stop_cleanly();
+}

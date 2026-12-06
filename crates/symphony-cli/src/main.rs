@@ -25,14 +25,15 @@ use clap::{Parser, Subcommand};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use symphony_core::{
-    Attempt, ExecutionMode, InteractionDecision, Issue, Journal, ModeChangeReceipt, ProjectDb,
-    ProviderCapabilities, ProviderId, ServiceMetaRecord, SessionMessageOutcome, ShutdownReport,
-    SubtaskSpec, TaskCategory, TaskId, TaskOwner, TaskRouteStatus, Tracker, TrackerId, TrackerKind,
-    TrackerState, Workflow, resolve_effective_mode,
+    Attempt, ExecutionMode, InteractionDecision, Issue, Journal, JournalTaskRecord,
+    ModeChangeReceipt, ProjectDb, ProviderCapabilities, ProviderId, ServiceMetaRecord,
+    SessionMessageOutcome, ShutdownReport, SubtaskSpec, TaskCategory, TaskId, TaskOwner,
+    TaskRouteStatus, Tracker, TrackerId, TrackerKind, TrackerState, Workflow,
+    resolve_effective_mode,
 };
 use symphony_trackers::{
-    CreateTaskInput, DRAFT_INELIGIBLE_REASON, EditTaskInput, JIRA_TRACKER_ID, LOCAL_TRACKER_ID,
-    LocalTracker, LocalTrackerHook, PlanSplitOwnership, TaskInteractionOptions,
+    CreateTaskInput, CreateTaskOutcome, DRAFT_INELIGIBLE_REASON, EditTaskInput, JIRA_TRACKER_ID,
+    LOCAL_TRACKER_ID, LocalTracker, LocalTrackerHook, PlanSplitOwnership, TaskInteractionOptions,
     validate_tracker_config,
 };
 
@@ -1379,39 +1380,117 @@ async fn submit_local_task_add(
                 interaction,
                 args.plan_split,
             )?;
-            // Hold `setup_pending` in `local_tasks.control_json` across interaction setup so a
-            // service starting concurrently or after an init failure cannot claim the task
-            // before metadata commits. Init + setup-hold release commit in ONE SQLite transaction
-            // via `LocalTrackerTxHook`, using the persisted original interaction options.
-            let task = if outcome.task.state != TrackerState::Open {
-                outcome.task
-            } else if outcome.setup_pending {
-                let persisted = outcome.interaction;
-                let meta = journal.get_service_meta_blocking().unwrap_or_default();
-                let resolved =
-                    resolve_effective_mode(persisted.mode, meta.project_mode, meta.global_mode);
-                journal.initialize_task_interaction_atomic_blocking(
-                    tracker.tracker_id(),
-                    &outcome.task.id,
-                    persisted.mode,
-                    resolved.mode,
-                    persisted.owner.unwrap_or_default(),
-                    persisted.parent_task_id,
-                    persisted.workspace_key,
-                    Utc::now(),
-                    tracker.local_tx_hook(),
-                )?;
-                tracker.get_task_blocking(outcome.task.id.as_str())?
-            } else {
-                outcome.task
-            };
+            let replayed = outcome.replayed;
+            let (task, _) = finish_task_setup_blocking(&journal, &tracker, outcome)?;
             Ok(TaskAddView {
                 service_running: false,
-                replayed: outcome.replayed,
+                replayed,
                 task,
             })
         }
         Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
+    }
+}
+
+/// Completes setup for a task created with a setup hold. The hold in `local_tasks.control_json`
+/// keeps a service starting concurrently or after an init failure from claiming the task before
+/// metadata commits. Init + setup-hold release commit in ONE SQLite transaction via
+/// `LocalTrackerTxHook`, using the persisted original interaction options.
+fn finish_task_setup_blocking(
+    journal: &Journal,
+    tracker: &LocalTracker,
+    outcome: CreateTaskOutcome,
+) -> Result<(symphony_core::Task, Option<JournalTaskRecord>)> {
+    if outcome.task.state != TrackerState::Open || !outcome.setup_pending {
+        return Ok((outcome.task, None));
+    }
+    let persisted = outcome.interaction;
+    let meta = journal.get_service_meta_blocking().unwrap_or_default();
+    let resolved = resolve_effective_mode(persisted.mode, meta.project_mode, meta.global_mode);
+    let jrec = journal.initialize_task_interaction_atomic_blocking(
+        tracker.tracker_id(),
+        &outcome.task.id,
+        persisted.mode,
+        resolved.mode,
+        persisted.owner.unwrap_or_default(),
+        persisted.parent_task_id,
+        persisted.workspace_key,
+        Utc::now(),
+        tracker.local_tx_hook(),
+    )?;
+    let task = tracker.get_task_blocking(outcome.task.id.as_str())?;
+    Ok((task, Some(jrec)))
+}
+
+/// Creates every unkeyed `run --plan` subtask in one local-tracker transaction (online or offline):
+/// either all subtasks with their chain and split ownership exist afterwards, or none do.
+async fn submit_plan_split_add(
+    paths: &ProjectPaths,
+    items: Vec<(CreateTaskInput, PlanSplitOwnership)>,
+    mode: Option<ExecutionMode>,
+    draft: bool,
+) -> Result<Vec<TaskAddView>> {
+    let req = IpcRequest::TaskAddPlanSplit {
+        items: items.clone(),
+        mode,
+        draft,
+    };
+    match send_request(&paths.socket_path, &req).await {
+        Ok(IpcResponse::Err {
+            code,
+            retryable: false,
+            message,
+        }) if code == "invalid_request" && message.contains("task_add_plan_split") => {
+            bail!(
+                "{code}: running service does not support atomic plan splits (`task_add_plan_split`); restart `symphony start` with the updated binary ({message})"
+            );
+        }
+        Ok(resp) => parse_ipc_data(resp),
+        Err(IpcClientError::Unavailable) => {
+            ensure_local_tracker_offline(paths, "run")?;
+            let _lock = acquire_offline_mutation_lock(paths)?;
+            paths.ensure_dirs()?;
+            let db = ProjectDb::open(&paths.db_path)?;
+            let journal = Journal::new(db.clone())?;
+            let tracker = LocalTracker::new(db)?;
+            let interaction = TaskInteractionOptions {
+                mode,
+                ..TaskInteractionOptions::default()
+            };
+            let hold_for_setup = !interaction.is_empty();
+            let outcomes =
+                tracker.add_plan_split_tasks_blocking(items, draft, hold_for_setup, interaction)?;
+            outcomes
+                .into_iter()
+                .map(|outcome| {
+                    let replayed = outcome.replayed;
+                    let (task, _) = finish_task_setup_blocking(&journal, &tracker, outcome)?;
+                    Ok(TaskAddView {
+                        service_running: false,
+                        replayed,
+                        task,
+                    })
+                })
+                .collect()
+        }
+        Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
+    }
+}
+
+fn plan_subtask_view(index: usize, view: TaskAddView) -> PlanSubtaskView {
+    PlanSubtaskView {
+        index,
+        id: view.task.id.as_str().to_owned(),
+        identifier: view.task.identifier.clone(),
+        title: view.task.title.clone(),
+        replayed: view.replayed,
+        depends_on: view
+            .task
+            .dependencies
+            .iter()
+            .map(|dep| dep.id.as_str().to_owned())
+            .collect(),
+        task: view.task,
     }
 }
 
@@ -1539,14 +1618,53 @@ async fn run_quick_task(paths: &ProjectPaths, args: QuickRunArgs) -> Result<()> 
                 if sections.len() >= 2 {
                     let total = sections.len();
                     let plan_digest = compute_plan_split_digest(&sections);
-                    let base_key = match args.idempotency_key.as_deref() {
-                        Some(raw) => {
-                            let base = normalize_split_idempotency_base(raw)?;
-                            preflight_plan_split(paths, &base, total, &plan_digest).await?;
-                            base
-                        }
-                        None => format!("plan-{}", uuid::Uuid::new_v4()),
+                    let Some(raw_key) = args.idempotency_key.as_deref() else {
+                        let base_key = format!("plan-{}", uuid::Uuid::new_v4());
+                        let items = sections
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, section)| {
+                                // Chain by the previous subtask's derived key, resolved in the
+                                // same transaction that creates it.
+                                let dependencies = match idx {
+                                    0 => args.deps.clone(),
+                                    _ => vec![format!("{base_key}-{idx}")],
+                                };
+                                let input = CreateTaskInput {
+                                    idempotency_key: Some(format!("{base_key}-{}", idx + 1)),
+                                    title: section.title,
+                                    description: Some(section.description),
+                                    priority: args.priority,
+                                    labels: args.labels.clone(),
+                                    dependencies,
+                                    provider: args.provider.clone(),
+                                    category: args.category.clone(),
+                                    created_at: None,
+                                };
+                                let owner = PlanSplitOwnership {
+                                    base_key: base_key.clone(),
+                                    index: idx + 1,
+                                    count: total,
+                                    plan_digest: plan_digest.clone(),
+                                };
+                                (input, owner)
+                            })
+                            .collect();
+                        let views =
+                            submit_plan_split_add(paths, items, args.mode, args.review).await?;
+                        let plan_view = PlanRunView {
+                            service_running: views.first().is_some_and(|v| v.service_running),
+                            split: true,
+                            subtasks: views
+                                .into_iter()
+                                .enumerate()
+                                .map(|(idx, view)| plan_subtask_view(idx + 1, view))
+                                .collect(),
+                        };
+                        return print_split_run_result(&plan_view, args.json);
                     };
+                    let base_key = normalize_split_idempotency_base(raw_key)?;
+                    preflight_plan_split(paths, &base_key, total, &plan_digest).await?;
                     let mut created: Vec<PlanSubtaskView> = Vec::with_capacity(total);
                     let mut prev_task_id: Option<String> = None;
                     let mut service_running = false;
@@ -1591,25 +1709,8 @@ async fn run_quick_task(paths: &ProjectPaths, args: QuickRunArgs) -> Result<()> 
                         {
                             Ok(view) => {
                                 service_running = view.service_running;
-                                let id = view.task.id.as_str().to_owned();
-                                let identifier = view.task.identifier.clone();
-                                let title = view.task.title.clone();
-                                let depends_on = view
-                                    .task
-                                    .dependencies
-                                    .iter()
-                                    .map(|dep| dep.id.as_str().to_owned())
-                                    .collect();
-                                prev_task_id = Some(id.clone());
-                                created.push(PlanSubtaskView {
-                                    index: idx + 1,
-                                    id,
-                                    identifier,
-                                    title,
-                                    replayed: view.replayed,
-                                    depends_on,
-                                    task: view.task,
-                                });
+                                prev_task_id = Some(view.task.id.as_str().to_owned());
+                                created.push(plan_subtask_view(idx + 1, view));
                             }
                             Err(err) => {
                                 if created.is_empty() {
@@ -1619,13 +1720,8 @@ async fn run_quick_task(paths: &ProjectPaths, args: QuickRunArgs) -> Result<()> 
                                     .iter()
                                     .map(|item| format!("{} ({})", item.identifier, item.id))
                                     .collect();
-                                let rerun_hint = if args.idempotency_key.is_some() {
-                                    " Re-run the same command with `--id` to replay created subtasks and create the remaining ones."
-                                } else {
-                                    ""
-                                };
                                 bail!(
-                                    "failed to create subtask {}/{total} (`{}`): {err:#}; already created: [{}].{rerun_hint}",
+                                    "failed to create subtask {}/{total} (`{}`): {err:#}; already created: [{}]. Re-run the same command with `--id` to replay created subtasks and create the remaining ones.",
                                     idx + 1,
                                     section.title,
                                     created_ids.join(", "),
@@ -1842,26 +1938,7 @@ async fn run_task_action(paths: &ProjectPaths, action: TaskAction) -> Result<()>
                     "task edit requires at least one field to update (--title, --description, --description-file, --priority, --label, --provider, or --category)"
                 );
             }
-            let req = IpcRequest::TaskEdit {
-                reference: id.clone(),
-                input: input.clone(),
-            };
-            let view: TaskView = match send_request(&paths.socket_path, &req).await {
-                Ok(resp) => parse_ipc_data(resp)?,
-                Err(IpcClientError::Unavailable) => {
-                    ensure_local_tracker_offline(paths, "task edit")?;
-                    let _lock = acquire_offline_mutation_lock(paths)?;
-                    paths.ensure_dirs()?;
-                    let db = ProjectDb::open(&paths.db_path)?;
-                    let journal = Journal::new(db.clone())?;
-                    let tracker = LocalTracker::new(db)?;
-                    let task = tracker.edit_task_blocking(&id, input)?;
-                    let jrec = journal.get_task_blocking(tracker.tracker_id(), &task.id)?;
-                    TaskView::from_parts(false, task, jrec)
-                }
-                Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
-            };
-
+            let view = edit_task(paths, id, input).await?;
             print_task_view(&view, json)
         }
 
@@ -2298,6 +2375,28 @@ async fn start_task(
         Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
     };
     Ok(view)
+}
+
+async fn edit_task(paths: &ProjectPaths, id: String, input: EditTaskInput) -> Result<TaskView> {
+    let req = IpcRequest::TaskEdit {
+        reference: id.clone(),
+        input: input.clone(),
+    };
+    match send_request(&paths.socket_path, &req).await {
+        Ok(resp) => parse_ipc_data(resp),
+        Err(IpcClientError::Unavailable) => {
+            ensure_local_tracker_offline(paths, "task edit")?;
+            let _lock = acquire_offline_mutation_lock(paths)?;
+            paths.ensure_dirs()?;
+            let db = ProjectDb::open(&paths.db_path)?;
+            let journal = Journal::new(db.clone())?;
+            let tracker = LocalTracker::new(db)?;
+            let task = tracker.edit_task_blocking(&id, input)?;
+            let jrec = journal.get_task_blocking(tracker.tracker_id(), &task.id)?;
+            Ok(TaskView::from_parts(false, task, jrec))
+        }
+        Err(IpcClientError::Protocol(msg)) => bail!("{msg}"),
+    }
 }
 
 async fn set_task_priority(
@@ -3147,18 +3246,16 @@ fn decompose_offline(
             category: None,
             created_at: None,
         };
-        let outcome = tracker.add_task_blocking(input)?;
-        let jrec = journal.initialize_task_interaction_blocking(
-            tracker.tracker_id(),
-            &outcome.task.id,
-            Some(ExecutionMode::Collaborate),
-            ExecutionMode::Collaborate,
-            spec.owner,
-            Some(parent_id.clone()),
-            spec.workspace_key,
-            Utc::now(),
-        )?;
-        created.push(TaskView::from_parts(false, outcome.task, Some(jrec)));
+        // Setup hold: no service may claim the subtask before its Collaborate settings commit.
+        let interaction = TaskInteractionOptions {
+            mode: Some(ExecutionMode::Collaborate),
+            owner: Some(spec.owner),
+            parent_task_id: Some(parent_id.clone()),
+            workspace_key: spec.workspace_key,
+        };
+        let outcome = tracker.add_task_with_options_blocking(input, false, true, interaction)?;
+        let (task, jrec) = finish_task_setup_blocking(&journal, &tracker, outcome)?;
+        created.push(TaskView::from_parts(false, task, jrec));
     }
     Ok(DecomposeView {
         service_running: false,

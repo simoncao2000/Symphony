@@ -6,7 +6,7 @@ use ratatui::{
 };
 use symphony_core::Dispatchability;
 
-use super::{App, Dialog};
+use super::{App, Dialog, EditField};
 use crate::{route_summary, task_exhausted_limit_lines, task_usage_lines, views::TaskView};
 
 pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App) {
@@ -74,6 +74,38 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App) {
                 content,
             );
             "Tab switch field | Enter new line | F2 save | Esc back"
+        }
+        Dialog::Edit {
+            identifier,
+            title,
+            priority,
+            description,
+            field,
+            ..
+        } => {
+            let marker = |current: EditField| if *field == current { ">" } else { " " };
+            let form = format!(
+                "{} Title: {title}\n{} Priority (1–4, empty keeps current): {priority}\n{} Description:\n{description}",
+                marker(EditField::Title),
+                marker(EditField::Priority),
+                marker(EditField::Description),
+            );
+            let widget = Paragraph::new(form)
+                .wrap(Wrap { trim: false })
+                .block(Block::bordered().title(format!("Edit {identifier}")));
+            let scroll = u16::try_from(
+                widget
+                    .line_count(content.width.saturating_sub(2))
+                    .saturating_sub(usize::from(content.height)),
+            )
+            .unwrap_or(u16::MAX);
+            let scroll = if *field == EditField::Description {
+                scroll
+            } else {
+                0
+            };
+            frame.render_widget(widget.scroll((scroll, 0)), content);
+            "Tab switch field | Enter next field / new line | F2 save | Esc back"
         }
         Dialog::Cancel { identifier, .. } => {
             frame.render_widget(
@@ -157,7 +189,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &mut App) {
                 .detail_scroll
                 .min(u16::try_from(max_scroll).unwrap_or(u16::MAX));
             frame.render_widget(widget.scroll((app.detail_scroll, 0)), detail);
-            "↑↓ select | PgUp/PgDn detail | a add | 1–4 priority | c cancel | s start draft | r retry | q quit"
+            "↑↓ select | PgUp/PgDn detail | a add | e edit | 1–4 priority | c cancel | s start draft | r retry | q quit"
         }
     };
     frame.render_widget(Paragraph::new(help).wrap(Wrap { trim: true }), keys);

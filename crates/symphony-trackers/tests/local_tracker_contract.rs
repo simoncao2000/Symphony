@@ -2528,3 +2528,102 @@ async fn plan_split_ownership_prevents_standalone_adoption_and_detects_edited_pl
     assert_eq!(digest_conflict.key, "plan-1");
     assert!(digest_conflict.message.contains("digest mismatch"));
 }
+
+fn plan_split_items(base_key: &str, titles: &[&str]) -> Vec<(CreateTaskInput, PlanSplitOwnership)> {
+    titles
+        .iter()
+        .enumerate()
+        .map(|(idx, title)| {
+            let dependencies = match idx {
+                0 => vec![],
+                _ => vec![format!("{base_key}-{idx}")],
+            };
+            let input = CreateTaskInput {
+                idempotency_key: Some(format!("{base_key}-{}", idx + 1)),
+                title: (*title).to_owned(),
+                description: Some(format!("Section {}\n", idx + 1)),
+                priority: None,
+                labels: vec![],
+                provider: None,
+                category: None,
+                dependencies,
+                created_at: None,
+            };
+            let owner = PlanSplitOwnership {
+                base_key: base_key.to_owned(),
+                index: idx + 1,
+                count: titles.len(),
+                plan_digest: "digest".to_owned(),
+            };
+            (input, owner)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn plan_split_batch_is_all_or_nothing_and_creates_chain() {
+    let db = ProjectDb::open_in_memory().expect("in-memory sqlite");
+    let tracker = LocalTracker::new(db).expect("local tracker");
+
+    // Inject a failure on the k-th subtask (k = 3: empty title; k = 2: missing dependency).
+    let mut bad_title = plan_split_items("plan-a", &["One", "Two", "Three", "Four"]);
+    bad_title[2].0.title = "   ".to_owned();
+    let err = tracker
+        .add_plan_split_tasks(bad_title, false, false, TaskInteractionOptions::default())
+        .await
+        .expect_err("k-th subtask failure must fail the whole split");
+    assert!(matches!(err, TrackerError::InvalidInput { .. }), "{err:?}");
+
+    let mut bad_dep = plan_split_items("plan-b", &["One", "Two", "Three"]);
+    bad_dep[1].0.dependencies = vec!["no-such-task".to_owned()];
+    let err = tracker
+        .add_plan_split_tasks_blocking(bad_dep, false, false, TaskInteractionOptions::default())
+        .expect_err("blocking k-th subtask failure must fail the whole split");
+    assert!(
+        matches!(err, TrackerError::MissingDependency { .. }),
+        "{err:?}"
+    );
+    assert!(
+        tracker.list_all().await.expect("list").is_empty(),
+        "zero subtasks may remain after a failed split"
+    );
+
+    // A successful split creates every subtask with its chain and split ownership, and the
+    // identifier sequence was rolled back with the failed attempts.
+    let interaction = TaskInteractionOptions {
+        mode: Some(ExecutionMode::Supervised),
+        ..TaskInteractionOptions::default()
+    };
+    let outcomes = tracker
+        .add_plan_split_tasks(
+            plan_split_items("plan-c", &["One", "Two", "Three"]),
+            false,
+            true,
+            interaction.clone(),
+        )
+        .await
+        .expect("split");
+    assert_eq!(outcomes.len(), 3);
+    for (idx, outcome) in outcomes.iter().enumerate() {
+        assert!(!outcome.replayed);
+        assert!(
+            outcome.setup_pending,
+            "mode option holds each subtask for setup"
+        );
+        assert_eq!(outcome.interaction, interaction);
+        assert_eq!(outcome.task.identifier, format!("SYM-{}", idx + 1));
+        let chain = outcome.task.chain.as_ref().expect("chain position");
+        assert_eq!((chain.index, chain.count), (idx + 1, 3));
+        let deps: Vec<_> = outcome
+            .task
+            .dependencies
+            .iter()
+            .map(|d| d.id.clone())
+            .collect();
+        match idx {
+            0 => assert!(deps.is_empty()),
+            _ => assert_eq!(deps, vec![outcomes[idx - 1].task.id.clone()]),
+        }
+    }
+    assert_eq!(tracker.list_all().await.expect("list").len(), 3);
+}

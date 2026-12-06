@@ -372,6 +372,55 @@ impl LocalTracker {
             .map_err(flatten_err)
     }
 
+    /// Creates all `run --plan` subtasks atomically: either every subtask (with its chain
+    /// dependencies and split ownership) commits, or none does. Dependencies may reference
+    /// earlier items in the batch by idempotency key.
+    pub async fn add_plan_split_tasks(
+        &self,
+        items: Vec<(CreateTaskInput, PlanSplitOwnership)>,
+        draft: bool,
+        hold_for_setup: bool,
+        interaction: TaskInteractionOptions,
+    ) -> Result<Vec<CreateTaskOutcome>, TrackerError> {
+        let tracker_id = self.tracker_id.clone();
+        self.db
+            .interact(move |conn| {
+                add_plan_split_tasks_conn(
+                    conn,
+                    &tracker_id,
+                    items,
+                    draft,
+                    hold_for_setup,
+                    interaction,
+                )
+            })
+            .await
+            .map_err(flatten_err)
+    }
+
+    /// Synchronous variant of `add_plan_split_tasks` for offline CLI mutations.
+    pub fn add_plan_split_tasks_blocking(
+        &self,
+        items: Vec<(CreateTaskInput, PlanSplitOwnership)>,
+        draft: bool,
+        hold_for_setup: bool,
+        interaction: TaskInteractionOptions,
+    ) -> Result<Vec<CreateTaskOutcome>, TrackerError> {
+        let tracker_id = self.tracker_id.clone();
+        self.db
+            .interact_blocking(move |conn| {
+                add_plan_split_tasks_conn(
+                    conn,
+                    &tracker_id,
+                    items,
+                    draft,
+                    hold_for_setup,
+                    interaction,
+                )
+            })
+            .map_err(flatten_err)
+    }
+
     /// Pre-flight check for a keyed `run --plan` split: verifies that any existing derived-key
     /// tasks (`<base>-<i>`) or subtasks owned by `<base>` match the current `count` and
     /// `plan_digest`, returning the first conflict without mutating any state.
@@ -1330,6 +1379,55 @@ fn add_task_conn(
     interaction: TaskInteractionOptions,
     plan_split: Option<PlanSplitOwnership>,
 ) -> Result<CreateTaskOutcome, InternalError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let outcome = add_task_tx(
+        &tx,
+        tracker_id,
+        input,
+        draft,
+        hold_for_setup,
+        interaction,
+        plan_split,
+    )?;
+    tx.commit()?;
+    Ok(outcome)
+}
+
+/// Creates every plan-split subtask in ONE transaction: all commit together or none do.
+fn add_plan_split_tasks_conn(
+    conn: &mut Connection,
+    tracker_id: &TrackerId,
+    items: Vec<(CreateTaskInput, PlanSplitOwnership)>,
+    draft: bool,
+    hold_for_setup: bool,
+    interaction: TaskInteractionOptions,
+) -> Result<Vec<CreateTaskOutcome>, InternalError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut outcomes = Vec::with_capacity(items.len());
+    for (input, plan_split) in items {
+        outcomes.push(add_task_tx(
+            &tx,
+            tracker_id,
+            input,
+            draft,
+            hold_for_setup,
+            interaction.clone(),
+            Some(plan_split),
+        )?);
+    }
+    tx.commit()?;
+    Ok(outcomes)
+}
+
+fn add_task_tx(
+    tx: &Transaction<'_>,
+    tracker_id: &TrackerId,
+    input: CreateTaskInput,
+    draft: bool,
+    hold_for_setup: bool,
+    interaction: TaskInteractionOptions,
+    plan_split: Option<PlanSplitOwnership>,
+) -> Result<CreateTaskOutcome, InternalError> {
     let title = input.title.trim().to_owned();
     if title.is_empty() {
         return Err(TrackerError::InvalidInput {
@@ -1354,13 +1452,11 @@ fn add_task_conn(
         None => None,
     };
 
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
     // Resolve all dependencies first so replay comparison uses canonical task IDs.
     let mut resolved_deps = BTreeSet::new();
     for dep_ref in &input.dependencies {
         let dep_id =
-            resolve_task_id_tx(&tx, dep_ref).map_err(|_| TrackerError::MissingDependency {
+            resolve_task_id_tx(tx, dep_ref).map_err(|_| TrackerError::MissingDependency {
                 dependency_id: dep_ref.clone(),
             })?;
         resolved_deps.insert(dep_id.as_str().to_owned());
@@ -1376,7 +1472,7 @@ fn add_task_conn(
             )
             .optional()?
     {
-        let existing_task = load_task_by_id(&tx, tracker_id, &existing_id)?.ok_or_else(|| {
+        let existing_task = load_task_by_id(tx, tracker_id, &existing_id)?.ok_or_else(|| {
             TrackerError::Db("idempotency key pointed to missing task".to_owned())
         })?;
         let existing_dep_ids: BTreeSet<String> = existing_task
@@ -1404,7 +1500,6 @@ fn add_task_conn(
             && (!has_recorded_control || existing_control.interaction == interaction)
             && existing_control.plan_split == plan_split
         {
-            tx.commit()?;
             return Ok(CreateTaskOutcome {
                 task: existing_task,
                 replayed: true,
@@ -1475,9 +1570,8 @@ fn add_task_conn(
         )?;
     }
 
-    let task = load_task_by_id(&tx, tracker_id, &task_id_str)?
+    let task = load_task_by_id(tx, tracker_id, &task_id_str)?
         .ok_or_else(|| TrackerError::Db("newly created task missing after insert".to_owned()))?;
-    tx.commit()?;
     Ok(CreateTaskOutcome {
         task,
         replayed: false,

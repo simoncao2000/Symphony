@@ -5,13 +5,13 @@ use anyhow::{Result, ensure};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{Terminal, backend::Backend};
 use symphony_core::TaskId;
-use symphony_trackers::CreateTaskInput;
+use symphony_trackers::{CreateTaskInput, EditTaskInput};
 
 use crate::project::ProjectPaths;
 use crate::views::{StatusView, TaskView};
 use crate::{
-    LocalTaskAddArgs, cancel_task, list_tasks, read_status, retry_task, set_task_priority,
-    show_task, start_task, submit_local_task_add,
+    LocalTaskAddArgs, cancel_task, edit_task, list_tasks, read_status, retry_task,
+    set_task_priority, show_task, start_task, submit_local_task_add,
 };
 
 mod render;
@@ -42,10 +42,60 @@ enum Dialog {
         description: String,
         editing_description: bool,
     },
+    Edit {
+        id: TaskId,
+        identifier: String,
+        revision: u64,
+        title: String,
+        /// Empty keeps the current priority; the tracker cannot unset it through an edit.
+        priority: String,
+        description: String,
+        field: EditField,
+    },
     Cancel {
         id: TaskId,
         identifier: String,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditField {
+    Title,
+    Priority,
+    Description,
+}
+
+impl EditField {
+    fn next(self) -> Self {
+        match self {
+            Self::Title => Self::Priority,
+            Self::Priority => Self::Description,
+            Self::Description => Self::Title,
+        }
+    }
+
+    fn previous(self) -> Self {
+        self.next().next()
+    }
+}
+
+/// Applies a text-editing key to a form field; returns `false` for keys it does not handle.
+fn type_into(field: &mut String, key: KeyEvent) -> bool {
+    match key.code {
+        KeyCode::Backspace => {
+            field.pop();
+        }
+        KeyCode::Char(character)
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                && !character.is_control() =>
+        {
+            field.push(character);
+        }
+        _ => return false,
+    }
+    true
 }
 
 impl App {
@@ -119,26 +169,56 @@ impl App {
                 }
                 KeyCode::Enter if *editing_description => description.push('\n'),
                 KeyCode::Enter => *editing_description = true,
-                KeyCode::Backspace => {
-                    let field = if *editing_description {
-                        description
-                    } else {
-                        title
-                    };
-                    field.pop();
+                _ => {
+                    type_into(
+                        if *editing_description {
+                            description
+                        } else {
+                            title
+                        },
+                        key,
+                    );
                 }
-                KeyCode::Char(character)
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                        && !character.is_control() =>
-                {
-                    let field = if *editing_description {
-                        description
-                    } else {
-                        title
+            },
+            Dialog::Edit {
+                id,
+                revision,
+                title,
+                priority,
+                description,
+                field,
+                ..
+            } => match key.code {
+                KeyCode::Esc => self.dialog = Dialog::None,
+                KeyCode::Tab => *field = field.next(),
+                KeyCode::BackTab => *field = field.previous(),
+                KeyCode::F(2) => {
+                    let input = EditTaskInput {
+                        title: Some(title.clone()),
+                        description: Some(description.clone()),
+                        priority: priority.parse().ok(),
+                        expected_revision: Some(*revision),
+                        ..EditTaskInput::default()
                     };
-                    field.push(character);
+                    let result = edit(paths, id.clone(), input).await;
+                    if result.is_ok() {
+                        self.dialog = Dialog::None;
+                    }
+                    self.report(result, "Task updated");
+                    return true;
+                }
+                KeyCode::Enter if *field == EditField::Description => description.push('\n'),
+                KeyCode::Enter => *field = field.next(),
+                // A single digit 1–4; other characters are ignored.
+                KeyCode::Char(digit @ '1'..='4') if *field == EditField::Priority => {
+                    *priority = digit.to_string();
+                }
+                KeyCode::Backspace if *field == EditField::Priority => priority.clear(),
+                _ if *field == EditField::Title => {
+                    type_into(title, key);
+                }
+                _ if *field == EditField::Description => {
+                    type_into(description, key);
                 }
                 _ => {}
             },
@@ -163,6 +243,20 @@ impl App {
                         description: String::new(),
                         editing_description: false,
                     };
+                }
+                KeyCode::Char('e') => {
+                    if let Some(view) = self.selected() {
+                        let task = &view.task;
+                        self.dialog = Dialog::Edit {
+                            id: task.id.clone(),
+                            identifier: task.identifier.clone(),
+                            revision: task.revision,
+                            title: task.title.clone(),
+                            priority: task.priority.map(|p| p.to_string()).unwrap_or_default(),
+                            description: task.description.clone().unwrap_or_default(),
+                            field: EditField::Title,
+                        };
+                    }
                 }
                 KeyCode::Char('c') => {
                     if let Some(task) = self.selected() {
@@ -236,6 +330,10 @@ async fn create(paths: &ProjectPaths, title: String, description: String) -> Res
         plan_split: None,
     };
     Ok(submit_local_task_add(paths, args).await?.task.id)
+}
+
+async fn edit(paths: &ProjectPaths, id: TaskId, input: EditTaskInput) -> Result<TaskId> {
+    Ok(edit_task(paths, id.to_string(), input).await?.task.id)
 }
 
 async fn prioritize(paths: &ProjectPaths, task: &TaskView, priority: u8) -> Result<TaskId> {

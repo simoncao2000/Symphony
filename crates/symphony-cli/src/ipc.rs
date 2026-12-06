@@ -48,6 +48,14 @@ pub enum IpcRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         plan_split: Option<PlanSplitOwnership>,
     },
+    /// Atomic unkeyed `run --plan` split: every subtask commits in one transaction or none do.
+    TaskAddPlanSplit {
+        items: Vec<(CreateTaskInput, PlanSplitOwnership)>,
+        #[serde(default)]
+        mode: Option<ExecutionMode>,
+        #[serde(default)]
+        draft: bool,
+    },
     /// Pre-flight check for keyed `run --plan` splitting before any subtask is created or replayed.
     PlanSplitPreflight {
         base_key: String,

@@ -20,7 +20,7 @@ use symphony_core::{
     receipt_path_for_generation, resolve_effective_mode,
 };
 use symphony_trackers::{
-    JiraTracker, LocalTracker, TaskInteractionOptions, validate_tracker_config,
+    CreateTaskOutcome, JiraTracker, LocalTracker, TaskInteractionOptions, validate_tracker_config,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -1658,6 +1658,48 @@ async fn write_response(
     Ok(())
 }
 
+/// Completes setup for a task created with a setup hold. The hold in `local_tasks.control_json`
+/// keeps the scheduler from claiming/dispatching the task before metadata commits. Init +
+/// setup-hold release commit in ONE SQLite transaction via `LocalTrackerTxHook`, using the
+/// persisted original interaction options.
+async fn finish_task_setup(
+    local: &LocalTracker,
+    journal: &Journal,
+    svc_ctx: &ServiceContext,
+    outcome: CreateTaskOutcome,
+) -> std::result::Result<(Task, Option<JournalTaskRecord>), IpcResponse> {
+    if outcome.task.state != TrackerState::Open || !outcome.setup_pending {
+        return Ok((outcome.task, None));
+    }
+    let persisted = outcome.interaction;
+    let meta = journal.get_service_meta().await.unwrap_or_default();
+    let wf_mode = svc_ctx.current_workflow().config.interaction.mode;
+    let resolved = resolve_effective_mode(
+        persisted.mode,
+        meta.project_mode.or(wf_mode),
+        meta.global_mode,
+    );
+    let jrec = journal
+        .initialize_task_interaction_atomic(
+            local.tracker_id(),
+            &outcome.task.id,
+            persisted.mode,
+            resolved.mode,
+            persisted.owner.unwrap_or_default(),
+            persisted.parent_task_id,
+            persisted.workspace_key,
+            Utc::now(),
+            local.local_tx_hook(),
+        )
+        .await
+        .map_err(journal_err_to_ipc)?;
+    let task = local
+        .get_task(outcome.task.id.as_str())
+        .await
+        .map_err(tracker_err_to_ipc)?;
+    Ok((task, Some(jrec)))
+}
+
 async fn dispatch_ipc(
     req: IpcRequest,
     paths: &ProjectPaths,
@@ -1781,54 +1823,53 @@ async fn dispatch_ipc(
                 .await
             {
                 Ok(outcome) => {
-                    // Hold `setup_pending` in `local_tasks.control_json` across interaction setup
-                    // so the scheduler cannot claim/dispatch the task before metadata commits.
-                    // Init + setup-hold release commit in ONE SQLite transaction via
-                    // `LocalTrackerTxHook`, using the persisted original interaction options.
-                    let task = if outcome.task.state != TrackerState::Open {
-                        outcome.task
-                    } else if outcome.setup_pending {
-                        let persisted = outcome.interaction;
-                        let meta = journal.get_service_meta().await.unwrap_or_default();
-                        let wf_mode = svc_ctx.current_workflow().config.interaction.mode;
-                        let resolved = resolve_effective_mode(
-                            persisted.mode,
-                            meta.project_mode.or(wf_mode),
-                            meta.global_mode,
-                        );
-                        if let Err(err) = journal
-                            .initialize_task_interaction_atomic(
-                                local.tracker_id(),
-                                &outcome.task.id,
-                                persisted.mode,
-                                resolved.mode,
-                                persisted.owner.unwrap_or_default(),
-                                persisted.parent_task_id,
-                                persisted.workspace_key,
-                                Utc::now(),
-                                local.local_tx_hook(),
-                            )
-                            .await
-                        {
-                            return (journal_err_to_ipc(err), None);
-                        }
-                        match local.get_task(outcome.task.id.as_str()).await {
-                            Ok(released) => released,
-                            Err(err) => return (tracker_err_to_ipc(err), None),
-                        }
-                    } else {
-                        outcome.task
+                    let replayed = outcome.replayed;
+                    let task = match finish_task_setup(local, journal, svc_ctx, outcome).await {
+                        Ok((task, _)) => task,
+                        Err(resp) => return (resp, None),
                     };
                     let _ = handle.trigger_tick().await;
                     let view = TaskAddView {
                         service_running: true,
-                        replayed: outcome.replayed,
+                        replayed,
                         task,
                     };
                     (IpcResponse::ok(&view), None)
                 }
                 Err(err) => (tracker_err_to_ipc(err), None),
             }
+        }
+        IpcRequest::TaskAddPlanSplit { items, mode, draft } => {
+            let local = match tracker.require_local("run") {
+                Ok(local) => local,
+                Err(resp) => return (resp, None),
+            };
+            let interaction = TaskInteractionOptions {
+                mode,
+                ..TaskInteractionOptions::default()
+            };
+            let hold_for_setup = !interaction.is_empty();
+            let outcomes = match local
+                .add_plan_split_tasks(items, draft, hold_for_setup, interaction)
+                .await
+            {
+                Ok(outcomes) => outcomes,
+                Err(err) => return (tracker_err_to_ipc(err), None),
+            };
+            let mut views = Vec::with_capacity(outcomes.len());
+            for outcome in outcomes {
+                let replayed = outcome.replayed;
+                match finish_task_setup(local, journal, svc_ctx, outcome).await {
+                    Ok((task, _)) => views.push(TaskAddView {
+                        service_running: true,
+                        replayed,
+                        task,
+                    }),
+                    Err(resp) => return (resp, None),
+                }
+            }
+            let _ = handle.trigger_tick().await;
+            (IpcResponse::ok(&views), None)
         }
         IpcRequest::PlanSplitPreflight {
             base_key,
@@ -2342,27 +2383,27 @@ async fn dispatch_ipc(
                             provider: None,
                             created_at: None,
                         };
-                        let outcome = match local.add_task(input).await {
+                        // Setup hold: the scheduler cannot claim the subtask before its
+                        // Collaborate settings commit.
+                        let interaction = TaskInteractionOptions {
+                            mode: Some(ExecutionMode::Collaborate),
+                            owner: Some(spec.owner),
+                            parent_task_id: Some(parent_id.clone()),
+                            workspace_key: spec.workspace_key,
+                        };
+                        let outcome = match local
+                            .add_task_with_options(input, false, true, interaction)
+                            .await
+                        {
                             Ok(o) => o,
                             Err(err) => return (tracker_err_to_ipc(err), None),
                         };
-                        let jrec = match journal
-                            .initialize_task_interaction(
-                                local.tracker_id(),
-                                &outcome.task.id,
-                                Some(ExecutionMode::Collaborate),
-                                ExecutionMode::Collaborate,
-                                spec.owner,
-                                Some(parent_id.clone()),
-                                spec.workspace_key,
-                                Utc::now(),
-                            )
-                            .await
-                        {
-                            Ok(r) => r,
-                            Err(err) => return (journal_err_to_ipc(err), None),
-                        };
-                        created.push(TaskView::from_parts(true, outcome.task, Some(jrec)));
+                        let (task, jrec) =
+                            match finish_task_setup(local, journal, svc_ctx, outcome).await {
+                                Ok(done) => done,
+                                Err(resp) => return (resp, None),
+                            };
+                        created.push(TaskView::from_parts(true, task, jrec));
                     }
                     let _ = handle.trigger_tick().await;
                     let view = DecomposeView {
