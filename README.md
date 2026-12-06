@@ -178,6 +178,8 @@ Task: {{ issue.identifier }} - {{ issue.title }}
 | `agent.max_task_turns`, `agent.task_timeout_seconds` | Per-task limits on turns and time. |
 | `hooks` | Optional `after_create`, `before_run`, `after_run`, and `before_remove` scripts. |
 
+`<state-dir>` is where Symphony keeps each repo's journal, socket, logs, and worktrees: `~/.local/state/symphony/<project-id>/` (or `$XDG_STATE_HOME/symphony/<project-id>/`). Override it with `--state-dir` or `SYMPHONY_STATE_DIR`.
+
 `init` detects the verification command from the first match at the repo root: `Cargo.toml` (`cargo test`), `package.json` with a `test` script (`npm test`), `go.mod` (`go test ./...`), `pyproject.toml` or `pytest.ini` (`pytest`), or a `Makefile` `test:` target (`make test`). If none match, it writes a placeholder that fails, so an unconfigured project cannot pass by accident.
 
 The prompt template can use `issue`, `attempt`, and `dependencies`. See [docs/SPEC.md](docs/SPEC.md) for every key, default, and variable.
